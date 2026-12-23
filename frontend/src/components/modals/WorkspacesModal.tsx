@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { FolderOpen, Pencil, Plus, Save, Square, Trash2, X } from "lucide-react";
 import type { useNamedWorkspaces } from "../../hooks/useNamedWorkspaces";
-import { ModalShell } from "./ModalShell";
+import { ModalShell, ModalDismissButton } from "./ModalShell";
 import { ConfirmDialog } from "./ConfirmDialog";
 import { SecretModal } from "./SecretModal";
 import { t } from "../../i18n";
@@ -14,8 +14,8 @@ export function WorkspacesModal({ manager, language, eligible, excluded, onClose
   const [confirm, setConfirm] = useState<{ title: string; body: string; action: () => void } | null>(null);
   const attempt = (action: () => void) => { try { action(); setError(""); } catch (err) { setError(String(err)); } };
   const close = () => { if (!manager.busy) onClose(); };
-  return <ModalShell onClose={close} ariaLabel={t(language, "workspacesTitle")}>
-    <div className="profile-modal-header"><h2 className="profile-modal-title">{t(language, "workspacesTitle")}</h2><button className="icon-btn compact-icon" disabled={manager.busy} title={t(language, "workspacesClose")} onClick={close}><X size={14} /></button></div>
+  return <ModalShell onClose={close} animateClose={!manager.busy} ariaLabel={t(language, "workspacesTitle")}>
+    <div className="profile-modal-header"><h2 className="profile-modal-title">{t(language, "workspacesTitle")}</h2><ModalDismissButton className="icon-btn compact-icon" disabled={manager.busy} title={t(language, "workspacesClose")}><X size={14} /></ModalDismissButton></div>
     <div className="workspace-name-row"><input className="input compact-input" aria-label={t(language, "workspacesName")} maxLength={64} value={name} onChange={(e) => setName(e.target.value)} disabled={manager.busy} placeholder={t(language, "workspacesName")} /><button className="btn-primary" disabled={manager.busy || !name.trim() || (!renameId && !eligible)} onClick={() => attempt(() => { if (renameId) manager.rename(renameId, name); else manager.snapshot(name); setName(""); setRenameId(""); })}>{renameId ? <Save size={14} /> : <Plus size={14} />}{renameId ? (t(language, "workspacesRename")) : (t(language, "workspacesSaveCurrent"))}</button>{renameId && <button className="icon-btn compact-icon" title={t(language, "workspacesCancelRename")} onClick={() => { setRenameId(""); setName(""); }}><X size={14} /></button>}</div>
     <div className="text-xs text-muted py-2">{t(language, "workspacesEligible", { count: String(eligible) })}{excluded > 0 && (t(language, "workspacesExcluded", { count: String(excluded) }))}</div>
     <div className="workspace-saved-list">{manager.workspaces.map((w) => <div className="workspace-saved-row" key={w.id}>

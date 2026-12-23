@@ -247,6 +247,43 @@ func newSettingsMonitorTestApp(t *testing.T) (*App, *appMonitorExecutor, types.A
 	return app, executor, settings
 }
 
+func TestSidebarLayoutAndPreferencesPreserveEachOthersChanges(t *testing.T) {
+	app := newProfileTestApp(t)
+	initial := config.DefaultSettings()
+	initial.Ai.Provider = "local"
+	if err := app.store.SaveSettings(initial); err != nil {
+		t.Fatal(err)
+	}
+	if err := app.UpdateSidebarLayout(410, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := app.UpdateSidebarLayout(0, 61); err != nil {
+		t.Fatal(err)
+	}
+	// Submit a draft started before either drag, then move one divider again.
+	initial.Terminal.CopyOnSelect = !initial.Terminal.CopyOnSelect
+	saved, err := app.UpdatePreferences(initial)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if saved.SidebarWidth != 410 || saved.SidebarSplitPct != 61 {
+		t.Fatalf("stale draft reset layout to %d / %d", saved.SidebarWidth, saved.SidebarSplitPct)
+	}
+	if err := app.UpdateSidebarLayout(394, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := app.UpdateSidebarLayout(300, 90); err == nil {
+		t.Fatal("invalid split accepted")
+	}
+	current, err := app.store.GetSettings()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if current.SidebarWidth != 394 || current.SidebarSplitPct != 61 || current.Terminal.CopyOnSelect != initial.Terminal.CopyOnSelect {
+		t.Fatal("a divider update overwrote another field")
+	}
+}
+
 // UpdateSettings takes a whole snapshot from the renderer, and that snapshot can
 // be minutes old. Two settings have dedicated setters that write through the
 // store — SkipUpdateVersion and SaveAiConfig — so the snapshot must not be able
@@ -369,5 +406,18 @@ func TestConnectionEditorDetectsConcurrentEditsAndPreservesConnectionActivity(t 
 	current, err := a.GetProfile(saved.ID)
 	if err != nil || !current.Favorite || current.Group != "edited" {
 		t.Fatalf("stored profile changed: favorite=%v group=%q err=%v", current.Favorite, current.Group, err)
+	}
+}
+
+func TestNormalizeProfileColorAllowsOnlyKnownPaletteTokens(t *testing.T) {
+	p := types.Profile{Name: "prod", Host: "10.0.0.1", Username: "root", Color: " RED "}
+	normalizeProfile(&p)
+	if p.Color != "red" {
+		t.Fatalf("expected normalized color red, got %q", p.Color)
+	}
+	p.Color = "neon-pink"
+	normalizeProfile(&p)
+	if p.Color != "" {
+		t.Fatalf("expected unknown color to be cleared, got %q", p.Color)
 	}
 }

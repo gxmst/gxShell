@@ -1,5 +1,5 @@
 .markdown-viewer {
-  --document-bg: var(--terminal, var(--bg));
+  --document-bg: var(--surface-canvas, var(--terminal, var(--bg)));
   position: relative;
   display: flex;
   flex-direction: column;
@@ -486,7 +486,7 @@
   border-radius: 8px;
   /* --code-bg is theme-defined; the fallback preserves the original dark
      treatment for any theme that has not set the token. */
-  background: var(--code-bg, color-mix(in srgb, var(--terminal) 82%, black));
+  background: var(--code-bg, color-mix(in srgb, var(--terminal) 84%, var(--bg)));
 }
 
 .md-code-header {
@@ -788,4 +788,200 @@
 ::highlight(md-search-active) {
   background-color: var(--accent);
   color: #fff;
+}
+
+/* ── Diff modal & remote backup popover ──────────────── */
+.diff-modal {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: min(760px, 86vw);
+  max-height: 80vh;
+}
+
+.diff-modal-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 4px 2px;
+}
+
+.diff-modal-stats {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.diff-stat-add { color: var(--ok); }
+.diff-stat-del { color: var(--bad); }
+.diff-stat-trunc { color: var(--warn); font-family: var(--font-ui); font-weight: 560; }
+
+.diff-context-toggle,
+.diff-backup-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.diff-modal-body {
+  flex: 1 1 auto;
+  min-height: 180px;
+  max-height: 52vh;
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--terminal);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+
+.diff-empty {
+  padding: 36px 16px;
+  text-align: center;
+  color: var(--muted);
+  font-family: var(--font-ui);
+}
+
+.diff-lines {
+  display: flex;
+  flex-direction: column;
+  min-width: max-content;
+}
+
+.diff-gap {
+  padding: 3px 12px;
+  color: var(--muted-2);
+  background: color-mix(in srgb, var(--panel-soft) 65%, transparent);
+  font-size: 10.5px;
+  border-block: 1px solid var(--border);
+}
+
+.diff-line {
+  display: grid;
+  grid-template-columns: 42px 42px 18px minmax(0, 1fr);
+  align-items: start;
+  padding-right: 12px;
+  white-space: pre;
+}
+
+.diff-line-equal { color: var(--muted); }
+.diff-line-add {
+  color: var(--text);
+  background: color-mix(in srgb, var(--ok) 14%, transparent);
+}
+.diff-line-remove {
+  color: var(--text);
+  background: color-mix(in srgb, var(--bad) 14%, transparent);
+}
+
+.diff-ln {
+  padding: 0 6px;
+  text-align: right;
+  color: var(--muted-2);
+  user-select: none;
+  font-size: 10.5px;
+}
+
+.diff-sign {
+  text-align: center;
+  user-select: none;
+  font-weight: 700;
+}
+
+.diff-line-add .diff-sign { color: var(--ok); }
+.diff-line-remove .diff-sign { color: var(--bad); }
+
+.diff-text {
+  padding-right: 8px;
+}
+
+.diff-modal-footer {
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+}
+
+.diff-footer-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+}
+
+.markdown-viewer-backups {
+  position: relative;
+}
+
+.markdown-backups-popover {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  z-index: 40;
+  width: 240px;
+  padding: 6px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-strong);
+  background: var(--panel-raised);
+  box-shadow: var(--shadow-lg);
+}
+
+.markdown-backups-title {
+  padding: 4px 7px 6px;
+  color: var(--muted);
+  font-size: 10.5px;
+  font-weight: 700;
+  border-bottom: 1px solid var(--border);
+  margin-bottom: 4px;
+}
+
+.markdown-backups-empty {
+  padding: 12px 8px;
+  color: var(--muted);
+  font-size: 11px;
+  text-align: center;
+}
+
+.markdown-backups-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: 220px;
+  overflow-y: auto;
+}
+
+.markdown-backup-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  padding: 6px 8px;
+  border-radius: 6px;
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  text-align: left;
+}
+
+.markdown-backup-row:hover {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.markdown-backup-row small {
+  color: var(--muted);
+  flex-shrink: 0;
+}
+
+.diff-modal-shell {
+  width: min(820px, 90vw);
+  max-width: 92vw;
 }

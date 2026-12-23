@@ -5,6 +5,38 @@ from the version section in this file.
 
 ## [Unreleased]
 
+## [1.8.6] - 2026-12-23
+
+### English
+
+- Make crowded tab bars easier to read with evenly sized visible tabs and a `+N` count for hidden tabs. Keep every tab searchable in the full picker and preserve pinned-tab access and keyboard navigation as the window changes size.
+
+### 中文
+
+- 等宽显示当前可见的标签，并用 `+N` 标明收起数量，提升标签较多时的可读性。完整列表仍可搜索全部标签；窗口缩放时保留固定标签入口和键盘导航。
+
+## [1.8.5] - 2026-12-23
+
+### English
+
+- Keep Docker exec tabs disconnected after a container shell exits. Stop sending later lines and repetitions to a host after a failed batch send, and show how many inputs were queued, failed or skipped.
+- Apply SSH timeouts from channel setup onward. Preserve Raw CLI device output and flag commands whose exit status could not be verified.
+- Check crontab reads and staged writes before replacing jobs. Confirm archive overwrites, protect unsaved document edits and verify both file versions when restoring a remote snapshot.
+- Preserve concurrent command-template changes, reject oversized configuration saves and restore the default SSH keepalive interval for older backups.
+- Add a mobile workspace for switching between SSH sessions, working with files and running operations. Bind edits to the original connection and check for conflicts before saving or importing a backup.
+- Recognize credential fields in Chinese, URLs and nested logs. Preserve command options, placeholders and ordinary words that share characters with short passwords.
+- Animate tab changes, panels, menus and notifications. Respect reduced motion and keep keyboard focus on the selected tab during navigation.
+
+### 中文
+
+- 容器 Shell 退出后，Docker exec 标签保持断开。批量发送失败后跳过该主机的后续行和重复轮次，单独统计已入队、失败和跳过的数量。
+- SSH 超时从建立通道开始计时。Raw CLI 保留设备回显，并在无法确认退出状态时标记结果为未验证。
+- 替换计划任务前检查 crontab 读取结果和暂存内容。远端压缩遇到同名文件时先确认，恢复快照时保护未保存的编辑并核对原文件与快照的版本。
+- 并发修改命令模板时保留各次更新，保存前拦截超大配置，导入旧备份时恢复缺失的 SSH 保活默认值。
+- 新增移动工作台，可切换 SSH 会话、编辑文件和执行运维操作。文件编辑绑定原始连接，保存及备份导入前检查冲突。
+- 识别中文凭据字段、URL 和嵌套日志中的敏感值，保留普通命令参数、模板占位符和包含短口令片段的正常词语。
+- 为标签切换、面板、菜单和通知增加过渡，支持减少动态效果，并在键盘导航时保持标签焦点。
+
 ## [1.8.4] - 2026-11-27
 
 ### English
@@ -327,6 +359,8 @@ from the version section in this file.
 - 全局搜索覆盖连接、已打开标签、命令和工作区操作；终端搜索增加清晰的匹配计数与导航。
 - 工作区恢复改为显式开关，并增加顶层错误兜底、辅助功能和键盘交互改进。
 
+[1.8.6]: https://github.com/gxmst/gxShell/releases/tag/v1.8.6
+[1.8.5]: https://github.com/gxmst/gxShell/releases/tag/v1.8.5
 [1.8.4]: https://github.com/gxmst/gxShell/releases/tag/v1.8.4
 [1.8.3]: https://github.com/gxmst/gxShell/releases/tag/v1.8.3
 [1.6.0]: https://github.com/gxmst/gxShell/releases/tag/v1.6.0

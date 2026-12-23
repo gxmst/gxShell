@@ -1,17 +1,29 @@
 package monitor
 
 import (
+	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
+	"gxShell/backend/termio"
 	"gxShell/backend/types"
 )
 
 type Executor interface {
 	Exec(sessionID string, command string, timeout time.Duration) (string, error)
+}
+
+// InputExecutor runs a command and sends a separate stdin payload. Windows
+// OpenSSH commonly uses cmd.exe as its exec shell, whose command-line limit is
+// 8191 characters. The PowerShell monitor therefore sends its script through
+// stdin instead of embedding it in an EncodedCommand argument.
+type InputExecutor interface {
+	ExecWithInput(sessionID string, command string, input string, timeout time.Duration) (string, error)
 }
 
 // SessionLiveness is an optional capability of an Executor: reporting whether a
@@ -213,6 +225,14 @@ func (m *Manager) collectAndEmit(sessionID string, run *poller) {
 		go func() { probeResult <- prober.ProbeConnection(sessionID) }()
 	}
 	start := time.Now()
+	if windows, ok := m.exec.(interface{ IsWindowsSession(string) bool }); ok && windows.IsWindowsSession(sessionID) {
+		encodingName := "utf-8"
+		if configured, ok := m.exec.(interface{ RemoteEncoding(string) string }); ok {
+			encodingName = configured.RemoteEncoding(sessionID)
+		}
+		m.collectWindowsAndEmit(sessionID, run, start, probeResult, encodingName)
+		return
+	}
 	script := `gx_section() { printf 'GX_BEGIN_%s_9b7c2d\n' "$1"; sh -c "$2"; printf 'GX_END_%s_9b7c2d\n' "$1"; }
 	gx_section OS 'LC_ALL=C cat /etc/os-release 2>/dev/null || LC_ALL=C uname -s 2>/dev/null'
 	gx_section UPTIME 'LC_ALL=C uptime -p 2>/dev/null || LC_ALL=C uptime 2>/dev/null'
@@ -225,12 +245,13 @@ func (m *Manager) collectAndEmit(sessionID string, run *poller) {
 	gx_section NET 'LC_ALL=C cat /proc/net/dev 2>/dev/null'
 	gx_section PROC 'LC_ALL=C ps aux --sort=-%mem 2>/dev/null | head -n 6 || LC_ALL=C ps -eo user,pid,%cpu,%mem,vsz,rss,tty,stat,start,time,args --sort=-%mem 2>/dev/null | head -n 6'`
 	out, err := m.exec.Exec(sessionID, script, 5*time.Second)
-	metrics := parseMetrics(sessionID, out)
+	encodingName := remoteEncoding(m.exec, sessionID)
+	metrics := parseMetrics(sessionID, decodeRemoteText(out, encodingName))
 	metrics.Online = err == nil
 	metrics.LatencyMs = time.Since(start).Milliseconds()
 	metrics.UpdatedAt = time.Now()
 	if err != nil {
-		metrics.Error = err.Error()
+		metrics.Error = decodeRemoteText(err.Error(), remoteEncoding(m.exec, sessionID))
 	}
 
 	var sample *types.ProbeSample
@@ -285,6 +306,210 @@ func (m *Manager) collectAndEmit(sessionID string, run *poller) {
 	}
 }
 
+const windowsMonitorMarker = "GX_WINDOWS_METRICS_9b7c2d:"
+
+// Read the entire script before executing it. PowerShell's -Command - mode
+// can exit successfully without running a multiline block at stdin EOF.
+const windowsMonitorCommandLine = "powershell.exe -NoLogo -NoProfile -NonInteractive -Command \"& ([ScriptBlock]::Create([Console]::In.ReadToEnd()))\""
+
+const windowsMonitorScript = `$ErrorActionPreference = 'Stop'
+$os = Get-CimInstance -ClassName Win32_OperatingSystem
+$processors = @(Get-CimInstance -ClassName Win32_Processor)
+$cpuCount = [int]$env:NUMBER_OF_PROCESSORS
+if ($cpuCount -lt 1) { $cpuCount = [Environment]::ProcessorCount }
+$cpuPercent = 0.0
+if ($processors.Count -gt 0) {
+    $cpuPercent = [double](($processors | Measure-Object -Property LoadPercentage -Average).Average)
+}
+
+$memoryTotalKB = [double]$os.TotalVisibleMemorySize
+$memoryFreeKB = [double]$os.FreePhysicalMemory
+$memoryTotalBytes = [int64]($memoryTotalKB * 1024)
+$memoryTotalMB = [int64][Math]::Round($memoryTotalKB / 1024)
+$memoryUsedMB = [int64][Math]::Round(($memoryTotalKB - $memoryFreeKB) / 1024)
+$swapTotalKB = [Math]::Max(0, [double]$os.TotalVirtualMemorySize - $memoryTotalKB)
+$swapUsedKB = [Math]::Max(0, ([double]$os.TotalVirtualMemorySize - [double]$os.FreeVirtualMemory) - ($memoryTotalKB - $memoryFreeKB))
+$uptime = New-TimeSpan -Start $os.LastBootUpTime -End (Get-Date)
+$uptimeText = '{0}d {1}h {2}m' -f [int]$uptime.TotalDays, $uptime.Hours, $uptime.Minutes
+
+$drive = [string]$env:SystemDrive
+$disk = Get-CimInstance -ClassName Win32_LogicalDisk -Filter ("DeviceID='{0}'" -f $drive)
+$networkRx = 0.0
+$networkTx = 0.0
+try {
+    $networkStats = @(Get-CimInstance -ClassName Win32_PerfFormattedData_Tcpip_NetworkInterface | Where-Object { $_.Name -notmatch 'Loopback|isatap|Teredo' })
+    $networkRx = [double](($networkStats | Measure-Object -Property BytesReceivedPersec -Sum).Sum)
+    $networkTx = [double](($networkStats | Measure-Object -Property BytesSentPersec -Sum).Sum)
+} catch { }
+
+$processes = @()
+try {
+    $processes = @(Get-CimInstance -ClassName Win32_PerfFormattedData_PerfProc_Process | Where-Object { $_.IDProcess -gt 0 -and $_.Name -ne '_Total' } | Sort-Object -Property PercentProcessorTime -Descending | Select-Object -First 8 | ForEach-Object {
+        @{ user = ''; pid = [string]$_.IDProcess; cpu = [double]$_.PercentProcessorTime; memory = [double][Math]::Round(([double]$_.WorkingSetPrivate / $memoryTotalBytes) * 100, 1); command = [string]$_.Name }
+    })
+} catch { }
+if ($processes.Count -eq 0) {
+    $processes = @(Get-Process | Sort-Object -Property WorkingSet64 -Descending | Select-Object -First 8 | ForEach-Object {
+        @{ user = ''; pid = [string]$_.Id; cpu = 0.0; memory = [double][Math]::Round(([double]$_.WorkingSet64 / $memoryTotalBytes) * 100, 1); command = [string]$_.ProcessName }
+    })
+}
+
+$payload = [ordered]@{
+    os = 'windows'
+    uptime = $uptimeText
+    cpuCount = $cpuCount
+    cpuPercent = $cpuPercent
+    memoryUsedMb = $memoryUsedMB
+    memoryTotalMb = $memoryTotalMB
+    swapUsedMb = [int64][Math]::Round($swapUsedKB / 1024)
+    swapTotalMb = [int64][Math]::Round($swapTotalKB / 1024)
+    diskPath = $drive
+    diskFreeBytes = [int64]$disk.FreeSpace
+    diskTotalBytes = [int64]$disk.Size
+    networkRxPerSec = [int64][Math]::Max(0, $networkRx)
+    networkTxPerSec = [int64][Math]::Max(0, $networkTx)
+    topProcesses = $processes
+}
+$json = ConvertTo-Json -InputObject $payload -Depth 4 -Compress
+$encoded = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($json))
+Write-Output ('GX_WINDOWS_METRICS_9b7c2d:' + $encoded)`
+
+type windowsMonitorPayload struct {
+	Uptime          string              `json:"uptime"`
+	CPUCount        int                 `json:"cpuCount"`
+	CPUPercent      float64             `json:"cpuPercent"`
+	MemoryUsedMB    int64               `json:"memoryUsedMb"`
+	MemoryTotalMB   int64               `json:"memoryTotalMb"`
+	SwapUsedMB      int64               `json:"swapUsedMb"`
+	SwapTotalMB     int64               `json:"swapTotalMb"`
+	DiskPath        string              `json:"diskPath"`
+	DiskFreeBytes   int64               `json:"diskFreeBytes"`
+	DiskTotalBytes  int64               `json:"diskTotalBytes"`
+	NetworkRxPerSec int64               `json:"networkRxPerSec"`
+	NetworkTxPerSec int64               `json:"networkTxPerSec"`
+	TopProcesses    []types.ProcessInfo `json:"topProcesses"`
+}
+
+func (m *Manager) collectWindowsAndEmit(sessionID string, run *poller, start time.Time, probeResult <-chan *types.ProbeSample, encodingName string) {
+	var out string
+	var err error
+	if inputExec, ok := m.exec.(InputExecutor); ok {
+		out, err = inputExec.ExecWithInput(sessionID, windowsMonitorCommandLine, windowsMonitorScript, 8*time.Second)
+	} else {
+		err = fmt.Errorf("Windows monitor requires an SSH executor with stdin support")
+	}
+	decodedOut := decodeRemoteText(out, encodingName)
+	metrics, parseErr := parseWindowsMetrics(sessionID, decodedOut)
+	metrics.Online = err == nil && parseErr == nil
+	metrics.LatencyMs = time.Since(start).Milliseconds()
+	metrics.UpdatedAt = time.Now()
+	if parseErr != nil {
+		metrics.Error = parseErr.Error()
+	}
+	if err != nil {
+		metrics.Error = decodeWindowsError(err.Error(), encodingName)
+	}
+
+	var sample *types.ProbeSample
+	if probeResult != nil {
+		select {
+		case sample = <-probeResult:
+		case <-run.stop:
+			return
+		}
+	}
+
+	m.mu.Lock()
+	if m.running[sessionID] != run {
+		m.mu.Unlock()
+		return
+	}
+	history := m.latest[sessionID].ProbeHistory
+	if sample != nil {
+		const limit = 20
+		history = append(append([]types.ProbeSample(nil), history[max(0, len(history)-limit+1):]...), *sample)
+	}
+	metrics.ProbeHistory = history
+	m.latest[sessionID] = metrics
+	m.mu.Unlock()
+	if m.emit != nil {
+		m.emit("monitor:update", metrics)
+	}
+}
+
+func parseWindowsMetrics(sessionID, output string) (types.Metrics, error) {
+	metrics := types.Metrics{SessionID: sessionID, OS: "windows", TopProcesses: []types.ProcessInfo{}}
+	marker := strings.LastIndex(output, windowsMonitorMarker)
+	if marker < 0 {
+		return metrics, fmt.Errorf("Windows monitor returned no metrics payload")
+	}
+	encoded := strings.Fields(output[marker+len(windowsMonitorMarker):])
+	if len(encoded) == 0 {
+		return metrics, fmt.Errorf("Windows monitor returned an empty metrics payload")
+	}
+	data, err := base64.StdEncoding.DecodeString(encoded[0])
+	if err != nil {
+		return metrics, fmt.Errorf("Windows monitor returned invalid metrics encoding")
+	}
+	var payload windowsMonitorPayload
+	if err := json.Unmarshal(data, &payload); err != nil {
+		return metrics, fmt.Errorf("Windows monitor returned invalid metrics data")
+	}
+	metrics.Uptime = payload.Uptime
+	metrics.CPUCount = payload.CPUCount
+	metrics.CPUPercent = payload.CPUPercent
+	metrics.MemoryUsedMB = payload.MemoryUsedMB
+	metrics.MemoryTotalMB = payload.MemoryTotalMB
+	metrics.MemoryPercent = safePercent(payload.MemoryUsedMB, payload.MemoryTotalMB)
+	metrics.SwapUsedMB = payload.SwapUsedMB
+	metrics.SwapTotalMB = payload.SwapTotalMB
+	metrics.DiskPath = payload.DiskPath
+	metrics.DiskUsed = humanBytes(payload.DiskTotalBytes - payload.DiskFreeBytes)
+	metrics.DiskTotal = humanBytes(payload.DiskTotalBytes)
+	metrics.DiskPercent = safePercent(payload.DiskTotalBytes-payload.DiskFreeBytes, payload.DiskTotalBytes)
+	metrics.NetworkRxPerSec = payload.NetworkRxPerSec
+	metrics.NetworkTxPerSec = payload.NetworkTxPerSec
+	metrics.TopProcesses = payload.TopProcesses
+	return metrics, nil
+}
+
+func humanBytes(bytes int64) string {
+	megabytes := float64(max(0, bytes)) / 1024 / 1024
+	if megabytes >= 1024 {
+		return fmt.Sprintf("%.1f GB", megabytes/1024)
+	}
+	return fmt.Sprintf("%.0f MB", megabytes)
+}
+
+func safePercent(value, total int64) float64 {
+	if total <= 0 || value <= 0 {
+		return 0
+	}
+	return float64(value) / float64(total) * 100
+}
+
+func decodeRemoteText(value, encodingName string) string {
+	decoded, err := termio.DecodeBytes([]byte(value), encodingName)
+	if err != nil {
+		return value
+	}
+	return strings.ToValidUTF8(decoded, "�")
+}
+
+func decodeWindowsError(value, encodingName string) string {
+	if types.NormalizeTerminalEncoding(encodingName) == "utf-8" && !utf8.ValidString(value) {
+		return decodeRemoteText(value, "gbk")
+	}
+	return decodeRemoteText(value, encodingName)
+}
+
+func remoteEncoding(exec Executor, sessionID string) string {
+	if configured, ok := exec.(interface{ RemoteEncoding(string) string }); ok {
+		return configured.RemoteEncoding(sessionID)
+	}
+	return "utf-8"
+}
+
 func parseOS(text string) string {
 	lower := strings.ToLower(text)
 	if strings.Contains(lower, "ubuntu") {
@@ -310,6 +535,9 @@ func parseOS(text string) string {
 	}
 	if strings.Contains(lower, "darwin") {
 		return "macos"
+	}
+	if strings.Contains(lower, "windows") || strings.Contains(lower, "microsoft") {
+		return "windows"
 	}
 	if strings.Contains(lower, "freebsd") {
 		return "freebsd"

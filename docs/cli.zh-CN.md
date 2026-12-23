@@ -159,4 +159,6 @@ JSON 中的 `blocked: false` 只表示 gxShell 没有停止这次请求，不表
 
 保护仅覆盖同一个 GUI 进程内完成后 30 分钟，重启后不保留。不要在 GUI 重启或保护过期后盲目重试修改操作。缓存有容量限制；结果无法保留时，仍保留编号并拒绝重复执行。旧版 GUI 不支持这一能力时，显式携带重试编号的新版 CLI 会在发送命令前退出。
 
+Raw CLI 设备未返回命令退出状态时，结果为 `outcome: unverified`、`remoteState: unknown`，保留输出并省略 `exitCode`。CLI 返回 1。后台任务的 `unverified` 状态表示已结束输出采集，请核对设备状态后再决定是否重试。
+
 `cancelRequested` 只表示取消已请求。`remoteState` 的 `not_started` 表示命令尚未启动，`exited` 表示已收到远端 shell 退出结果，`unknown` 表示需要检查远端进程或服务。shell 退出不代表后台子进程全部结束。

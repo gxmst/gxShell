@@ -5,6 +5,10 @@ import "strings"
 // These names are shared by persisted settings and SSH byte conversion.
 func NormalizeTerminalEncoding(value string) string {
 	switch strings.ToLower(strings.TrimSpace(value)) {
+	case "", "auto", "automatic", "detect", "system":
+		return "auto"
+	case "utf-8", "utf8":
+		return "utf-8"
 	case "gbk", "cp936":
 		return "gbk"
 	case "gb18030":
@@ -14,7 +18,7 @@ func NormalizeTerminalEncoding(value string) string {
 	case "windows-1252", "cp1252":
 		return "windows-1252"
 	default:
-		return "utf-8"
+		return "auto"
 	}
 }
 

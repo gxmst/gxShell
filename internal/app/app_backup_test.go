@@ -1,19 +1,26 @@
 package app
 
 import (
+	"bufio"
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"gxShell/backend/backup"
 	"gxShell/backend/config"
+	"gxShell/backend/networkproxy"
+	"gxShell/backend/sessionlog"
 	"gxShell/backend/types"
 
 	"golang.org/x/crypto/ssh"
@@ -133,21 +140,21 @@ func TestBackupKnownHostsKeepsExistingTrustAndAddsUnknownHosts(t *testing.T) {
 	other, _ := backupTestKey(t)
 	existing := knownhosts.Line([]string{"host-a"}, key) + "\n"
 	incoming := existing + knownhosts.Line([]string{"host-a", "host-b"}, other) + "\n"
-	merged, added, warnings, err := mergeBackupKnownHosts(existing, incoming)
+	merged, added, warnings, err := backup.MergeKnownHosts(existing, incoming)
 	if err != nil || added != 1 || len(warnings) != 1 {
 		t.Fatalf("unexpected merge: added=%d warnings=%v err=%v", added, warnings, err)
 	}
 	if merged != existing+knownhosts.Line([]string{"host-b"}, other)+"\n" {
 		t.Fatal("existing trust was replaced or host-b was lost")
 	}
-	if _, _, _, err := mergeBackupKnownHosts("", "host-a ssh-ed25519 invalid\n"); err == nil {
+	if _, _, _, err := backup.MergeKnownHosts("", "host-a ssh-ed25519 invalid\n"); err == nil {
 		t.Fatal("invalid host key accepted")
 	}
-	if _, _, _, err := mergeBackupKnownHosts("", existing+knownhosts.Line([]string{"host-a"}, other)); err == nil {
+	if _, _, _, err := backup.MergeKnownHosts("", existing+knownhosts.Line([]string{"host-a"}, other)); err == nil {
 		t.Fatal("conflicting source keys accepted")
 	}
 	hashed := knownhosts.Line([]string{knownhosts.HashHostname("host-a")}, key) + "\n"
-	if merged, added, _, err := mergeBackupKnownHosts("", hashed); err != nil || merged != hashed || added != 1 {
+	if merged, added, _, err := backup.MergeKnownHosts("", hashed); err != nil || merged != hashed || added != 1 {
 		t.Fatalf("hashed host key lost: %v", err)
 	}
 }
@@ -203,8 +210,74 @@ func TestBackupPreviewRemapsKeysAndWorkspacesWithoutExposingCredentials(t *testi
 	}
 }
 
+func TestCommandEditsPreserveConcurrentCreates(t *testing.T) {
+	a := backupTestApp(t)
+	start := make(chan struct{})
+	var workers sync.WaitGroup
+	created := make(chan string, 12)
+	for range cap(created) {
+		workers.Go(func() {
+			<-start
+			cmd, err := a.CreateCommand(types.CommandTemplate{Name: "status", Command: "uptime"})
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			created <- cmd.ID
+		})
+	}
+	close(start)
+	workers.Wait()
+	close(created)
+	commands, err := a.ListCommands()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stored := make(map[string]bool)
+	for _, cmd := range commands {
+		stored[cmd.ID] = true
+	}
+	for id := range created {
+		if !stored[id] {
+			t.Errorf("lost successful create %s", id)
+		}
+	}
+}
+
+func TestBackupKeepAliveCompatibility(t *testing.T) {
+	for _, interval := range []int{-1, 0, 75} {
+		a := backupTestApp(t)
+		payload := backupTestPayload()
+		payload.Settings.KeepAliveIntervalSec = interval
+		plain, err := json.Marshal(payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := interval
+		if interval == -1 {
+			plain = []byte(strings.Replace(string(plain), `"keepAliveIntervalSec":-1,`, "", 1))
+			want = config.DefaultSettings().KeepAliveIntervalSec
+		}
+		const passphrase = "test settings import"
+		envelope, err := encryptBackup(plain, passphrase)
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, err := json.Marshal(envelope)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := a.previewBackupBytesLocked(data, passphrase, "[]", "keep", true); err != nil {
+			t.Fatal(err)
+		}
+		if got := a.backupPending.settings.KeepAliveIntervalSec; got != want {
+			t.Fatalf("keep-alive = %d, want %d for input %d", got, want, interval)
+		}
+	}
+}
+
 func TestBackupApplyAndStalePreview(t *testing.T) {
-	for _, stale := range []string{"", "profiles", "workspaces", "expired"} {
+	for _, stale := range []string{"", "profiles", "commands", "workspaces", "expired"} {
 		t.Run(stale, func(t *testing.T) {
 			a := backupTestApp(t)
 			payload := backupTestPayload()
@@ -220,6 +293,10 @@ func TestBackupApplyAndStalePreview(t *testing.T) {
 			switch stale {
 			case "profiles":
 				_ = a.store.SaveProfiles([]types.Profile{{ID: "edited"}})
+			case "commands":
+				if _, err := a.CreateCommand(types.CommandTemplate{Name: "added later"}); err != nil {
+					t.Fatal(err)
+				}
 			case "workspaces":
 				workspaces = "changed"
 			case "expired":
@@ -250,6 +327,104 @@ func TestBackupApplyAndStalePreview(t *testing.T) {
 				t.Fatal("preview token reused")
 			}
 		})
+	}
+}
+
+func TestBackupApplyReappliesLocalRuntimePolicies(t *testing.T) {
+	a := backupTestApp(t)
+	settings, err := a.store.GetSettings()
+	if err != nil {
+		t.Fatal(err)
+	}
+	settings.Proxy = types.ProxySettings{Mode: "manual", SSH: true}
+	settings.SessionLogRetention = types.SessionLogRetentionSettings{Enabled: true, MaxAgeDays: 1, MaxTotalMB: 100}
+
+	proxy, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer proxy.Close()
+	settings.Proxy.URL = "http://" + proxy.Addr().String()
+	if err := a.store.SaveSettings(settings); err != nil {
+		t.Fatal(err)
+	}
+	proxyRequest := make(chan string, 1)
+	proxyError := make(chan error, 1)
+	go func() {
+		conn, err := proxy.Accept()
+		if err != nil {
+			proxyError <- err
+			return
+		}
+		defer conn.Close()
+		reader := bufio.NewReader(conn)
+		request, err := reader.ReadString('\n')
+		if err != nil {
+			proxyError <- err
+			return
+		}
+		for {
+			line, err := reader.ReadString('\n')
+			if err != nil {
+				proxyError <- err
+				return
+			}
+			if line == "\r\n" {
+				break
+			}
+		}
+		_, err = conn.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n"))
+		proxyRequest <- request
+		proxyError <- err
+	}()
+
+	logDir := filepath.Join(a.store.DataDir(), "session-logs")
+	logs := sessionlog.NewManager(logDir, nil)
+	writer, err := logs.New("old-session", types.SessionLogSettings{Enabled: true}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := os.ReadDir(logDir)
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("read created log: entries=%d err=%v", len(entries), err)
+	}
+	oldLog := filepath.Join(logDir, entries[0].Name())
+	oldTime := time.Now().Add(-48 * time.Hour)
+	if err := os.Chtimes(oldLog, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+
+	// These policies are deliberately local and are retained by the backup plan.
+	// Start the managers with stale runtime state to verify ApplyBackup reconciles them.
+	a.networkProxy = networkproxy.New()
+	a.sessionLogs = logs
+	plan, err := a.planBackup(backupTestPayload(), "[]", "keep", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.backupPending = plan
+	if err := a.ApplyBackup(plan.preview.Token, "[]"); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	conn, err := a.networkProxy.DialContext(ctx, "tcp", "example.invalid:22")
+	if err != nil {
+		t.Fatalf("restored SSH proxy did not accept a tunnel: %v", err)
+	}
+	_ = conn.Close()
+	if err := <-proxyError; err != nil {
+		t.Fatal(err)
+	}
+	if request := <-proxyRequest; request != "CONNECT example.invalid:22 HTTP/1.1\r\n" {
+		t.Fatalf("proxy request = %q", request)
+	}
+	if _, err := os.Stat(oldLog); !os.IsNotExist(err) {
+		t.Fatalf("retention policy did not remove old log: %v", err)
 	}
 }
 

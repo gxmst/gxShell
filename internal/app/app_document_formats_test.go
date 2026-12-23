@@ -37,7 +37,7 @@ func TestNamedDocumentLinksRetainFileAuthorization(t *testing.T) {
 		t.Fatal(err)
 	}
 	if content, err := a.ReadLocalFile(dockerfile); err != nil || content.Content != "FROM scratch\n" {
-		t.Fatalf("read named document: %q %v", content, err)
+		t.Fatalf("read named document: %+v %v", content, err)
 	}
 	if _, err := a.ReadLocalMarkdownResourceDataURL(readme, "Dockerfile"); err == nil {
 		t.Fatal("document accepted as an image")

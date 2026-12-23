@@ -2,7 +2,7 @@ import { lazy, Suspense, useCallback, useEffect, useId, useMemo, useRef, useStat
 import clsx from "clsx";
 import { ArrowUpRight, Bot, ChevronDown, ChevronRight, Clock, Edit3, FileText, Folder, FolderOpen, MoreHorizontal, PanelLeftClose, PanelLeftOpen, Play, Plus, Search, Server, Settings, Star, Trash2, X, Zap } from "lucide-react";
 import { types } from "../../../wailsjs/go/models";
-import { TraceRoute, PingHost, UpdateSettings } from "../../../wailsjs/go/app/App";
+import { TraceRoute, PingHost, UpdateSidebarLayout } from "../../../wailsjs/go/app/App";
 import type { AutomationActivityRecord, AutomationIndicator, Drawer, RecentMarkdownItem, Tab, Toast } from "../../types";
 import type { AppContextMenu } from "../../hooks/useTerminal";
 import { drawerIcon } from "../../constants";
@@ -12,12 +12,15 @@ import { t, navLabel } from "../../i18n";
 import { DocumentPanel } from "./DocumentPanel";
 import type { DocumentOutline } from "../../utils/documentPresentation";
 import { MonitorPanel } from "../MonitorPanel/MonitorPanel";
+import { FleetOverview } from "../MonitorPanel/FleetOverview";
 import { NetworkPathCard } from "../NetworkPathCard/NetworkPathCard";
 import { MemoryCard } from "../MemoryCard/MemoryCard";
 import { MonitorDetailCard, type MonitorDetailKind } from "../MonitorDetailCard/MonitorDetailCard";
 import { CliTrustIndicator } from "../CliTrustIndicator/CliTrustIndicator";
 import { ServerOsIcon } from "../common/ServerOsIcon";
 import { detectServerOs, type ServerOsType } from "../../utils/serverOs";
+import { useActiveIndicator } from "../../hooks/useActiveIndicator";
+import { useAnimatedPresence } from "../../hooks/useAnimatedPresence";
 
 type FloatKey = "path" | "memory" | MonitorDetailKind;
 type PrimaryNav = "connections" | "files" | "documents" | "tools";
@@ -43,6 +46,31 @@ function DrawerFallback() {
 }
 
 const toolDrawers: Drawer[] = ["commands", "tunnels", "containers", "services", "firewall", "cron", "websites", "logs", "recordings"];
+
+function ToolNavigation({ drawer, select, lang }: { drawer: Drawer; select: (item: Drawer) => void; lang: string }) {
+  const strip = useRef<HTMLDivElement>(null);
+  const indicator = useActiveIndicator(strip, ".subnav-chip-active", drawer);
+  return (
+    <div ref={strip} className="subnav-strip" data-indicator-ready={indicator.ready}>
+      <span className={clsx("subnav-indicator", indicator.animated && "sliding-indicator-animated")} style={indicator.style} aria-hidden="true" />
+      {toolDrawers.map((item) => (
+        <button key={item} className={clsx("subnav-chip", drawer === item && "subnav-chip-active")} aria-pressed={drawer === item} onClick={() => select(item)} title={navLabel(item, lang)}>
+          {drawerIcon(item, 13)}
+          <span>{navLabel(item, lang)}</span>
+        </button>
+      ))}
+    </div>
+  );
+}
+
+function ServerGroupItems({ open, children }: { open: boolean; children: () => React.ReactNode }) {
+  const items = useAnimatedPresence(open);
+  return (
+    <div className="srv-group-items" data-expanded={open}>
+      {items.present && <div {...items.exitProps}>{children()}</div>}
+    </div>
+  );
+}
 
 const FOLDED_GROUPS_KEY = "gx:foldedServerGroups";
 const MONITOR_COLLAPSED_KEY = "gx:monitorCollapsed";
@@ -118,9 +146,13 @@ export function Sidebar(props: {
   onDeleteCommand: (id: string) => void;
   onNewCommand: () => void;
   onSaveSettings: (settings: types.AppSettings) => void | Promise<void>;
+  onOpenSettingsWindow?: () => void;
+  onSelectTab?: (id: string) => void;
+  onOpenSessionPanel?: (kind: "sftp" | "monitor", tab: Tab) => void;
   onSettingsDirtyChange?: (dirty: boolean, save: () => Promise<boolean>) => void;
   onOpenData: () => void;
   onPlayRecording: (name: string) => void;
+  onExecContainer?: (container: types.ContainerInfo) => void;
   onOpenLog: (name: string, sessionLog?: boolean) => void;
   getTerminalLines: (id: string, lineCount: number) => string;
   activeTabId: string;
@@ -131,10 +163,17 @@ export function Sidebar(props: {
   automationByProfile?: Record<string, AutomationIndicator>;
 }) {
   const lang = props.settings?.language || "en";
-  const [splitPct, setSplitPct] = useState(56);
+  const [customSplitPct, setCustomSplitPct] = useState<number | null>(() =>
+    props.settings?.sidebarSplitPct ? props.settings.sidebarSplitPct : null,
+  );
+  const defaultSplitPct = props.profiles.length > 0 && props.profiles.length <= 4 ? 44 : 52;
+  const splitPct = customSplitPct ?? defaultSplitPct;
   const [serverSegment, setServerSegment] = useState<ServerSegment>("all");
   const serverTabsId = useId();
   const [filterQuery, setFilterQuery] = useState("");
+  const railNavRef = useRef<HTMLElement>(null);
+  const segmentControlRef = useRef<HTMLDivElement>(null);
+  const fleetSwitchRef = useRef<HTMLDivElement>(null);
   const dragRef = useRef({ active: false, startY: 0, startPct: 0 });
   const splitRef = useRef(splitPct);
   splitRef.current = splitPct;
@@ -158,6 +197,26 @@ export function Sidebar(props: {
       return true;
     }
   });
+  const [monitorView, setMonitorView] = useState<"current" | "fleet">("current");
+  const connectedSshTabs = useMemo(
+    () => (props.tabs || []).filter((tab) => !tab.local && tab.type !== "markdown" && tab.state === "connected"),
+    [props.tabs],
+  );
+  const showFleetSwitch = connectedSshTabs.length >= 2;
+  const activeMonitorView = showFleetSwitch && monitorView === "fleet" ? "fleet" : "current";
+  const inConnectionsView = primaryForDrawer(props.drawer) === "connections";
+  const railIndicatorKey = !props.onOpenSettingsWindow && props.drawer === "settings" ? "settings" : primaryForDrawer(props.drawer);
+  const railIndicator = useActiveIndicator(railNavRef, ".rail-btn-active", railIndicatorKey);
+  const segmentIndicator = useActiveIndicator(
+    segmentControlRef,
+    ".segment-btn-active",
+    inConnectionsView && props.profiles.length > 0 ? serverSegment : "",
+  );
+  const fleetIndicator = useActiveIndicator(
+    fleetSwitchRef,
+    ".fleet-mode-btn-active",
+    inConnectionsView && showFleetSwitch && !monitorCollapsed ? activeMonitorView : "",
+  );
 
   const toggleMonitorCollapsed = useCallback(() => {
     setMonitorCollapsed((previous) => {
@@ -214,7 +273,8 @@ export function Sidebar(props: {
   const groupedSections = useMemo(() => {
     const byGroup = new Map<string, types.Profile[]>();
     props.profiles.filter(matchesServerFilter).forEach((profile) => {
-      const key = profile.group || "";
+      const raw = (profile.group || "").trim();
+      const key = (!raw || raw.toLowerCase() === "default" || raw === "默认") ? "" : raw;
       const existing = byGroup.get(key);
       if (existing) existing.push(profile);
       else byGroup.set(key, [profile]);
@@ -224,6 +284,7 @@ export function Sidebar(props: {
       .sort((left, right) => (left === "" ? 1 : right === "" ? -1 : left.localeCompare(right)))
       .map((key) => ({
         key: `group:${key}`,
+        isDefault: key === "",
         label: key || t(lang, "defaultGroup"),
         profiles: (byGroup.get(key) || []).slice().sort((left, right) => (
           Number(right.favorite) - Number(left.favorite)
@@ -267,7 +328,7 @@ export function Sidebar(props: {
 
   useEffect(() => {
     if (props.settings?.sidebarSplitPct) {
-      setSplitPct(props.settings.sidebarSplitPct);
+      setCustomSplitPct(props.settings.sidebarSplitPct);
     }
   }, [props.settings?.sidebarSplitPct]);
 
@@ -282,7 +343,7 @@ export function Sidebar(props: {
     if (!parent || parent.clientHeight <= 0) return;
     const dy = e.clientY - dragRef.current.startY;
     const maxPct = Math.max(20, Math.min(75, dragRef.current.startPct + (dy / parent.clientHeight) * 100));
-    setSplitPct(maxPct);
+    setCustomSplitPct(maxPct);
   }, []);
 
   const onDragEnd = useCallback(() => {
@@ -293,8 +354,7 @@ export function Sidebar(props: {
     if (!dragRef.current.active) return;
     dragRef.current.active = false;
     if (props.settings) {
-      const next = new types.AppSettings({ ...props.settings, sidebarSplitPct: Math.round(splitRef.current) });
-      UpdateSettings(next).catch(() => {});
+      UpdateSidebarLayout(0, Math.round(splitRef.current)).catch(() => {});
     }
   }, [props.settings]);
 
@@ -387,7 +447,13 @@ export function Sidebar(props: {
     return (
       <div
         key={profile.id}
-        className={clsx("server-row group", isActiveTab && "server-row-active", isConnected && "server-row-connected", automation && "server-row-automation")}
+        className={clsx(
+          "server-row group",
+          isActiveTab && "server-row-active",
+          isConnected && "server-row-connected",
+          automation && "server-row-automation",
+          profile.color && `env-accent-${profile.color}`,
+        )}
         title={`${profile.name ? `${profile.name}
 ` : ""}${fullTarget} (${statusLabel})`}
       >
@@ -466,7 +532,12 @@ export function Sidebar(props: {
           }}
         />
       )}
-      <nav className="activity-rail" aria-label={t(lang, "primaryNavigation")}>
+      <nav className="activity-rail" ref={railNavRef} data-indicator-ready={railIndicator.ready ? "true" : "false"} aria-label={t(lang, "primaryNavigation")}>
+        <span
+          className={clsx("rail-active-indicator", railIndicator.animated && "sliding-indicator-animated")}
+          aria-hidden="true"
+          style={railIndicator.style}
+        />
         {(["connections", "files", "documents", "tools"] as PrimaryNav[]).map((item) => (
           <button
             key={item}
@@ -495,11 +566,17 @@ export function Sidebar(props: {
         </button>
         <button
           type="button"
-          className={clsx("rail-btn", props.drawer === "settings" && "rail-btn-active")}
+          className={clsx("rail-btn", !props.onOpenSettingsWindow && props.drawer === "settings" && "rail-btn-active")}
           aria-label={navLabel("settings", lang)}
-          aria-current={props.drawer === "settings" ? "page" : undefined}
+          aria-current={!props.onOpenSettingsWindow && props.drawer === "settings" ? "page" : undefined}
           title={navLabel("settings", lang)}
-          onClick={() => activateSection(props.drawer === "settings", () => props.setDrawer("settings"))}
+          onClick={() => {
+            if (props.onOpenSettingsWindow) {
+              props.onOpenSettingsWindow();
+              return;
+            }
+            activateSection(props.drawer === "settings", () => props.setDrawer("settings"));
+          }}
         >
           <Settings size={17} />
         </button>
@@ -516,6 +593,7 @@ export function Sidebar(props: {
       </nav>
       <section
         className={clsx("side-content", !isMonitor && "side-content-tool", isMonitor && monitorCollapsed && "side-content-monitor-collapsed")}
+        ref={element => { if (element) element.inert = props.collapsed; }}
         data-section={sectionKey}
         style={isMonitor && !monitorCollapsed ? ({ ["--side-split" as string]: `${splitPct}%` } as React.CSSProperties) : undefined}
       >
@@ -552,7 +630,12 @@ export function Sidebar(props: {
                       </button>
                     )}
                   </label>
-                  <div className="segment-control" role="tablist" aria-label={t(lang, "servers")} onKeyDown={handleTabKeyDown}>
+                  <div className="segment-control" ref={segmentControlRef} data-indicator-ready={segmentIndicator.ready ? "true" : "false"} role="tablist" aria-label={t(lang, "servers")} onKeyDown={handleTabKeyDown}>
+                    <span
+                      className={clsx("segment-indicator", segmentIndicator.animated && "sliding-indicator-animated")}
+                      aria-hidden="true"
+                      style={segmentIndicator.style}
+                    />
                     {([
                       ["all", t(lang, "allGroups")],
                       ["favorites", t(lang, "favorites")],
@@ -577,96 +660,144 @@ export function Sidebar(props: {
               )}
             </div>
             <div className="server-list" id={`${serverTabsId}-panel`} role={props.profiles.length ? "tabpanel" : undefined} aria-labelledby={props.profiles.length ? `${serverTabsId}-${serverSegment}` : undefined} tabIndex={props.profiles.length ? 0 : undefined}>
-              {props.profiles.length === 0 ? (
-                <div className="empty-state">
-                  <div className="empty-state-icon"><Server size={22} /></div>
-                  <div className="empty-state-title">{t(lang, "emptyServersTitle")}</div>
-                  <div className="empty-state-text">{t(lang, "emptyServersHint")}</div>
-                  <button className="btn-primary empty-state-action" onClick={props.onNewProfile}><Plus size={13} /> {t(lang, "newConnection")}</button>
-                </div>
-              ) : serverSegment === "favorites" ? (
-                favoriteProfiles.length > 0 ? favoriteProfiles.map((profile) => renderServerRow(profile)) : (
-                  <div className="server-list-empty">
-                    <Star size={18} />
-                    <span>{t(lang, normalizedQuery ? "noMatchingServers" : "noFavorites")}</span>
-                    {normalizedQuery && <button type="button" className="btn-secondary" onClick={() => setFilterQuery("")}>{t(lang, "clearFilter")}</button>}
+              <div className="server-list-transition ui-enter" key={serverSegment}>
+                {props.profiles.length === 0 ? (
+                  <div className="empty-state">
+                    <div className="empty-state-icon"><Server size={22} /></div>
+                    <div className="empty-state-title">{t(lang, "emptyServersTitle")}</div>
+                    <div className="empty-state-text">{t(lang, "emptyServersHint")}</div>
+                    <button className="btn-primary empty-state-action" onClick={props.onNewProfile}><Plus size={13} /> {t(lang, "newConnection")}</button>
                   </div>
-                )
-              ) : serverSegment === "recent" ? (
-                recentProfiles.length > 0 ? recentProfiles.map((profile) => renderServerRow(profile)) : (
-                  <div className="server-list-empty">
-                    <Clock size={18} />
-                    <span>{t(lang, normalizedQuery ? "noMatchingServers" : "noRecentConnections")}</span>
-                    {normalizedQuery && <button type="button" className="btn-secondary" onClick={() => setFilterQuery("")}>{t(lang, "clearFilter")}</button>}
-                  </div>
-                )
-              ) : groupedSections.length > 0 ? (
-                groupedSections.map((section) => {
-                  const folded = !normalizedQuery && foldedGroups.has(section.key);
-                  return (
-                    <div key={section.key} className="srv-group">
-                      <button
-                        type="button"
-                        className="srv-group-head"
-                        aria-expanded={!folded}
-                        disabled={!!normalizedQuery}
-                        onClick={() => toggleGroup(section.key)}
-                        title={section.label}
-                      >
-                        <ChevronRight size={11} className={clsx("srv-group-chev", !folded && "srv-group-chev-open")} aria-hidden="true" />
-                        <span className="srv-group-title">{section.label}</span>
-                        <span className="srv-group-count">{section.profiles.length}</span>
-                      </button>
-                      {!folded && section.profiles.map((profile) => renderServerRow(profile))}
+                ) : serverSegment === "favorites" ? (
+                  favoriteProfiles.length > 0 ? favoriteProfiles.map((profile) => renderServerRow(profile)) : (
+                    <div className="server-list-empty">
+                      <Star size={18} />
+                      <span>{t(lang, normalizedQuery ? "noMatchingServers" : "noFavorites")}</span>
+                      {normalizedQuery && <button type="button" className="btn-secondary" onClick={() => setFilterQuery("")}>{t(lang, "clearFilter")}</button>}
                     </div>
-                  );
-                })
-              ) : (
-                <div className="server-list-empty">
-                  <Search size={18} />
-                  <span>{t(lang, "noMatchingServers")}</span>
-                  <button type="button" className="btn-secondary" onClick={() => setFilterQuery("")}>{t(lang, "clearFilter")}</button>
-                </div>
-              )}
+                  )
+                ) : serverSegment === "recent" ? (
+                  recentProfiles.length > 0 ? recentProfiles.map((profile) => renderServerRow(profile)) : (
+                    <div className="server-list-empty">
+                      <Clock size={18} />
+                      <span>{t(lang, normalizedQuery ? "noMatchingServers" : "noRecentConnections")}</span>
+                      {normalizedQuery && <button type="button" className="btn-secondary" onClick={() => setFilterQuery("")}>{t(lang, "clearFilter")}</button>}
+                    </div>
+                  )
+                ) : groupedSections.length === 1 && groupedSections[0].isDefault ? (
+                  groupedSections[0].profiles.map((profile) => renderServerRow(profile))
+                ) : groupedSections.length > 0 ? (
+                  groupedSections.map((section) => {
+                    const folded = !normalizedQuery && foldedGroups.has(section.key);
+                    return (
+                      <div key={section.key} className="srv-group">
+                        <button
+                          type="button"
+                          className="srv-group-head"
+                          aria-expanded={!folded}
+                          disabled={!!normalizedQuery}
+                          onClick={() => toggleGroup(section.key)}
+                          title={section.label}
+                        >
+                          <ChevronRight size={11} className={clsx("srv-group-chev", !folded && "srv-group-chev-open")} aria-hidden="true" />
+                          <span className="srv-group-title">{section.label}</span>
+                          <span className="srv-group-count">{section.profiles.length}</span>
+                        </button>
+                        <ServerGroupItems open={!folded}>
+                          {() => section.profiles.map(renderServerRow)}
+                        </ServerGroupItems>
+                      </div>
+                    );
+                  })
+                ) : (
+                  <div className="server-list-empty">
+                    <Search size={18} />
+                    <span>{t(lang, "noMatchingServers")}</span>
+                    <button type="button" className="btn-secondary" onClick={() => setFilterQuery("")}>{t(lang, "clearFilter")}</button>
+                  </div>
+                )}
+              </div>
             </div>
 
             {!monitorCollapsed && <div className="split-handle" onMouseDown={onDragStart} />}
 
             <div className={clsx("current-server-block", monitorCollapsed && "current-server-block-collapsed")}>
               <div className="section-title subtle current-server-title-bar">
-                <span>{t(lang, "currentServer")}</span>
-                <button
-                  type="button"
-                  className="current-server-toggle-btn"
-                  onClick={toggleMonitorCollapsed}
-                  title={t(lang, monitorCollapsed ? "expandMonitor" : "collapseMonitor")}
-                  aria-label={t(lang, monitorCollapsed ? "expandMonitor" : "collapseMonitor")}
-                >
-                  <ChevronDown size={13} className={clsx("current-server-toggle-icon", monitorCollapsed && "current-server-toggle-collapsed")} />
-                </button>
+                <span>{activeMonitorView === "fleet" ? `${t(lang, "fleetOverview")} (${connectedSshTabs.length})` : t(lang, "currentServer")}</span>
+                <div className="flex items-center gap-1.5">
+                  {showFleetSwitch && !monitorCollapsed && (
+                    <div className="fleet-mode-switch" ref={fleetSwitchRef} data-indicator-ready={fleetIndicator.ready ? "true" : "false"} role="tablist" aria-label={t(lang, "fleetOverview")}>
+                      <span
+                        className={clsx("fleet-mode-indicator", fleetIndicator.animated && "sliding-indicator-animated")}
+                        aria-hidden="true"
+                        style={fleetIndicator.style}
+                      />
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={activeMonitorView === "current"}
+                        className={clsx("fleet-mode-btn", activeMonitorView === "current" && "fleet-mode-btn-active")}
+                        onClick={() => setMonitorView("current")}
+                      >
+                        {t(lang, "fleetSingle")}
+                      </button>
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={activeMonitorView === "fleet"}
+                        className={clsx("fleet-mode-btn", activeMonitorView === "fleet" && "fleet-mode-btn-active")}
+                        onClick={() => setMonitorView("fleet")}
+                      >
+                        {t(lang, "fleetOverview")} ({connectedSshTabs.length})
+                      </button>
+                    </div>
+                  )}
+                  <button
+                    type="button"
+                    className="current-server-toggle-btn"
+                    onClick={toggleMonitorCollapsed}
+                    title={t(lang, monitorCollapsed ? "expandMonitor" : "collapseMonitor")}
+                    aria-label={t(lang, monitorCollapsed ? "expandMonitor" : "collapseMonitor")}
+                  >
+                    <ChevronDown size={13} className={clsx("current-server-toggle-icon", monitorCollapsed && "current-server-toggle-collapsed")} />
+                  </button>
+                </div>
               </div>
               <div className="tool-body">
-                <MonitorPanel
-                  active={props.active}
-                  locale={lang}
-                  collapsed={monitorCollapsed}
-                  onExpand={() => {
-                    setMonitorCollapsed(false);
-                    try { localStorage.setItem(MONITOR_COLLAPSED_KEY, "false"); } catch {}
-                  }}
-                  onStart={props.onStartMonitor}
-                  onCpuClick={props.active ? () => openFloat("cpu") : undefined}
-                  onPingClick={props.active ? () => openFloat("path") : undefined}
-                  onNetworkClick={props.active ? () => openFloat("network") : undefined}
-                  onDiskClick={props.active ? () => openFloat("disk") : undefined}
-                  onMemClick={props.active ? () => openFloat("memory") : undefined}
-                />
+                {activeMonitorView === "fleet" && !monitorCollapsed ? (
+                  <FleetOverview
+                    tabs={connectedSshTabs}
+                    activeTabId={props.activeTabId}
+                    locale={lang}
+                    onFocusTab={props.onSelectTab}
+                    onOpenSftp={props.onOpenSessionPanel ? (tab) => props.onOpenSessionPanel!("sftp", tab) : undefined}
+                    onOpenMonitor={props.onOpenSessionPanel ? (tab) => props.onOpenSessionPanel!("monitor", tab) : undefined}
+                  />
+                ) : (
+                  <MonitorPanel
+                    active={props.active}
+                    locale={lang}
+                    collapsed={monitorCollapsed}
+                    onExpand={() => {
+                      setMonitorCollapsed(false);
+                      try { localStorage.setItem(MONITOR_COLLAPSED_KEY, "false"); } catch {}
+                    }}
+                    onStart={props.onStartMonitor}
+                    onCpuClick={props.active ? () => openFloat("cpu") : undefined}
+                    onPingClick={props.active ? () => openFloat("path") : undefined}
+                    onNetworkClick={props.active ? () => openFloat("network") : undefined}
+                    onDiskClick={props.active ? () => openFloat("disk") : undefined}
+                    onMemClick={props.active ? () => openFloat("memory") : undefined}
+                  />
+                )}
               </div>
             </div>
           </>
         )}
 
-        {activePrimary !== "connections" && props.drawer !== "ai" && <div className={clsx("tool-body-full", props.drawer === "settings" && "settings-host", props.drawer === "documents" && "documents-host", props.drawer === "sftp" && "files-host", activePrimary === "tools" && "tools-host")} key={`${activePrimary}-${props.drawer}`}><Suspense fallback={<DrawerFallback />}>
+        {activePrimary !== "connections" && props.drawer !== "ai" && <div className={clsx("tool-body-full", props.drawer === "settings" && "settings-host", props.drawer === "documents" && "documents-host", props.drawer === "sftp" && "files-host", activePrimary === "tools" && "tools-host")} key={activePrimary}>
+          {activePrimary === "tools" && <ToolNavigation drawer={props.drawer} select={props.setDrawer} lang={lang} />}
+          <Suspense fallback={<DrawerFallback />}>
           {props.drawer === "documents" && <DocumentPanel
             active={props.active} siblings={props.markdownSiblings || []}
             busy={props.markdownSiblingsBusy} error={props.markdownSiblingsError}
@@ -694,14 +825,6 @@ export function Sidebar(props: {
           )}
           {activePrimary === "tools" && (
             <>
-              <div className="subnav-strip">
-                {toolDrawers.map((item) => (
-                  <button key={item} className={clsx("subnav-chip", props.drawer === item && "subnav-chip-active")} onClick={() => props.setDrawer(item)} title={navLabel(item, lang)}>
-                    {drawerIcon(item, 13)}
-                    <span>{navLabel(item, lang)}</span>
-                  </button>
-                ))}
-              </div>
               {/* Keyed by the session as well as the drawer. These panels issue
                   commands against a specific session and then write the reply
                   back into their own state, so a reply that arrives after the
@@ -713,7 +836,7 @@ export function Sidebar(props: {
                 {props.drawer === "commands" && <CommandPanel commands={props.commands} tabs={props.tabs} active={props.active} locale={lang} onRun={props.onRunCommand} onRunInSession={props.onRunCommandInSession} onRunAll={props.onRunCommandAll} onEdit={props.onEditCommand} onDelete={props.onDeleteCommand} onNew={props.onNewCommand} />}
                 {props.drawer === "tunnels" && <TunnelPanel active={props.active} locale={lang} onNotify={notifyForSession} />}
                 {props.drawer === "logs" && <LogsPanel locale={lang} onOpenLog={props.onOpenLog} activities={props.activityHistory || []} />}
-                {props.drawer === "containers" && <ContainerPanel active={props.active} locale={lang} onNotify={notifyForSession} />}
+                {props.drawer === "containers" && <ContainerPanel active={props.active} locale={lang} onNotify={notifyForSession} onExecContainer={props.onExecContainer} />}
                 {props.drawer === "services" && <ServicePanel active={props.active} locale={lang} onNotify={notifyForSession} />}
                 {props.drawer === "firewall" && <FirewallPanel active={props.active} locale={lang} onNotify={notifyForSession} />}
                 {props.drawer === "cron" && <CronPanel active={props.active} locale={lang} onNotify={notifyForSession} />}

@@ -215,6 +215,10 @@ export namespace types {
 	    deleteKey?: string;
 	    localShell?: string;
 	    localStartDirectory?: string;
+	    copyOnSelect?: boolean;
+	    rightClickAction?: string;
+	    notifyOnLongCommand?: boolean;
+	    alertKeywords?: string;
 	
 	    static createFrom(source: any = {}) {
 	        return new TerminalSettings(source);
@@ -236,6 +240,10 @@ export namespace types {
 	        this.deleteKey = source["deleteKey"];
 	        this.localShell = source["localShell"];
 	        this.localStartDirectory = source["localStartDirectory"];
+	        this.copyOnSelect = source["copyOnSelect"];
+	        this.rightClickAction = source["rightClickAction"];
+	        this.notifyOnLongCommand = source["notifyOnLongCommand"];
+	        this.alertKeywords = source["alertKeywords"];
 	    }
 	}
 	export type HighlightRule = {
@@ -274,6 +282,7 @@ export namespace types {
 	    monitorEnabled: boolean;
 	    monitorIntervalSec: number;
 	    connectionTimeout: number;
+	    keepAliveIntervalSec?: number;
 	    highlightLevel: string;
 	    highlightRules?: HighlightRule[];
 	    sessionLog?: SessionLogSettings;
@@ -290,6 +299,8 @@ export namespace types {
 	    updateCheckEnabled: boolean;
 	    updateSkippedVersion?: string;
 	    consentDefaultsVersion: number;
+	    runbookDirs?: string[];
+	    reducedMotion?: boolean;
 	    ai: AiConfig;
 	
 	    static createFrom(source: any = {}) {
@@ -305,6 +316,7 @@ export namespace types {
 	        this.monitorEnabled = source["monitorEnabled"];
 	        this.monitorIntervalSec = source["monitorIntervalSec"];
 	        this.connectionTimeout = source["connectionTimeout"];
+	        this.keepAliveIntervalSec = source["keepAliveIntervalSec"];
 	        this.highlightLevel = source["highlightLevel"];
 	        this.highlightRules = source["highlightRules"];
 	        this.sessionLog = source["sessionLog"];
@@ -321,6 +333,8 @@ export namespace types {
 	        this.updateCheckEnabled = source["updateCheckEnabled"];
 	        this.updateSkippedVersion = source["updateSkippedVersion"];
 	        this.consentDefaultsVersion = source["consentDefaultsVersion"];
+	        this.runbookDirs = source["runbookDirs"];
+	        this.reducedMotion = source["reducedMotion"];
 	        this.ai = this.convertValues(source["ai"], AiConfig);
 	    }
 	
@@ -432,6 +446,7 @@ export namespace types {
 	}
 	export class DocumentContent {
 	    content: string;
+	    conflict: boolean;
 	    /**
 	     * Version is the fingerprint to send back as expectedVersion when saving.
 	     */
@@ -444,6 +459,7 @@ export namespace types {
 	    constructor(source: any = {}) {
 	        if ('string' === typeof source) source = JSON.parse(source);
 	        this.content = source["content"];
+	        this.conflict = source["conflict"];
 	        this.version = source["version"];
 	    }
 	}
@@ -461,6 +477,7 @@ export namespace types {
 	     * must send this as expectedVersion, or it will conflict again.
 	     */
 	    version: string;
+	    backupPath?: string;
 	
 	    static createFrom(source: any = {}) {
 	        return new DocumentSaveResult(source);
@@ -471,6 +488,7 @@ export namespace types {
 	        this.saved = source["saved"];
 	        this.conflict = source["conflict"];
 	        this.version = source["version"];
+	        this.backupPath = source["backupPath"];
 	    }
 	}
 
@@ -761,6 +779,7 @@ export namespace types {
 	    online: boolean;
 	    host: string;
 	    os?: string;
+	    diskPath?: string;
 	    uptime: string;
 	    loadAverage: string;
 	    cpuPercent: number;
@@ -792,6 +811,7 @@ export namespace types {
 	        this.online = source["online"];
 	        this.host = source["host"];
 	        this.os = source["os"];
+	        this.diskPath = source["diskPath"];
 	        this.uptime = source["uptime"];
 	        this.loadAverage = source["loadAverage"];
 	        this.cpuPercent = source["cpuPercent"];
@@ -927,6 +947,144 @@ export namespace types {
 	        this.bindHost = source["bindHost"];
 	    }
 	}
+	export class LocalShellOption {
+	    id: string;
+	    label: string;
+	    command: string;
+	    args?: string[];
+	    kind: string;
+
+	    static createFrom(source: any = {}) {
+	        return new LocalShellOption(source);
+	    }
+
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.id = source["id"];
+	        this.label = source["label"];
+	        this.command = source["command"];
+	        this.args = source["args"];
+	        this.kind = source["kind"];
+	    }
+	}
+
+	export class LocalPublicKey {
+	    name: string;
+	    path: string;
+	    keyType: string;
+	    fingerprint: string;
+	    comment?: string;
+
+	    static createFrom(source: any = {}) {
+	        return new LocalPublicKey(source);
+	    }
+
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.name = source["name"];
+	        this.path = source["path"];
+	        this.keyType = source["keyType"];
+	        this.fingerprint = source["fingerprint"];
+	        this.comment = source["comment"];
+	    }
+	}
+
+	export class ChangeAuditEntry {
+	    id: string;
+	    timestamp: string;
+	    source: string;
+	    operation: string;
+	    target: string;
+	    sessionId?: string;
+	    hostLabel?: string;
+	    outcome: string;
+	    verification?: string;
+	    durationMs?: number;
+	    detail?: string;
+	    backupPath?: string;
+
+	    static createFrom(source: any = {}) {
+	        return new ChangeAuditEntry(source);
+	    }
+
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.id = source["id"];
+	        this.timestamp = source["timestamp"];
+	        this.source = source["source"];
+	        this.operation = source["operation"];
+	        this.target = source["target"];
+	        this.sessionId = source["sessionId"];
+	        this.hostLabel = source["hostLabel"];
+	        this.outcome = source["outcome"];
+	        this.verification = source["verification"];
+	        this.durationMs = source["durationMs"];
+	        this.detail = source["detail"];
+	        this.backupPath = source["backupPath"];
+	    }
+	}
+
+	export class OnePasswordVault {
+	    id: string;
+	    name: string;
+
+	    static createFrom(source: any = {}) {
+	        return new OnePasswordVault(source);
+	    }
+
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.id = source["id"];
+	        this.name = source["name"];
+	    }
+	}
+
+	export class OnePasswordStatus {
+	    available: boolean;
+	    version?: string;
+	    signedIn: boolean;
+	    account?: string;
+	    vaults?: OnePasswordVault[];
+	    error?: string;
+
+	    static createFrom(source: any = {}) {
+	        return new OnePasswordStatus(source);
+	    }
+
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.available = source["available"];
+	        this.version = source["version"];
+	        this.signedIn = source["signedIn"];
+	        this.account = source["account"];
+	        this.vaults = Array.isArray(source["vaults"])
+	            ? source["vaults"].map((elem: any) => OnePasswordVault.createFrom(elem))
+	            : source["vaults"];
+	        this.error = source["error"];
+	    }
+	}
+
+	export class OnePasswordBackupItem {
+	    id: string;
+	    title: string;
+	    vaultId: string;
+	    vaultName: string;
+	    updatedAt?: string;
+
+	    static createFrom(source: any = {}) {
+	        return new OnePasswordBackupItem(source);
+	    }
+
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.id = source["id"];
+	        this.title = source["title"];
+	        this.vaultId = source["vaultId"];
+	        this.vaultName = source["vaultName"];
+	        this.updatedAt = source["updatedAt"];
+	    }
+	}
+
 	export class Profile {
 	    id: string;
 	    name: string;
@@ -948,6 +1106,9 @@ export namespace types {
 	    // RFC3339 wall-clock deadline serialized by Go time.Time.
 	    cliTrustUntil?: string;
 	    cliTrustMode?: string;
+	    cliMode?: string;
+	    color?: string;
+	    forwardAgent?: boolean;
 	    aiEnabled?: boolean;
 	    aiAlias?: string;
 	    tunnels: TunnelRule[];
@@ -989,6 +1150,9 @@ export namespace types {
 	        this.cliAlias = source["cliAlias"];
 	        this.cliTrustUntil = source["cliTrustUntil"];
 	        this.cliTrustMode = source["cliTrustMode"];
+	        this.cliMode = source["cliMode"];
+	        this.color = source["color"];
+	        this.forwardAgent = source["forwardAgent"];
 	        this.aiEnabled = source["aiEnabled"];
 	        this.aiAlias = source["aiAlias"];
 	        this.tunnels = this.convertValues(source["tunnels"], TunnelRule);

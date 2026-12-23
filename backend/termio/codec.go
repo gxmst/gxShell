@@ -1,6 +1,7 @@
 package termio
 
 import (
+	"bytes"
 	"io"
 
 	"gxShell/backend/types"
@@ -33,6 +34,17 @@ func DecoderReader(reader io.Reader, value string) io.Reader {
 		return transform.NewReader(reader, codec.NewDecoder())
 	}
 	return reader
+}
+
+// DecodeBytes converts a complete remote-command output stream into UTF-8.
+// Unlike the interactive terminal, command output has a natural end boundary,
+// so legacy multibyte encodings can be decoded safely after all bytes arrive.
+func DecodeBytes(data []byte, value string) (string, error) {
+	decoded, err := io.ReadAll(DecoderReader(bytes.NewReader(data), value))
+	if err != nil {
+		return "", err
+	}
+	return string(decoded), nil
 }
 
 // EncodeInput converts Unicode input from the renderer to the server charset.

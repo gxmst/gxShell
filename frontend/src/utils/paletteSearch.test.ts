@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   clearPaletteMru,
   parsePaletteQuery,
+  parseQuickConnectTarget,
   rememberPaletteResult,
   searchPaletteResults,
 } from "./paletteSearch";
@@ -50,6 +51,18 @@ describe("paletteSearch", () => {
     expect(matches[0].highlights).toEqual([2, 3]);
   });
 
+  it("keeps connection group, address and tag matches within their own fields", () => {
+    const connections = ["group1", "group12"].map(group => result("server", "Office", {
+      subtitle: `${group} · user@node-82:22`,
+      searchFields: [group, "node-82", "user", "user@node-82:22", "prod", "east"],
+    }));
+    const find = (query: string) => searchPaletteResults(connections, query).map(match => match.result);
+    expect(find("# group12")).toEqual([connections[1]]);
+    expect(find("prodeast")).toEqual([]);
+    expect(find("nd82")).toEqual(connections);
+    expect(find("user@node-82:22")).toEqual(connections);
+  });
+
   it("finds a subsequence match that a substring filter would drop", () => {
     const matches = searchPaletteResults([
       result("command", "Docker prune", { keywords: "docker system prune 容器" }),
@@ -73,6 +86,17 @@ describe("paletteSearch", () => {
     rememberPaletteResult(second, storage);
     rememberPaletteResult(first, storage);
     expect(searchPaletteResults([second, first], "").map((match) => match.result.title)).toEqual(["first", "second"]);
+  });
+
+  it("parses direct user@host[:port] quick-connect shorthand", () => {
+    expect(parseQuickConnectTarget("root@10.0.0.1")).toEqual({ username: "root", host: "10.0.0.1", port: 22 });
+    expect(parseQuickConnectTarget("ubuntu@prod.example.com:2222")).toEqual({ username: "ubuntu", host: "prod.example.com", port: 2222 });
+    expect(parseQuickConnectTarget("admin@[::1]:2200")).toEqual({ username: "admin", host: "::1", port: 2200 });
+    expect(parseQuickConnectTarget("not-a-target")).toBeNull();
+    expect(parseQuickConnectTarget("root@host:70000")).toBeNull();
+    expect(parseQuickConnectTarget("root@host:0")).toBeNull();
+    expect(parseQuickConnectTarget("root@2001:db8::1")).toBeNull();
+    expect(parseQuickConnectTarget("bad user@host")).toBeNull();
   });
 });
 

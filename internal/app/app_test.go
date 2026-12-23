@@ -12,6 +12,7 @@ import (
 	"gxShell/backend/ai"
 	"gxShell/backend/config"
 	"gxShell/backend/logger"
+	sshmanager "gxShell/backend/ssh"
 	"gxShell/backend/types"
 )
 
@@ -121,7 +122,7 @@ func TestReadLocalFileRequiresAllowedFile(t *testing.T) {
 		t.Fatalf("allowed file should be readable: %v", err)
 	}
 	if got.Content != "# hello" {
-		t.Fatalf("content = %q, want %q", got, "# hello")
+		t.Fatalf("content = %+v, want %q", got, "# hello")
 	}
 }
 
@@ -330,6 +331,16 @@ func TestLimitTerminalAutomationOutput(t *testing.T) {
 	}
 }
 
+func TestTerminalAutomationDoesNotReportUnverifiedSuccess(t *testing.T) {
+	app := NewApp()
+	var event terminalAutomationEvent
+	app.automationEventFn = func(e terminalAutomationEvent) { event = e }
+	app.finishTerminalAutomation("session", "activity", "cli", "execute_command", "output", "", sshmanager.CommandExecutionResult{})
+	if event.Phase != "unverified" || event.Output != "output" {
+		t.Fatalf("event = %+v", event)
+	}
+}
+
 func TestTerminalAutomationEmitsLifecycle(t *testing.T) {
 	app := NewApp()
 	events := make([]terminalAutomationEvent, 0, 2)
@@ -338,7 +349,7 @@ func TestTerminalAutomationEmitsLifecycle(t *testing.T) {
 	}
 
 	activityID := app.beginTerminalAutomation("session-1", "ai", "execute_command", "uptime")
-	app.finishTerminalAutomation("session-1", activityID, "ai", "execute_command", "ok", "", 0, 25*time.Millisecond, false)
+	app.finishTerminalAutomation("session-1", activityID, "ai", "execute_command", "ok", "", sshmanager.CommandExecutionResult{RemoteExitObserved: true, Duration: 25 * time.Millisecond})
 
 	if len(events) != 2 {
 		t.Fatalf("event count = %d, want 2", len(events))
@@ -369,7 +380,7 @@ func TestTerminalAutomationFinishKeepsStartedRuntimeEnvelope(t *testing.T) {
 	}
 
 	activityID := app.beginTerminalAutomation("session-1", "cli", "execute_command", "uptime")
-	app.finishTerminalAutomation("session-1", activityID, "cli", "execute_command", "ok", "", 0, time.Second, false)
+	app.finishTerminalAutomation("session-1", activityID, "cli", "execute_command", "ok", "", sshmanager.CommandExecutionResult{RemoteExitObserved: true, Duration: time.Second})
 
 	if lookups != 1 {
 		t.Fatalf("runtime lookups = %d, want one begin-time lookup", lookups)
@@ -435,7 +446,7 @@ func TestTerminalAutomationFinishResolvesRuntimeAfterEnvelopeEviction(t *testing
 		t.Fatal("begin did not cache an envelope to expire")
 	}
 
-	app.finishTerminalAutomation("session-1", activityID, "cli", "execute_command", "ok", "", 0, time.Second, false)
+	app.finishTerminalAutomation("session-1", activityID, "cli", "execute_command", "ok", "", sshmanager.CommandExecutionResult{RemoteExitObserved: true, Duration: time.Second})
 
 	if len(events) != 2 {
 		t.Fatalf("event count = %d, want 2", len(events))

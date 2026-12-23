@@ -6,6 +6,7 @@ import type { LangKey } from "../../i18n";
 import type { CliApprovalPanelItem, CliApprovalPanelRequest } from "../../types";
 import { splitRiskText } from "../CliApprovalQueue/riskText";
 import { isImeComposing } from "../../utils/ime";
+import "../../styles/cli-approval.css";
 
 // The panel is the review surface for an external CLI or AI request. It exists
 // because the native MessageBox could not carry a review: it has no scrollbar,

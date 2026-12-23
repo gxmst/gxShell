@@ -1,4 +1,5 @@
 import { createContext, useContext } from "react";
+import type { TransferSession } from "../utils/transferScope";
 
 export type TransferStatus = "started" | "progress" | "resumed" | "paused" | "succeeded" | "failed" | "cancelled";
 
@@ -57,26 +58,33 @@ export type TransferHistoryItem = {
   retryable?: boolean;
 };
 
+export type RetryItem = Pick<TransferHistoryItem, "sessionId" | "runtimeId" | "profileId" | "sourcePath" | "targetPath" | "direction" | "overwrite" | "retryable">;
+
 type TransfersState = {
+  sessions?: readonly TransferSession[];
   transfers: Record<string, Transfer>;
   history: TransferHistoryItem[];
   activeCount: number;
+  speedLimit: number;
+  setSpeedLimit: (bytesPerSecond: number) => Promise<boolean>;
   cancelTransfer: (jobId: string) => Promise<boolean>;
   pauseTransfer: (jobId: string) => Promise<boolean>;
   resumeTransfer: (jobId: string) => Promise<boolean>;
-  retryTransfer: (item: Pick<TransferHistoryItem, "sessionId" | "runtimeId" | "profileId" | "sourcePath" | "targetPath" | "direction" | "overwrite" | "retryable">) => Promise<boolean>;
-  clearHistory: (sessionId: string) => Promise<void>;
+  retryTransfer: (item: RetryItem, choice?: string) => Promise<boolean>;
+  clearHistory: (sessionId: string, runtimeId: string, revisions: number[]) => Promise<boolean>;
 };
 
 export const TransfersContext = createContext<TransfersState>({
   transfers: {},
   history: [],
   activeCount: 0,
+  speedLimit: 0,
+  setSpeedLimit: async () => false,
   cancelTransfer: async () => false,
   pauseTransfer: async () => false,
   resumeTransfer: async () => false,
   retryTransfer: async () => false,
-  clearHistory: async () => {},
+  clearHistory: async () => false,
 });
 
 export function transferName(path: string) {

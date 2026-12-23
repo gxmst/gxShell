@@ -1,5 +1,5 @@
 import { AlertTriangle } from "lucide-react";
-import { DialogHeader, ModalShell } from "./ModalShell";
+import { DialogHeader, ModalShell, ModalDismissButton } from "./ModalShell";
 import { t } from "../../i18n";
 
 /**
@@ -28,13 +28,13 @@ export function DocumentConflictDialog({
   onKeepEditing: () => void;
 }) {
   return (
-    <ModalShell onClose={() => { if (!busy) onKeepEditing(); }} compact ariaLabel={t(locale, "documentConflictTitle")}>
+    <ModalShell onClose={() => { if (!busy) onKeepEditing(); }} animateClose={!busy} compact ariaLabel={t(locale, "documentConflictTitle")}>
       <DialogHeader icon={<AlertTriangle size={15} />} title={t(locale, "documentConflictTitle")} />
       <div className="dialog-body-copy">{t(locale, "documentConflictBody")}</div>
       <div className="dialog-footer">
-        <button className="btn-secondary" disabled={busy} onClick={onKeepEditing}>
+        <ModalDismissButton className="btn-secondary" disabled={busy}>
           {t(locale, "documentConflictKeepEditing")}
-        </button>
+        </ModalDismissButton>
         <button className="btn-secondary" disabled={busy} onClick={onReload}>
           {t(locale, "documentConflictReload")}
         </button>

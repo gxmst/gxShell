@@ -1,13 +1,17 @@
-import { act, renderHook } from "@testing-library/react";
+import { act, fireEvent, render, renderHook, screen, waitFor } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { useTransfers, type Transfer } from "./useTransfers";
 import { TransfersProvider } from "./TransfersProvider";
+import { TransferHistory } from "../components/SftpPanel/TransferHistory";
 
 const mocks = vi.hoisted(() => ({
   listener: null as null | ((event: Partial<Transfer>) => void),
   snapshot: vi.fn(),
-  clearListener: null as null | ((event: {sessionId: string; revision: number}) => void),
+  clear: vi.fn(),
+  clearListener: null as null | ((event: {sessionId: string; runtimeId?: string; revision: number}) => void),
+  speedListener: null as null | ((event: {bytesPerSecond: number; revision: number}) => void),
+  setSpeed: vi.fn(),
   pause: vi.fn(),
   resume: vi.fn(),
   cancel: vi.fn(),
@@ -18,19 +22,21 @@ const mocks = vi.hoisted(() => ({
 vi.mock("../../wailsjs/runtime/runtime", () => ({
   EventsOn: vi.fn((_name: string, listener: (event: Partial<Transfer>) => void) => {
     if (_name === "sftp:progress") mocks.listener = listener;
-    else mocks.clearListener = listener;
+    else if (_name === "sftp:history-cleared") mocks.clearListener = listener;
+    else if (_name === "sftp:speed-limit") mocks.speedListener = listener as unknown as typeof mocks.speedListener;
     return vi.fn();
   }),
 }));
 
 vi.mock("../../wailsjs/go/app/App", () => ({
-  ClearTransferHistory: vi.fn(),
+  ClearTransferHistoryIfCurrent: mocks.clear,
   GetTransferSnapshot: mocks.snapshot,
   CancelTransfer: mocks.cancel,
   PauseTransfer: mocks.pause,
   ResumeTransfer: mocks.resume,
   UploadFileWithPolicy: mocks.upload,
   DownloadFileWithPolicy: mocks.download,
+  SetTransferSpeedLimit: mocks.setSpeed,
 }));
 
 const wrapper = ({ children }: { children: ReactNode }) => (
@@ -41,7 +47,10 @@ describe("TransfersProvider", () => {
   beforeEach(() => {
     mocks.listener = null;
     mocks.clearListener = null;
+    mocks.speedListener = null;
+    mocks.setSpeed.mockReset().mockResolvedValue(undefined);
     mocks.snapshot.mockReset().mockResolvedValue({revision: 0, events: []});
+    mocks.clear.mockReset().mockResolvedValue(true);
     mocks.pause.mockReset().mockResolvedValue(true);
     mocks.resume.mockReset().mockResolvedValue(true);
     mocks.cancel.mockReset().mockResolvedValue(true);
@@ -74,6 +83,21 @@ describe("TransfersProvider", () => {
       sourcePath: "/remote/file.bin",
       targetPath: "C:/local/file.bin",
     });
+  });
+
+  it("keeps the latest shared speed limit when a snapshot races a newer window update", async () => {
+    let finish!: (snapshot: unknown) => void;
+    mocks.snapshot.mockReturnValue(new Promise(resolve => { finish = resolve; }));
+    const { result } = renderHook(() => useTransfers(), { wrapper });
+    act(() => mocks.speedListener?.({ bytesPerSecond: 1048576, revision: 2 }));
+    await act(async () => finish({ revision: 0, events: [], speedLimit: 0, speedLimitRevision: 1 }));
+    expect(result.current.speedLimit).toBe(1048576);
+    act(() => mocks.speedListener?.({ bytesPerSecond: 0, revision: 1 }));
+    expect(result.current.speedLimit).toBe(1048576);
+    await act(async () => { expect(await result.current.setSpeedLimit(5242880)).toBe(true); });
+    expect(mocks.setSpeed).toHaveBeenCalledWith(5242880);
+    act(() => mocks.speedListener?.({ bytesPerSecond: 5242880, revision: 3 }));
+    expect(result.current.speedLimit).toBe(5242880);
   });
 
   it("hydrates an already-paused job and applies clears and completions that raced startup", async () => {
@@ -121,6 +145,74 @@ describe("TransfersProvider", () => {
     );
   });
 
+  it("reviews a profile-only retry and never substitutes a sibling when the chosen terminal disconnects", async () => {
+    const a = { id: "first", profileId: "one", title: "Office" };
+    const b = { ...a, id: "second" };
+    const panel = (sessions: typeof a[]) => (
+      <TransfersProvider sessions={sessions}>
+        <TransferHistory lang="en" sessionId="first" allowAll />
+      </TransfersProvider>
+    );
+    const { rerender } = render(panel([a, b]));
+    await act(async () => mocks.listener?.({
+      jobId: "old", sessionId: "closed", profileId: "one", path: "/shared/report.csv",
+      direction: "download", status: "failed", sourcePath: "/shared/report.csv",
+      targetPath: "C:/reports/report.csv", error: "Connection closed", retryable: true,
+    }));
+    expect(screen.queryByTitle("Retry")).toBeNull();
+    fireEvent.change(screen.getByLabelText("History scope"), { target: { value: "all" } });
+    const retry = screen.getByTitle("Retry");
+    fireEvent.click(retry);
+    expect(mocks.download).not.toHaveBeenCalled();
+    expect(screen.getByText("C:/reports/report.csv")).toBeInTheDocument();
+    const picker = screen.getByRole("combobox", { name: /Retry in terminal/ });
+    fireEvent.change(picker, { target: { value: "second" } });
+    rerender(panel([a]));
+    expect(picker).toHaveValue("");
+    expect(retry).toBeDisabled();
+    fireEvent.click(retry);
+    expect(mocks.download).not.toHaveBeenCalled();
+    fireEvent.change(picker, { target: { value: "first" } });
+    await act(async () => fireEvent.click(retry));
+    expect(mocks.download).toHaveBeenCalledExactlyOnceWith("first", "/shared/report.csv", "C:/reports/report.csv", false);
+    expect(screen.getByText("Retry completed")).toBeInTheDocument();
+  });
+
+  it("finds older failures and clears the confirmed runtime only, fencing late completions", async () => {
+    const job = (revision: number): Partial<Transfer> => ({
+      jobId: `job-${revision}`, revision, sessionId: "old", runtimeId: "one", path: `/files/${revision}.txt`,
+      direction: "upload", status: revision === 1 ? "failed" : "succeeded",
+      error: revision === 1 ? "out of space" : undefined,
+    });
+    mocks.snapshot.mockResolvedValue({ revision: 25, events: Array.from({ length: 25 }, (_, i) => job(i + 1)) });
+    render(<TransfersProvider><TransferHistory sessionId="new" runtimeId="one" lang="en" allowAll /></TransfersProvider>);
+    await screen.findByText("25.txt");
+    fireEvent.click(screen.getByTitle("Next page"));
+    expect(screen.getByText("17.txt")).toBeInTheDocument();
+    fireEvent.change(screen.getByRole("searchbox"), { target: { value: "space" } });
+    fireEvent.click(screen.getByText("1.txt"));
+    expect(screen.getByText("out of space")).toBeInTheDocument();
+    fireEvent.click(screen.getByText("Clear"));
+    expect(screen.getByRole("alert")).toHaveTextContent("25 records");
+    act(() => mocks.listener?.({ ...job(26), sessionId: "new" }));
+    expect(screen.queryByText("Confirm")).toBeNull();
+    expect(mocks.clear).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByText("Cancel"));
+    fireEvent.click(screen.getByText("Clear"));
+    act(() => mocks.listener?.({ ...job(27), runtimeId: "two", sessionId: "sibling" }));
+    fireEvent.click(screen.getByText("Confirm"));
+    await waitFor(() => expect(mocks.clear).toHaveBeenCalledWith("new", "one", Array.from({ length: 26 }, (_, i) => 26 - i)));
+    act(() => {
+      mocks.clearListener?.({ sessionId: "new", runtimeId: "one", revision: 29 });
+      mocks.listener?.(job(28));
+      mocks.listener?.(job(30));
+    });
+    fireEvent.change(screen.getByLabelText("History scope"), { target: { value: "all" } });
+    expect(screen.getByText("1–2 / 2")).toBeInTheDocument();
+    expect(screen.getByText("27.txt")).toBeInTheDocument();
+    expect(screen.getByText("30.txt")).toBeInTheDocument();
+  });
+
   it("ignores out-of-order and post-terminal events", () => {
     const { result } = renderHook(() => useTransfers(), { wrapper });
     act(() => mocks.listener?.({
@@ -147,7 +239,7 @@ describe("TransfersProvider", () => {
 
   it("retries against the current session for the same runtime", async () => {
     const resolvingWrapper = ({ children }: { children: ReactNode }) => (
-      <TransfersProvider resolveSessionId={(item) => item.runtimeId === "profile:one" ? "session-new" : undefined}>
+      <TransfersProvider sessions={[{ id: "session-new", runtimeId: "profile:one", title: "One", profileId: "one" }]}>
         {children}
       </TransfersProvider>
     );

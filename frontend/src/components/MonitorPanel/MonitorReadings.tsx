@@ -6,6 +6,7 @@ import { t } from "../../i18n";
 type ReadingProps = { metrics?: types.Metrics; lang: string };
 
 export function LoadAverages({ metrics, lang, onClick }: ReadingProps & { onClick?: () => void }) {
+  if (!metrics?.loadAverage?.trim()) return null;
   const values = metrics?.loadAverage?.trim().split(/\s+/) ?? [];
   const cpus = metrics?.cpuCount ?? 0;
   const content = <>
@@ -15,8 +16,10 @@ export function LoadAverages({ metrics, lang, onClick }: ReadingProps & { onClic
     <span className="load-windows">{[1, 5, 15].map((minutes, index) => {
       const value = values[index] ? Number(values[index]) : NaN;
       const pressure = cpus > 0 ? value / cpus : NaN;
-      return <span key={minutes}><small>{t(lang, "loadMinutes", { n: String(minutes) })}</small>
-        <strong className={pressure >= 1 ? "text-warn" : ""}>{Number.isFinite(value) ? value.toFixed(2) : "—"}</strong>
+      const toneClass = !Number.isFinite(pressure) ? "" : pressure >= 1 ? "load-win-bad" : pressure >= 0.7 ? "load-win-warn" : "load-win-ok";
+      const numClass = !Number.isFinite(pressure) ? "" : pressure >= 1 ? "text-bad" : pressure >= 0.7 ? "text-warn" : "";
+      return <span key={minutes} className={toneClass}><small>{t(lang, "loadMinutes", { n: String(minutes) })}</small>
+        <strong className={numClass}>{Number.isFinite(value) ? value.toFixed(2) : "—"}</strong>
       </span>;
     })}</span>
   </>;

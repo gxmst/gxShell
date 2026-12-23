@@ -1,0 +1,7 @@
+<resources>
+    <string name="app_name">gxShell</string>
+    <string name="notification_channel_name">SSH Core Service</string>
+    <string name="notification_title">gxShell 本地核心运行中</string>
+    <string name="notification_text">保持后台 SSH 会话连接</string>
+    <string name="notification_stop">停止并断开</string>
+</resources>

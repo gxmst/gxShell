@@ -90,6 +90,7 @@ func (a *App) touchProfile(id string) {
 			// used to detect concurrent profile edits.
 			profiles[i].LastConnectedAt = time.Now()
 			_ = a.store.SaveProfiles(profiles)
+			a.refreshSystemTray()
 			return
 		}
 	}
@@ -118,6 +119,17 @@ func normalizeProfile(profile *types.Profile) {
 		profile.Tags = []string{}
 	}
 	profile.CliAlias = strings.TrimSpace(profile.CliAlias)
+	if strings.TrimSpace(profile.CliMode) == "raw-cli" {
+		profile.CliMode = "raw-cli"
+	} else {
+		profile.CliMode = ""
+	}
+	switch strings.ToLower(strings.TrimSpace(profile.Color)) {
+	case "red", "amber", "blue", "green", "purple":
+		profile.Color = strings.ToLower(strings.TrimSpace(profile.Color))
+	default:
+		profile.Color = ""
+	}
 	if !profile.CliEnabled {
 		profile.CliTrustUntil = time.Time{}
 	}

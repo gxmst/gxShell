@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"testing"
+	"time"
 
 	"gxShell/backend/types"
 	"gxShell/internal/desktop"
@@ -104,5 +105,144 @@ func TestOtherWindowsCannotReadOrResolveApproval(t *testing.T) {
 	case <-result:
 		t.Fatal("an unauthorized decision was delivered")
 	default:
+	}
+}
+
+func TestWindowThemeOptionsMatchLightAndDarkPalettes(t *testing.T) {
+	light := application.WebviewWindowOptions{URL: "/?connection=new"}
+	applyWindowThemeOptions(&light, "Light")
+	if light.Windows.Theme != application.Light {
+		t.Fatalf("Light theme windows mode = %v, want Light", light.Windows.Theme)
+	}
+	if light.BackgroundColour != application.NewRGB(230, 235, 242) {
+		t.Fatalf("Light background = %+v", light.BackgroundColour)
+	}
+	if light.Windows.CustomTheme.LightModeActive == nil || light.Windows.CustomTheme.LightModeActive.TitleBarColour == nil {
+		t.Fatal("expected LightModeActive custom titlebar theme")
+	}
+
+	dark := application.WebviewWindowOptions{URL: "/?terminal=t1"}
+	applyWindowThemeOptions(&dark, "Dark")
+	if dark.Windows.Theme != application.Dark {
+		t.Fatalf("Dark theme windows mode = %v, want Dark", dark.Windows.Theme)
+	}
+	if dark.Windows.CustomTheme.DarkModeActive == nil || dark.Windows.CustomTheme.DarkModeActive.TitleBarColour == nil {
+		t.Fatal("expected DarkModeActive custom titlebar theme")
+	}
+
+	// Verify 0x00BBGGRR COLORREF encoding (R=0x10, G=0x12, B=0x17 -> 0x00171210).
+	if got := *dark.Windows.CustomTheme.DarkModeActive.TitleBarColour; got != 0x00171210 {
+		t.Fatalf("Dark titlebar COLORREF = 0x%08x, want 0x00171210", got)
+	}
+
+	contrast := application.WebviewWindowOptions{URL: "/"}
+	applyWindowThemeOptions(&contrast, "Slate Contrast")
+	if contrast.Windows.Theme != application.Light {
+		t.Fatalf("Slate Contrast windows mode = %v, want Light", contrast.Windows.Theme)
+	}
+
+	if got := appendURLThemeParam("/?connection=edit&id=p1", "Yuzu Study"); got != "/?connection=edit&id=p1&theme=Yuzu+Study" {
+		t.Fatalf("appendURLThemeParam = %q", got)
+	}
+	if got := appendURLThemeParam("", "Unknown"); got != "/?theme=Light" {
+		t.Fatalf("appendURLThemeParam fallback = %q", got)
+	}
+}
+
+func TestRevealWindowIsSafeWithoutLiveWindow(t *testing.T) {
+	a := NewApp()
+	a.RevealWindow(context.Background())
+	unknown := context.WithValue(context.Background(), application.WindowKey, &application.WebviewWindow{})
+	a.RevealWindow(unknown)
+}
+
+func TestSyncOpenWindowThemesUpdatesCachedThemeAndChromeColors(t *testing.T) {
+	a := NewApp()
+	a.syncOpenWindowThemes("Dark")
+	if got := a.currentThemeName(); got != "Dark" {
+		t.Fatalf("currentThemeName = %q, want Dark", got)
+	}
+
+	spec := resolveWindowThemeSpec("Dark")
+	activeBar, activeText, activeBorder := spec.chromeColors(true)
+	inactiveBar, inactiveText, inactiveBorder := spec.chromeColors(false)
+	if activeBar == inactiveBar || activeText == inactiveText {
+		t.Fatalf("expected active and inactive chrome colors to differ: active=(0x%x, 0x%x) inactive=(0x%x, 0x%x)", activeBar, activeText, inactiveBar, inactiveText)
+	}
+	if activeBorder != inactiveBorder {
+		t.Fatalf("expected consistent border color, got 0x%x vs 0x%x", activeBorder, inactiveBorder)
+	}
+
+	a.syncOpenWindowThemes("Light")
+	if got := a.currentThemeName(); got != "Light" {
+		t.Fatalf("currentThemeName after switch = %q, want Light", got)
+	}
+
+	a.updateWindowRuntimePrefs("Yuzu Study", "zh-CN", 115)
+	theme, lang, scale := a.windowRuntimePrefs()
+	if theme != "Yuzu Study" || lang != "zh-CN" || scale != 115 {
+		t.Fatalf("windowRuntimePrefs = (%q, %q, %d)", theme, lang, scale)
+	}
+	if got := appendURLWindowParams("/?connection=quick", theme, lang); got != "/?connection=quick&lang=zh-CN&theme=Yuzu+Study" {
+		t.Fatalf("appendURLWindowParams = %q", got)
+	}
+}
+
+func TestOpenSettingsWindowReusableVisibilityAndQuickTarget(t *testing.T) {
+	a := NewApp()
+	if err := a.OpenSettingsWindow("Settings"); err == nil {
+		t.Fatal("OpenSettingsWindow without desktop should fail cleanly")
+	}
+
+	a.windowMu.Lock()
+	a.viewWindows = map[string]*desktopView{
+		"settings":         {form: true, reusable: true, hiddenReusable: true},
+		"connection-quick": {form: true, reusable: true, hiddenReusable: false},
+		"sftp-s1":          {form: false, reusable: false, hiddenReusable: false},
+	}
+	visible := a.visibleViewCountLocked()
+	a.windowMu.Unlock()
+	if visible != 2 {
+		t.Fatalf("visibleViewCountLocked = %d, want 2 (hidden reusable excluded)", visible)
+	}
+
+	if u, h, p, ok := parseQuickTarget("ubuntu@prod.example.com:2222"); !ok || u != "ubuntu" || h != "prod.example.com" || p != 2222 {
+		t.Fatalf("parseQuickTarget IPv4/host:port = (%q, %q, %d, %v)", u, h, p, ok)
+	}
+	if u, h, p, ok := parseQuickTarget("root@10.0.0.5"); !ok || u != "root" || h != "10.0.0.5" || p != 22 {
+		t.Fatalf("parseQuickTarget default port = (%q, %q, %d, %v)", u, h, p, ok)
+	}
+	if u, h, p, ok := parseQuickTarget("admin@[::1]:2200"); !ok || u != "admin" || h != "::1" || p != 2200 {
+		t.Fatalf("parseQuickTarget IPv6 = (%q, %q, %d, %v)", u, h, p, ok)
+	}
+	for _, bad := range []string{"", "justhost", "@host", "user@", "user@host:99999", "user@host:0", "user name@host", "root@2001:db8::1"} {
+		if _, _, _, ok := parseQuickTarget(bad); ok {
+			t.Fatalf("parseQuickTarget(%q) should have failed", bad)
+		}
+	}
+}
+
+func TestSelectTrayQuickProfilesAndLanguageLabels(t *testing.T) {
+	now := time.Now()
+	profiles := []types.Profile{
+		{ID: "p-old", Name: "Old", Host: "old.test", LastConnectedAt: now.Add(-2 * time.Hour)},
+		{ID: "p-recent", Name: "Recent", Host: "recent.test", LastConnectedAt: now.Add(-5 * time.Minute)},
+		{ID: "p-fav", Name: "Prod", Host: "prod.test", Favorite: true},
+		{ID: "p-empty", Name: "Broken", Host: ""},
+	}
+	got := selectTrayQuickProfiles(profiles, 8)
+	if len(got) != 3 {
+		t.Fatalf("len(selectTrayQuickProfiles) = %d, want 3", len(got))
+	}
+	if got[0].ID != "p-fav" || got[1].ID != "p-recent" || got[2].ID != "p-old" {
+		t.Fatalf("unexpected ranking: %q, %q, %q", got[0].ID, got[1].ID, got[2].ID)
+	}
+	if label := trayProfileLabel(got[0]); label != "★ Prod (prod.test)" {
+		t.Fatalf("trayProfileLabel(fav) = %q", label)
+	}
+	zh := trayLabelsForLanguage("zh-CN")
+	en := trayLabelsForLanguage("en")
+	if zh.quickConnect == en.quickConnect || zh.settings == en.settings {
+		t.Fatalf("expected distinct localized tray labels: zh=%+v en=%+v", zh, en)
 	}
 }

@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { FileWarning, Save } from "lucide-react";
-import { DialogHeader, ModalShell } from "./ModalShell";
+import { DialogHeader, ModalShell, ModalDismissButton } from "./ModalShell";
 import { t } from "../../i18n";
 
 export function UnsavedChangesDialog({
@@ -39,7 +39,7 @@ export function UnsavedChangesDialog({
   };
 
   return (
-    <ModalShell onClose={() => { if (!saving) onCancel(); }} compact ariaLabel={t(locale, "unsavedSaveTitle")}>
+    <ModalShell onClose={() => { if (!saving) onCancel(); }} animateClose={!saving} compact ariaLabel={t(locale, "unsavedSaveTitle")}>
       <DialogHeader
         icon={<FileWarning size={15} />}
         title={t(locale, "unsavedSaveTitle")}
@@ -50,7 +50,7 @@ export function UnsavedChangesDialog({
       </div>
       {error && <div className="profile-modal-error" role="alert">{error}</div>}
       <div className="dialog-footer">
-        <button className="btn-secondary" disabled={saving} onClick={onCancel}>{t(locale, "cancel")}</button>
+        <ModalDismissButton className="btn-secondary" disabled={saving}>{t(locale, "cancel")}</ModalDismissButton>
         <button className="btn-danger" disabled={saving} onClick={onDiscard}>{t(locale, "discardNoSave")}</button>
         <button className="btn-primary" disabled={saving} onClick={save}><Save size={13} /> {saving ? t(locale, "savingEllipsis") : t(locale, "save")}</button>
       </div>

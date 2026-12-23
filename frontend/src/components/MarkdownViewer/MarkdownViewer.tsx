@@ -1,16 +1,21 @@
 import clsx from 'clsx';
 import { useState, useEffect, useRef, useCallback, useLayoutEffect, useMemo, lazy, Suspense, useSyncExternalStore } from 'react';
-import { Braces, Columns2, ListTree, Pencil, RefreshCw, Save, Search, Type, X, ChevronUp, ChevronDown } from 'lucide-react';
+import { Braces, Columns2, GitCompareArrows, History, ListTree, Pencil, RefreshCw, Save, Search, Type, X, ChevronUp, ChevronDown } from 'lucide-react';
 import {
+  ListRemoteBackups,
   ReadLocalFile,
   ReadLocalMarkdownResourceDataURL,
+  ReadRemoteBackup,
   ReadRemoteTextFile,
   ReadRemoteMarkdownResourceDataURL,
   ResolveLocalMarkdownLink,
   ResolveRemoteMarkdownLink,
+  RestoreRemoteBackup,
   WriteLocalFile,
   WriteRemoteTextFile,
+  WriteRemoteTextFileWithBackup,
 } from '../../../wailsjs/go/app/App';
+import { types } from '../../../wailsjs/go/models';
 import type { MarkdownOpenTarget, MarkdownSource } from '../../types';
 import { isWindowsPlatform, writeClipboardText } from '../../utils/clipboard';
 import { applyEol, detectEol, eolLabel, toLf, type Eol } from '../../utils/eol';
@@ -18,7 +23,7 @@ import { documentEditorMode, extensionOf, isMarkdownPath, isPdfPath } from '../.
 import { documentPresentation, needsLightweightMarkdown, textDocumentHeadings, MAX_DOCUMENT_HEADINGS, type DocumentHeading, type DocumentOutline } from '../../utils/documentPresentation';
 import { getDocumentAppearance, subscribeDocumentAppearance, updateDocumentAppearance, type DocumentAppearance } from '../../utils/documentReadingState';
 import type { JsonValidationResult } from '../../utils/jsonDocuments';
-import { MAX_SYNC_JSON_CHARS } from '../../utils/jsonDocumentTasks';
+import { MAX_SYNC_JSON_CHARS } from '../../utils/jsonDocumentLimits';
 import type { EditorStats, SourceEditorHandle } from './SourceEditor';
 import type { RenderedMarkdown } from './markdownRenderer';
 import { t } from '../../i18n';
@@ -28,6 +33,7 @@ import { findPreviewRanges, findTextMatches, MAX_SEARCH_MATCHES } from './previe
 import { useReadingPosition } from './useReadingPosition';
 import { ConfirmDialog } from '../modals/ConfirmDialog';
 import { DocumentConflictDialog } from '../modals/DocumentConflictDialog';
+import { DiffModal } from './DiffModal';
 import { findHeadingElement, headingSlugOf } from '../../utils/markdownHeadings';
 import { BrowserOpenURL } from '../../../wailsjs/runtime/runtime';
 import '../../styles/markdown-viewer.css';
@@ -180,6 +186,7 @@ export default function MarkdownViewer({
   // synchronously by the conflict dialog, which has to know whether a retry
   // succeeded or ran into a newer version again.
   const lastConflictRef = useRef<string | null>(null);
+  const lastSaveBackupRef = useRef(false);
   const editingRef = useRef(editing);
   editingRef.current = editing;
   draftRef.current = draft;
@@ -193,6 +200,19 @@ export default function MarkdownViewer({
   const [matchRevision, setMatchRevision] = useState(0);
   const [current, setCurrent] = useState(0);
   const [jsonValidation, setJsonValidation] = useState<JsonValidationResult | null>(null);
+  const [diffOpen, setDiffOpen] = useState(false);
+  const [backupsOpen, setBackupsOpen] = useState(false);
+  const [backupsLoading, setBackupsLoading] = useState(false);
+  const [backups, setBackups] = useState<types.RemoteFile[]>([]);
+  const [restorePreview, setRestorePreview] = useState<{
+    backup: types.RemoteFile;
+    content: string;
+    backupVersion: string;
+    targetVersion: string;
+  } | null>(null);
+  const restoringRef = useRef(false);
+  const [restoreBusy, setRestoreBusy] = useState(false);
+  const backupsRef = useRef<HTMLDivElement>(null);
 
 
   const editorRef = useRef<SourceEditorHandle | null>(null);
@@ -293,6 +313,10 @@ export default function MarkdownViewer({
 
   useLayoutEffect(() => {
     documentTargetRef.current = { key: documentKey, source, path: displayPath || '', sessionId: sessionId || '' };
+    setBackupsOpen(false);
+    setRestorePreview(null);
+    setRestoreBusy(false);
+    restoringRef.current = false;
   }, [documentKey, source, displayPath, sessionId]);
 
   useLayoutEffect(() => {
@@ -591,11 +615,13 @@ export default function MarkdownViewer({
   // expectedVersionOverride is how the overwrite branch of the conflict dialog
   // retries with the version the conflict reported. Everything else sends the
   // version the editor loaded.
-  const save = (expectedVersionOverride?: string) => {
+  const save = (expectedVersionOverride?: string, createBackup = false) => {
     // React state does not update synchronously, so `saving` alone cannot stop
     // two Ctrl+S/click events from starting writes in the same render frame.
     // Every caller joins the one in-flight operation instead.
+    if (restoringRef.current) return Promise.resolve(false);
     if (saveInFlightRef.current) return saveInFlightRef.current;
+    lastSaveBackupRef.current = createBackup;
 
     formatControllerRef.current?.abort();
     const controller = new AbortController();
@@ -628,7 +654,9 @@ export default function MarkdownViewer({
         const payload = applyEol(snapshot.draft, snapshot.eol);
         const expectedVersion = expectedVersionOverride ?? loadedVersionRef.current;
         const result = target.source === 'remote'
-          ? await WriteRemoteTextFile(target.sessionId, target.path, payload, expectedVersion)
+          ? createBackup
+            ? await WriteRemoteTextFileWithBackup(target.sessionId, target.path, payload, expectedVersion, true)
+            : await WriteRemoteTextFile(target.sessionId, target.path, payload, expectedVersion)
           : await WriteLocalFile(target.path, payload, expectedVersion);
 
         if (controller.signal.aborted || documentTargetRef.current.key !== documentKey) return false;
@@ -651,7 +679,12 @@ export default function MarkdownViewer({
           setEditing(false);
           setSplitPreview(false);
         }
-        onNotify?.(t(lang, 'fileSaved'), 'success');
+        onNotify?.(
+          result.backupPath
+            ? t(lang, 'fileSavedWithBackup', { backup: result.backupPath.split('/').pop() || result.backupPath })
+            : t(lang, 'fileSaved'),
+          'success',
+        );
         // The unsaved-changes dialog may close the tab only when the bytes just
         // written still represent the current draft and EOL selection.
         return savedCurrentDraft;
@@ -681,10 +714,93 @@ export default function MarkdownViewer({
   const overwriteConflict = async () => {
     const version = conflictVersion;
     if (version == null) return;
-    await save(version);
+    await save(version, lastSaveBackupRef.current);
     // A retry that conflicted again has already put a fresh version here, so
     // the question stays open with the version that actually won.
     setConflictVersion(lastConflictRef.current);
+  };
+
+  useEffect(() => {
+    if (!backupsOpen) return;
+    const onPointerDown = (event: MouseEvent) => {
+      if (!backupsRef.current?.contains(event.target as Node)) setBackupsOpen(false);
+    };
+    window.addEventListener('mousedown', onPointerDown);
+    return () => window.removeEventListener('mousedown', onPointerDown);
+  }, [backupsOpen]);
+
+  const toggleBackups = async () => {
+    if (backupsOpen) {
+      setBackupsOpen(false);
+      return;
+    }
+    const target = documentTargetRef.current;
+    if (target.source !== 'remote' || !target.sessionId || !target.path) return;
+    setBackupsOpen(true);
+    setBackupsLoading(true);
+    try {
+      const list = await ListRemoteBackups(target.sessionId, target.path);
+      if (documentTargetRef.current === target) setBackups(list || []);
+    } catch (err) {
+      onNotify?.(documentErrorMessage(err, lang), 'error');
+      if (documentTargetRef.current === target) setBackups([]);
+    } finally {
+      if (documentTargetRef.current === target) setBackupsLoading(false);
+    }
+  };
+
+  const previewBackup = async (backup: types.RemoteFile) => {
+    const target = documentTargetRef.current;
+    if (target.source !== 'remote' || !target.sessionId || !target.path) return;
+    setBackupsOpen(false);
+    const targetVersion = loadedVersionRef.current;
+    try {
+      const loaded = await ReadRemoteBackup(target.sessionId, target.path, backup.path);
+      if (documentTargetRef.current !== target || loadedVersionRef.current !== targetVersion) return;
+      if (editingRef.current && (draftRef.current !== content || eolRef.current !== loadedEol)) return;
+      setRestorePreview({ backup, content: toLf(loaded.content), targetVersion, backupVersion: loaded.version });
+    } catch (err) {
+      onNotify?.(documentErrorMessage(err, lang), 'error');
+    }
+  };
+
+  const confirmRestoreBackup = async () => {
+    if (!restorePreview || restoringRef.current || saveInFlightRef.current || dirty || formatting) return;
+    const target = documentTargetRef.current;
+    if (target.source !== 'remote' || !target.sessionId || !target.path) return;
+    restoringRef.current = true;
+    setRestoreBusy(true);
+    try {
+      const restored = await RestoreRemoteBackup(
+        target.sessionId, target.path, restorePreview.backup.path, restorePreview.targetVersion, restorePreview.backupVersion,
+      );
+      if (documentTargetRef.current !== target) return;
+      if (restored.conflict) {
+        setRestorePreview(null);
+        onNotify?.(t(lang, 'diffRestoreConflict'), 'error');
+        return;
+      }
+      const nextText = toLf(restored.content);
+      const nextEol = detectEol(restored.content);
+      loadedVersionRef.current = restored.version;
+      setContent(nextText);
+      setDraft(nextText);
+      draftRef.current = nextText;
+      setLoadedEol(nextEol);
+      setEol(nextEol);
+      eolRef.current = nextEol;
+      setEditing(false);
+      setSplitPreview(false);
+      setRestorePreview(null);
+      onNotify?.(t(lang, 'diffBackupRestored', { backup: restorePreview.backup.name }), 'success');
+    } catch (err) {
+      onNotify?.(documentErrorMessage(err, lang), 'error');
+    } finally {
+      if (documentTargetRef.current === target) {
+        restoringRef.current = false;
+        setRestoreBusy(false);
+      }
+    }
   };
 
   useEffect(() => {
@@ -1312,6 +1428,46 @@ export default function MarkdownViewer({
             <Braces size={15} />
           </button>
         )}
+        {!pdfMode && source === 'remote' && (
+          <div className="markdown-viewer-backups" ref={backupsRef}>
+            <button
+              type="button"
+              onClick={() => { void toggleBackups(); }}
+              className={clsx('markdown-viewer-tbtn', backupsOpen && 'active')}
+              disabled={dirty || formatting || saving || restoreBusy || loading || !!error}
+              title={t(lang, dirty ? 'diffSaveDraftFirst' : 'diffBackups')}
+              aria-label={t(lang, 'diffBackups')}
+              aria-expanded={backupsOpen}
+            >
+              <History size={15} />
+            </button>
+            {backupsOpen && (
+              <div className="markdown-backups-popover" role="menu" aria-label={t(lang, 'diffBackups')}>
+                <div className="markdown-backups-title">{t(lang, 'diffBackups')}</div>
+                {backupsLoading ? (
+                  <div className="markdown-backups-empty">{t(lang, 'loading')}</div>
+                ) : backups.length === 0 ? (
+                  <div className="markdown-backups-empty">{t(lang, 'diffNoBackups')}</div>
+                ) : (
+                  <div className="markdown-backups-list">
+                    {backups.map((item) => (
+                      <button
+                        key={item.path}
+                        type="button"
+                        role="menuitem"
+                        className="markdown-backup-row"
+                        onClick={() => { void previewBackup(item); }}
+                      >
+                        <span className="truncate">{item.name.split('.bak.').pop() || item.name}</span>
+                        <small>{Math.max(1, Math.round(item.size / 1024))} KB</small>
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        )}
         {pdfMode ? (
           <>
             <button onClick={() => { beforeLayoutChange(); void loadFile(); }} className="markdown-viewer-tbtn" title={t(lang, 'refresh')}>
@@ -1323,6 +1479,16 @@ export default function MarkdownViewer({
           </>
         ) : editing ? (
           <>
+            <button
+              type="button"
+              onClick={() => setDiffOpen(true)}
+              className="markdown-viewer-tbtn"
+              disabled={!dirty || saving || formatting}
+              title={t(lang, 'diffPreviewSave')}
+              aria-label={t(lang, 'diffPreviewSave')}
+            >
+              <GitCompareArrows size={15} />
+            </button>
             <button onClick={() => { void save(); }} className="markdown-viewer-tbtn" disabled={saving || formatting || jsonValidation?.valid === false} title={`${t(lang, 'save')} (Ctrl+S)`}>
               <Save size={15} />
             </button>
@@ -1414,7 +1580,7 @@ export default function MarkdownViewer({
                 key={editing ? 'edit' : 'preview'}
                 handleRef={attachEditor}
                 value={editing ? draft : content}
-                readOnly={!editing}
+                readOnly={!editing || restoreBusy}
                 ariaLabel={!editing ? t(lang, 'documentReadOnlyPreview') : undefined}
                 onChange={(next) => {
                   if (!editing) return;
@@ -1541,6 +1707,41 @@ export default function MarkdownViewer({
           onReload={reloadConflict}
           onOverwrite={overwriteConflict}
           onKeepEditing={() => setConflictVersion(null)}
+        />
+      )}
+
+      {diffOpen && (
+        <DiffModal
+          mode="save"
+          title={t(lang, 'diffPreviewSave')}
+          leftLabel={t(lang, 'diffOriginal')}
+          rightLabel={t(lang, 'diffDraft')}
+          oldText={content}
+          newText={draft}
+          locale={lang}
+          allowBackupOption={source === 'remote'}
+          defaultCreateBackup={source === 'remote'}
+          confirmBusy={saving}
+          onClose={() => setDiffOpen(false)}
+          onConfirm={(createBackup) => {
+            setDiffOpen(false);
+            void save(undefined, createBackup);
+          }}
+        />
+      )}
+
+      {restorePreview && (
+        <DiffModal
+          mode="restore"
+          title={t(lang, 'diffRestoreTitle')}
+          leftLabel={displayPath || ''}
+          rightLabel={restorePreview.backup.name}
+          oldText={content}
+          newText={restorePreview.content}
+          locale={lang}
+          confirmBusy={restoreBusy || dirty || saving}
+          onClose={() => { if (!restoringRef.current) setRestorePreview(null); }}
+          onConfirm={() => { void confirmRestoreBackup(); }}
         />
       )}
     </div>

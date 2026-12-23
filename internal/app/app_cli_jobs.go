@@ -96,7 +96,7 @@ func (a *App) startCliJob(alias, profileID, sessionID, command string, stdin *st
 		}
 		result, err := run()
 		if err != nil && ctx.Err() == nil && reusedConnection && sshmanager.IsRetryableCommandStartError(err) {
-			a.finishTerminalAutomation(currentSessionID, activityID, "cli", "execute_command", "", err.Error(), 1, 0, false)
+			a.finishTerminalAutomation(currentSessionID, activityID, "cli", "execute_command", "", a.protectCredentialTexts(err.Error())[0], sshmanager.CommandExecutionResult{ExitCode: 1})
 			activityFinished = true
 			oldSessionID := currentSessionID
 			a.announceCliSessionRecovering(oldSessionID)
@@ -128,7 +128,7 @@ func (a *App) startCliJob(alias, profileID, sessionID, command string, stdin *st
 		}
 		a.protectCredentialResult(&result, command)
 		if !activityFinished {
-			a.finishTerminalAutomation(currentSessionID, activityID, "cli", "execute_command", result.DisplayOutput(), result.Error, result.ExitCode, result.Duration, result.Truncated)
+			a.finishTerminalAutomation(currentSessionID, activityID, "cli", "execute_command", result.DisplayOutput(), result.Error, result)
 		}
 
 		job.mu.Lock()
@@ -148,6 +148,8 @@ func (a *App) startCliJob(alias, profileID, sessionID, command string, stdin *st
 			job.State = "failed"
 		case result.Error != "" || result.ExitCode != 0:
 			job.State = "failed"
+		case result.Unverified():
+			job.State = "unverified"
 		default:
 			job.State = "succeeded"
 		}
@@ -271,6 +273,9 @@ func cliJobSnapshot(job *cliJob, after int64) map[string]any {
 			payload["outcome"] = "timeout"
 		case job.Result.Error != "":
 			payload["outcome"] = "transport_error"
+		case job.State == "unverified":
+			payload["outcome"] = "unverified"
+			delete(payload, "exitCode")
 		case job.Result.ExitCode != 0:
 			payload["outcome"] = "remote_failed"
 			payload["errorKind"] = "remote_exit"
@@ -285,7 +290,7 @@ func cliJobSnapshot(job *cliJob, after int64) map[string]any {
 }
 
 func isCliJobTerminal(state string) bool {
-	return state == "succeeded" || state == "failed" || state == "cancelled"
+	return state == "succeeded" || state == "unverified" || state == "failed" || state == "cancelled"
 }
 
 func (a *App) cancelCliJobs() {

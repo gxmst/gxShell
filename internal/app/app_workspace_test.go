@@ -34,7 +34,7 @@ func TestRestoreTextFilesAllowsSupportedExistingFilesOnly(t *testing.T) {
 		t.Fatal(err)
 	}
 	if content.Content != "hello" {
-		t.Fatalf("unexpected restored content: %q", content)
+		t.Fatalf("unexpected restored content: %+v", content)
 	}
 }
 
@@ -88,7 +88,7 @@ func TestDocumentAuthorizationSurvivesRestart(t *testing.T) {
 		t.Fatalf("restored = %v", restored)
 	}
 	if text, err := second.ReadLocalFile(approved); err != nil || text.Content != "content" {
-		t.Fatalf("restored read: %q, %v", text, err)
+		t.Fatalf("restored read: %+v, %v", text, err)
 	}
 }
 

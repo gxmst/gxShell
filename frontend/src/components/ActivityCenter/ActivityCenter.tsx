@@ -1,9 +1,13 @@
-import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
-import { Bell, Check, CheckCheck, CircleAlert, Info, ShieldAlert, Trash2, X } from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { Bell, Check, CheckCheck, CircleAlert, History, Info, ShieldAlert, Trash2, X } from "lucide-react";
 import type { ActivityAction, ActivityCategory, ActivityRecord } from "../../types";
+import type { types } from "../../../wailsjs/go/models";
 import { t, type LangKey } from "../../i18n";
+import { useAnimatedPresence } from "../../hooks/useAnimatedPresence";
+import { useActiveIndicator } from "../../hooks/useActiveIndicator";
 
-type ActivityFilter = "all" | "unread" | "errors";
+type ActivityFilter = "all" | "unread" | "errors" | "audit";
+type AuditSourceFilter = "all" | "gui" | "ai" | "cli";
 
 export type ActivityCenterProps = {
   activities: ActivityRecord[];
@@ -22,6 +26,9 @@ export type ActivityCenterProps = {
   /** Render only the panel when the surrounding app owns its trigger. */
   showTrigger?: boolean;
   className?: string;
+  auditEntries?: types.ChangeAuditEntry[];
+  onClearAudit?: () => void;
+  onJumpToSession?: (sessionId: string) => void;
 };
 
 function severityIcon(activity: ActivityRecord) {
@@ -70,11 +77,18 @@ export function ActivityCenter({
   trigger,
   showTrigger = true,
   className = "",
+  auditEntries = [],
+  onClearAudit,
+  onJumpToSession,
 }: ActivityCenterProps) {
   const [internalOpen, setInternalOpen] = useState(defaultOpen);
   const [filter, setFilter] = useState<ActivityFilter>("all");
+  const [auditSource, setAuditSource] = useState<AuditSourceFilter>("all");
   const isControlled = controlledOpen !== undefined;
   const isOpen = isControlled ? controlledOpen : internalOpen;
+  const panelPresence = useAnimatedPresence(isOpen);
+  const filters = useRef<HTMLDivElement>(null);
+  const selection = useActiveIndicator(filters, "button.active", panelPresence.present ? filter : null);
   const unread = unreadCount ?? activities.filter((item) => item.unread).length;
 
   const setOpen = useCallback((next: boolean) => {
@@ -96,6 +110,13 @@ export function ActivityCenter({
     if (filter === "errors") return item.severity === "error" || item.severity === "warning";
     return true;
   }), [activities, filter]);
+
+  const visibleAudit = useMemo(() => auditEntries.filter((entry) => {
+    if (auditSource === "all") return true;
+    const src = (entry.source || "").toLowerCase();
+    if (auditSource === "cli") return src === "cli" || src === "mcp";
+    return src === auditSource;
+  }), [auditEntries, auditSource]);
 
   const runAction = (activity: ActivityRecord, action: ActivityAction) => {
     try {
@@ -123,8 +144,13 @@ export function ActivityCenter({
         </button>
       ))}
 
-      {isOpen && (
-        <section className="activity-center-panel" role="dialog" aria-label={t(locale, "notificationCenter")}>
+      {panelPresence.present && (
+        <section
+          className="activity-center-panel"
+          {...panelPresence.exitProps}
+          role="dialog"
+          aria-label={t(locale, "notificationCenter")}
+        >
           <header className="activity-center-header">
             <div className="activity-center-heading">
               <span className="activity-center-icon"><Bell size={14} /></span>
@@ -134,20 +160,78 @@ export function ActivityCenter({
               </div>
             </div>
             <div className="activity-center-actions">
-              {unread > 0 && onMarkAllRead && <button type="button" className="activity-center-icon-button" title={t(locale, "notificationMarkAllRead")} aria-label={t(locale, "notificationMarkAllRead")} onClick={onMarkAllRead}><CheckCheck size={13} /></button>}
-              {activities.length > 0 && onClear && <button type="button" className="activity-center-icon-button" title={t(locale, "notificationClearAll")} aria-label={t(locale, "notificationClearAll")} onClick={onClear}><Trash2 size={13} /></button>}
+              {filter !== "audit" && unread > 0 && onMarkAllRead && <button type="button" className="activity-center-icon-button" title={t(locale, "notificationMarkAllRead")} aria-label={t(locale, "notificationMarkAllRead")} onClick={onMarkAllRead}><CheckCheck size={13} /></button>}
+              {filter === "audit"
+                ? (auditEntries.length > 0 && onClearAudit && <button type="button" className="activity-center-icon-button" title={t(locale, "auditClear")} aria-label={t(locale, "auditClear")} onClick={onClearAudit}><Trash2 size={13} /></button>)
+                : (activities.length > 0 && onClear && <button type="button" className="activity-center-icon-button" title={t(locale, "notificationClearAll")} aria-label={t(locale, "notificationClearAll")} onClick={onClear}><Trash2 size={13} /></button>)}
               <button type="button" className="activity-center-icon-button" title={t(locale, "close")} aria-label={t(locale, "close")} onClick={() => setOpen(false)}><X size={13} /></button>
             </div>
           </header>
 
-          <div className="activity-center-filters" role="tablist" aria-label={t(locale, "notificationCenter")}>
-            {(["all", "unread", "errors"] as ActivityFilter[]).map((item) => {
-              const label = item === "all" ? t(locale, "notificationAll") : item === "unread" ? t(locale, "notificationUnread") : t(locale, "notificationErrors");
+          <div className="activity-center-filters" ref={filters} data-indicator-ready={selection.ready} role="tablist" aria-label={t(locale, "notificationCenter")}>
+            <span className={selection.animated ? "activity-filter-indicator sliding-indicator-animated" : "activity-filter-indicator"} style={selection.style} aria-hidden="true" />
+            {(["all", "unread", "errors", "audit"] as ActivityFilter[]).map((item) => {
+              const label = item === "all"
+                ? t(locale, "notificationAll")
+                : item === "unread"
+                  ? t(locale, "notificationUnread")
+                  : item === "errors"
+                    ? t(locale, "notificationErrors")
+                    : t(locale, "auditTab");
               return <button key={item} type="button" role="tab" aria-selected={filter === item} className={filter === item ? "active" : ""} onClick={() => setFilter(item)}>{label}</button>;
             })}
           </div>
 
-          <div className="activity-center-list" role="list">
+          {filter === "audit" ? (
+            <>
+              <div className="audit-source-strip" role="group" aria-label={t(locale, "auditTab")}>
+                {(["all", "gui", "ai", "cli"] as AuditSourceFilter[]).map((src) => (
+                  <button
+                    key={src}
+                    type="button"
+                    className={auditSource === src ? "active" : ""}
+                    onClick={() => setAuditSource(src)}
+                  >
+                    {src === "all" ? t(locale, "notificationAll") : src.toUpperCase()}
+                  </button>
+                ))}
+              </div>
+              <div className="activity-center-list" key={auditSource} role="list">
+                {visibleAudit.length === 0 && (
+                  <div className="activity-center-empty"><History size={18} /><span>{t(locale, "auditEmpty")}</span></div>
+                )}
+                {visibleAudit.map((entry) => {
+                  const ts = Date.parse(String(entry.timestamp || ""));
+                  const outcomeTone = entry.outcome === "success" ? "ok" : entry.outcome === "verification_failed" ? "warn" : "bad";
+                  return (
+                    <article
+                      key={entry.id}
+                      role="listitem"
+                      className={`audit-item audit-outcome-${outcomeTone}`}
+                      onClick={() => { if (entry.sessionId && onJumpToSession) { onJumpToSession(entry.sessionId); setOpen(false); } }}
+                    >
+                      <div className="audit-item-head">
+                        <span className="audit-source-pill">{(entry.source || "gui").toUpperCase()}</span>
+                        <strong className="audit-item-op">{entry.operation}</strong>
+                        <span className={`audit-outcome-pill audit-pill-${outcomeTone}`}>
+                          {entry.outcome === "success" ? t(locale, "auditOutcomeOk") : entry.outcome === "verification_failed" ? t(locale, "auditOutcomeUnverified") : t(locale, "auditOutcomeFailed")}
+                        </span>
+                        {Number.isFinite(ts) && <time dateTime={new Date(ts).toISOString()}>{formatTimestamp(ts, locale)}</time>}
+                      </div>
+                      <div className="audit-item-target" title={entry.target}>{entry.target}</div>
+                      <div className="audit-item-meta">
+                        {entry.hostLabel && <span>{entry.hostLabel}</span>}
+                        {typeof entry.durationMs === "number" && entry.durationMs > 0 && <span>{entry.durationMs} ms</span>}
+                        {entry.backupPath && <span className="audit-backup-chip" title={entry.backupPath}>.bak</span>}
+                      </div>
+                      {entry.detail && <div className="activity-item-detail">{entry.detail}</div>}
+                    </article>
+                  );
+                })}
+              </div>
+            </>
+          ) : (
+          <div className="activity-center-list" key={filter} role="list">
             {visible.length === 0 && <div className="activity-center-empty"><Bell size={18} /><span>{t(locale, "notificationNoItems")}</span></div>}
             {visible.map((activity) => (
               <article
@@ -183,6 +267,7 @@ export function ActivityCenter({
               </article>
             ))}
           </div>
+          )}
         </section>
       )}
     </div>

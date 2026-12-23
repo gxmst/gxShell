@@ -13,6 +13,8 @@ type FileEventsOptions = {
   openMarkdownFile: ReturnType<typeof useMarkdownTabs>["openMarkdownFile"];
   handleOpenMarkdown: ReturnType<typeof useMarkdownTabs>["handleOpenMarkdown"];
   setDrawer: Dispatch<SetStateAction<Drawer>>;
+  onOpenSettings?: () => void;
+  onConnectProfileById?: (profileId: string) => void;
   handleNewConnection: () => void;
   notify: ReturnType<typeof useToasts>["notify"];
   sessionIsCurrentRuntimeEvent: ReturnType<typeof useSessions>["isCurrentRuntimeEvent"];
@@ -21,7 +23,7 @@ type FileEventsOptions = {
 };
 
 export function useAppFileEvents({
-  openMarkdownFile, handleOpenMarkdown, setDrawer, handleNewConnection, notify,
+  openMarkdownFile, handleOpenMarkdown, setDrawer, onOpenSettings, onConnectProfileById, handleNewConnection, notify,
   sessionIsCurrentRuntimeEvent, sessionTabs, language,
 }: FileEventsOptions) {
   const [kiRequests, setKiRequests] = useState<KiRequest[]>([]);
@@ -90,7 +92,12 @@ export function useAppFileEvents({
     });
 
     const unsubTraySettings = EventsOn("tray:settings", () => {
-      setDrawer("settings");
+      if (onOpenSettings) onOpenSettings();
+      else setDrawer("settings");
+    });
+
+    const unsubTrayConnectProfile = EventsOn("tray:connect-profile", (profileId: string) => {
+      if (profileId) onConnectProfileById?.(profileId);
     });
 
     return () => {
@@ -102,10 +109,11 @@ export function useAppFileEvents({
       if (unsubTrayNewConnection) unsubTrayNewConnection();
       if (unsubTrayOpenMarkdown) unsubTrayOpenMarkdown();
       if (unsubTraySettings) unsubTraySettings();
+      if (unsubTrayConnectProfile) unsubTrayConnectProfile();
       if (unsubKi) unsubKi();
       if (unsubKiClosed) unsubKiClosed();
     };
-  }, [openMarkdownFile, handleOpenMarkdown, setDrawer, handleNewConnection, notify, sessionIsCurrentRuntimeEvent]);
+  }, [openMarkdownFile, handleOpenMarkdown, setDrawer, onOpenSettings, onConnectProfileById, handleNewConnection, notify, sessionIsCurrentRuntimeEvent]);
 
   // A prompt can be queued while its connection is current and become stale
   // when a reconnect advances the runtime generation before the timeout event

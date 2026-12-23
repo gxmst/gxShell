@@ -16,12 +16,29 @@ export function normalizeAppTheme(theme?: string): string {
 }
 
 /**
- * Parse the channels out of a computed CSS colour ("rgb(14, 18, 23)" or
- * "rgb(14 18 23 / 100%)"). Used to hand the active theme's surface colour to
+ * Parse the channels out of a CSS colour ("#0d1117", "#fff", "rgb(14, 18, 23)"
+ * or "rgb(14 18 23 / 100%)"). Used to hand the active theme's surface colour to
  * the native window, which cannot read CSS variables.
  */
 export function parseRgbColor(value: string): { r: number; g: number; b: number } | null {
-  const match = value.match(/(\d+(?:\.\d+)?)[,\s]+(\d+(?:\.\d+)?)[,\s]+(\d+(?:\.\d+)?)/);
+  const trimmed = value.trim();
+  const hex = trimmed.match(/^#([0-9a-f]{3}|[0-9a-f]{6})$/i);
+  if (hex) {
+    const raw = hex[1];
+    if (raw.length === 3) {
+      return {
+        r: parseInt(raw[0] + raw[0], 16),
+        g: parseInt(raw[1] + raw[1], 16),
+        b: parseInt(raw[2] + raw[2], 16),
+      };
+    }
+    return {
+      r: parseInt(raw.slice(0, 2), 16),
+      g: parseInt(raw.slice(2, 4), 16),
+      b: parseInt(raw.slice(4, 6), 16),
+    };
+  }
+  const match = trimmed.match(/(\d+(?:\.\d+)?)[,\s]+(\d+(?:\.\d+)?)[,\s]+(\d+(?:\.\d+)?)/);
   if (!match) return null;
   const channel = (raw: string) => Math.min(255, Math.max(0, Math.round(Number(raw))));
   return { r: channel(match[1]), g: channel(match[2]), b: channel(match[3]) };

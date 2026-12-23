@@ -24,7 +24,7 @@ export function SecretModal({ request, language, onSubmit, onClose }: { request:
     }
   };
   return (
-    <ModalShell onClose={() => { if (!submitting) onClose(); }} compact ariaLabel={isPassword ? t(language, "enterPassword") : t(language, "enterPassphrase")}>
+    <ModalShell onClose={() => { if (!submitting) onClose(); }} animateClose={!submitting} compact ariaLabel={isPassword ? t(language, "enterPassword") : t(language, "enterPassphrase")}>
       <DialogHeader icon={<KeyRound size={15} />} title={isPassword ? t(language, "enterPassword") : t(language, "enterPassphrase")} description={`${request.profile.username}@${request.profile.host}`} />
       {isPassword ? (
         <Label text={t(language, "password")}>

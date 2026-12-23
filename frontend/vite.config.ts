@@ -12,10 +12,13 @@ export default defineConfig({
     target: 'chrome120',
     rollupOptions: {
       output: {
-        // xterm and React are needed at startup, so splitting them does not
-        // make the app boot faster. It does keep them in files that survive
-        // app-code changes, so an update only invalidates the small chunk.
+        // Stable vendor splits keep the entry chunk tiny for child windows and
+        // maximize WebView2 cache reuse across main + standalone windows.
         manualChunks: {
+          react: ['react', 'react-dom'],
+          wails: ['@wailsio/runtime'],
+          lucide: ['lucide-react'],
+          re2js: ['re2js'],
           xterm: [
             '@xterm/xterm',
             '@xterm/addon-fit',
@@ -23,7 +26,6 @@ export default defineConfig({
             '@xterm/addon-unicode11',
             '@xterm/addon-webgl',
           ],
-          react: ['react', 'react-dom'],
         },
       },
     },

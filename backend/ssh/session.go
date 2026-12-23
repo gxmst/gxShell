@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"gxShell/backend/termio"
@@ -46,8 +47,10 @@ type Manager struct {
 	// here; without it a server-initiated drop leaks the monitor poller and
 	// keeps tunnel listeners bound, so a later auto-reconnect cannot rebind its
 	// tunnels (address already in use).
-	onClosed func(sessionID string)
-	prompts  AuthenticationPrompts
+	onClosed          func(sessionID string)
+	prompts           AuthenticationPrompts
+	keepaliveSec      atomic.Int64
+	outputFlowEnabled atomic.Bool
 }
 
 // KeyboardInteractivePrompt asks the user to answer server authentication
@@ -56,9 +59,10 @@ type Manager struct {
 type KeyboardInteractivePrompt func(sessionID, name, instruction string, questions []string, echos []bool) ([]string, error)
 
 type Session struct {
-	outputLog OutputLog
-	outputWG  sync.WaitGroup
-	info      types.SessionInfo
+	outputLog  OutputLog
+	outputWG   sync.WaitGroup
+	outputFlow *termio.OutputFlow
+	info       types.SessionInfo
 	// port is the remote SSH port from the connecting profile. It is immutable
 	// after Connect, and exposed via SessionPort for firewall lockout guards.
 	port          int
@@ -76,6 +80,40 @@ type Session struct {
 	recorder      *castRecorder
 	encodingName  string
 	terminalType  string
+	cliMode       string
+	sharedClient  bool
+	windowsHost   bool
+	parentID      string
+}
+
+// IsWindowsOpenSSHVersion recognises Microsoft's OpenSSH server banner without
+// opening a second channel or issuing a shell command during connection setup.
+func IsWindowsOpenSSHVersion(version string) bool {
+	version = strings.ToLower(version)
+	return strings.Contains(version, "openssh_for_windows") || strings.Contains(version, "openssh-windows")
+}
+
+// IsWindowsSession reports whether a live SSH session negotiated a native
+// Windows OpenSSH banner. Monitoring uses it to select a PowerShell collector.
+func (m *Manager) IsWindowsSession(id string) bool {
+	session, err := m.get(id)
+	if err != nil {
+		return false
+	}
+	session.mu.RLock()
+	defer session.mu.RUnlock()
+	return session.windowsHost
+}
+
+// RemoteEncoding returns the effective interactive and exec-channel charset.
+func (m *Manager) RemoteEncoding(id string) string {
+	session, err := m.get(id)
+	if err != nil {
+		return "utf-8"
+	}
+	session.mu.RLock()
+	defer session.mu.RUnlock()
+	return session.encodingName
 }
 
 type OutputLog interface {
@@ -88,6 +126,29 @@ func (m *Manager) SetOutputLogFactory(factory func(types.Profile) (OutputLog, er
 	m.outputLogFactory = factory
 }
 
+// EnableOutputFlowControl enables renderer acknowledgements for new sessions.
+// Headless manager users can continue consuming the output synchronously.
+func (m *Manager) EnableOutputFlowControl() { m.outputFlowEnabled.Store(true) }
+
+func (m *Manager) AcknowledgeOutput(id string, offset uint64, consumer string) {
+	if session, err := m.get(id); err == nil && session.outputFlow != nil {
+		session.outputFlow.AcknowledgeConsumer(consumer, offset)
+	}
+}
+
+func (m *Manager) SetOutputConsumer(id, consumer string, active bool) {
+	if session, err := m.get(id); err == nil && session.outputFlow != nil {
+		session.outputFlow.SetConsumer(consumer, active)
+	}
+}
+
+func (m *Manager) ReplayOutput(id string) []termio.OutputChunk {
+	if session, err := m.get(id); err == nil && session.outputFlow != nil {
+		return session.outputFlow.Pending()
+	}
+	return []termio.OutputChunk{}
+}
+
 // SetDialContext is configured before connections start. Only the first hop
 // uses it; connections from a jump host still use the SSH client's dialer.
 func (m *Manager) SetDialContext(dial func(context.Context, string, string) (net.Conn, error)) {
@@ -95,7 +156,7 @@ func (m *Manager) SetDialContext(dial func(context.Context, string, string) (net
 }
 
 func NewManager(knownHostsPath string, emit func(event string, data any), confirm func(host, fingerprint string) bool) *Manager {
-	return &Manager{
+	m := &Manager{
 		sessions:       map[string]*Session{},
 		runtimes:       map[string]*runtimeRecord{},
 		connecting:     map[string]*connectCall{},
@@ -103,6 +164,27 @@ func NewManager(knownHostsPath string, emit func(event string, data any), confir
 		knownHostsPath: knownHostsPath,
 		prompts:        AuthenticationPrompts{ConfirmHostKey: confirm},
 	}
+	m.keepaliveSec.Store(30)
+	return m
+}
+
+// SetKeepAliveInterval sets the SSH ServerAliveInterval in seconds.
+// 0 disables keepalive probes; values between 1 and 9 clamp to 10; values above
+// 300 clamp to 300; negative values reset to the 30s default.
+func (m *Manager) SetKeepAliveInterval(seconds int) {
+	if seconds < 0 {
+		seconds = 30
+	} else if seconds > 0 && seconds < 10 {
+		seconds = 10
+	} else if seconds > 300 {
+		seconds = 300
+	}
+	m.keepaliveSec.Store(int64(seconds))
+}
+
+// KeepAliveInterval returns the currently configured keepalive interval in seconds.
+func (m *Manager) KeepAliveInterval() int {
+	return int(m.keepaliveSec.Load())
 }
 
 // SetOnClosed registers the post-teardown callback. Must be set during app
@@ -197,7 +279,10 @@ func (m *Manager) connectViaJumpOwned(profile types.Profile, jumpProfile types.P
 	}
 	connectCtx, cancelConnect := context.WithCancel(context.Background())
 	defer cancelConnect()
-	session := &Session{info: info, cancelConnect: cancelConnect, port: profile.Port, done: make(chan struct{}), encodingName: types.NormalizeTerminalEncoding(encodingName), terminalType: terminalType}
+	session := &Session{info: info, cancelConnect: cancelConnect, port: profile.Port, done: make(chan struct{}), encodingName: types.NormalizeTerminalEncoding(encodingName), terminalType: terminalType, cliMode: strings.TrimSpace(profile.CliMode)}
+	if m.outputFlowEnabled.Load() {
+		session.outputFlow = termio.NewOutputFlow(session.done, termio.OutputWindow)
+	}
 	// The limit check and the insert share one critical section: a separate
 	// count check would let concurrent connects race past the limit together.
 	// Inserting before the (slow) handshake reserves the slot; failConnect
@@ -221,6 +306,7 @@ func (m *Manager) connectViaJumpOwned(profile types.Profile, jumpProfile types.P
 		m.failConnect(id, err, nil, nil)
 		return info, err
 	}
+	windowsHost := IsWindowsOpenSSHVersion(string(client.ServerVersion()))
 	session.mu.Lock()
 	select {
 	case <-session.done:
@@ -231,6 +317,14 @@ func (m *Manager) connectViaJumpOwned(profile types.Profile, jumpProfile types.P
 		}
 		return info, errors.New("connection cancelled")
 	default:
+		session.windowsHost = windowsHost
+		if session.encodingName == "auto" {
+			if windowsHost {
+				session.encodingName = "gbk"
+			} else {
+				session.encodingName = "utf-8"
+			}
+		}
 		session.client = client
 		session.jumpClient = jumpClient
 		session.probeIP = probeIP
@@ -251,6 +345,11 @@ func (m *Manager) connectViaJumpOwned(profile types.Profile, jumpProfile types.P
 		_ = shell.Close()
 		m.failConnect(id, err, client, jumpClient)
 		return info, err
+	}
+	if profile.ForwardAgent {
+		if warning, _ := setupAgentForwarding(client, shell, session.done); warning != "" {
+			m.emitSession("terminal:notice", session, map[string]any{"message": warning})
+		}
 	}
 
 	stdin, err := shell.StdinPipe()
@@ -359,7 +458,13 @@ func (m *Manager) forwardOutputStream(session *Session, reader io.Reader, stream
 	defer panicHandler(session, m)
 	defer session.outputWG.Done()
 	termio.Pump(termio.DecoderReader(reader, session.encodingName), session.done, func(chunk string) {
-		m.emitSession("terminal:data", session, map[string]any{"data": chunk})
+		if session.outputFlow != nil {
+			session.outputFlow.Deliver(chunk, func(offset uint64) {
+				m.emitSession("terminal:data", session, map[string]any{"data": chunk, "outputOffset": offset})
+			})
+		} else {
+			m.emitSession("terminal:data", session, map[string]any{"data": chunk})
+		}
 		session.mu.RLock()
 		rec := session.recorder
 		outputLog := session.outputLog
@@ -379,8 +484,8 @@ func (m *Manager) forwardOutputStream(session *Session, reader io.Reader, stream
 // sleep/resume) a fire-and-forget request just sits in the kernel send buffer
 // and never errors, while a missing reply here is detected within replyTimeout.
 func (m *Manager) keepalive(id string) {
-	const interval = 30 * time.Second
 	const replyTimeout = 15 * time.Second
+	const disabledPollInterval = 5 * time.Second
 	m.mu.RLock()
 	session := m.sessions[id]
 	m.mu.RUnlock()
@@ -388,13 +493,21 @@ func (m *Manager) keepalive(id string) {
 		return
 	}
 	defer panicHandler(session, m)
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
 	for {
+		sec := m.keepaliveSec.Load()
+		wait := disabledPollInterval
+		if sec > 0 {
+			wait = time.Duration(sec) * time.Second
+		}
+		timer := time.NewTimer(wait)
 		select {
 		case <-session.done:
+			timer.Stop()
 			return
-		case <-ticker.C:
+		case <-timer.C:
+		}
+		if sec <= 0 || m.keepaliveSec.Load() <= 0 {
+			continue
 		}
 		session.mu.RLock()
 		client := session.client
@@ -534,6 +647,14 @@ func (m *Manager) Disconnect(id string) error {
 		return errors.New("session not found")
 	}
 	delete(m.sessions, id)
+	var childIDs []string
+	if !session.sharedClient {
+		for cid, child := range m.sessions {
+			if child.parentID == id {
+				childIDs = append(childIDs, cid)
+			}
+		}
+	}
 	m.mu.Unlock()
 
 	var recCloseErr error
@@ -544,6 +665,7 @@ func (m *Manager) Disconnect(id string) error {
 		client := session.client
 		jumpClient := session.jumpClient
 		cancelConnect := session.cancelConnect
+		isShared := session.sharedClient
 		// Take the recorder under the lock but flush/close it after unlocking:
 		// most disconnects (shell.Wait returning, keepalive failure, user close)
 		// go through here rather than StopRecording, so without this an in-progress
@@ -556,23 +678,31 @@ func (m *Manager) Disconnect(id string) error {
 		}
 		info := session.info
 		session.mu.Unlock()
-		if info.State == types.SessionError {
-			m.updateRuntimeState(session, RuntimeError)
-		} else {
-			m.updateRuntimeState(session, RuntimeDisconnected)
+		if !isShared {
+			if info.State == types.SessionError {
+				m.updateRuntimeState(session, RuntimeError)
+			} else {
+				m.updateRuntimeState(session, RuntimeDisconnected)
+			}
 		}
 
-		// Close the transport first: client.Close() tears down the TCP socket
-		// without writing any SSH message, which unblocks channel writers stuck
-		// on a dead link. Closing shell/stdin first would try to SEND close/EOF
-		// messages over that same dead link and could block forever.
-		if client != nil {
+		// Close the transport first for owning sessions: client.Close() tears
+		// down the TCP socket without writing any SSH message, which unblocks
+		// channel writers stuck on a dead link. Attached child sessions
+		// (e.g. Docker exec) borrow the parent's client and must only close
+		// their own channel.
+		if !isShared && client != nil {
 			_ = client.Close()
+		}
+		// Child channel close can block writing to a dead transport. Tear
+		// down the owning socket before waiting for the children.
+		for _, cid := range childIDs {
+			_ = m.Disconnect(cid)
 		}
 		if cancelConnect != nil {
 			cancelConnect()
 		}
-		if jumpClient != nil {
+		if !isShared && jumpClient != nil {
 			_ = jumpClient.Close()
 		}
 		if shell != nil {
@@ -640,8 +770,10 @@ func (m *Manager) HasSession(id string) bool {
 func (m *Manager) Shutdown() {
 	m.mu.Lock()
 	ids := make([]string, 0, len(m.sessions))
-	for id := range m.sessions {
-		ids = append(ids, id)
+	for id, session := range m.sessions {
+		if !session.sharedClient {
+			ids = append(ids, id)
+		}
 	}
 	m.mu.Unlock()
 	for _, id := range ids {
@@ -687,11 +819,13 @@ func (m *Manager) Exec(id string, command string, timeout time.Duration) (string
 	if err != nil {
 		return "", err
 	}
-	s, err := client.NewSession()
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	s, err := openCommandSession(ctx, client)
 	if err != nil {
 		return "", err
 	}
-	defer s.Close()
+	defer closeCommandSession(ctx, s)
 	// limitedBuffer, not a plain buffer: on the timeout path the caller reads
 	// the partial output while Run's copy goroutines may still be writing.
 	out := newLimitedBuffer(maxExecOutput)
@@ -699,26 +833,37 @@ func (m *Manager) Exec(id string, command string, timeout time.Duration) (string
 	s.Stdout = out
 	s.Stderr = stderr
 
-	done := make(chan error, 1)
-	go func() {
-		done <- s.Run(command)
-	}()
-	select {
-	case err := <-done:
-		if err != nil {
-			if stderr.Len() > 0 {
-				return out.String(), fmt.Errorf("%w: %s", err, stderr.String())
-			}
-			return out.String(), err
-		}
-		return out.String(), nil
-	case <-time.After(timeout):
-		// Closing the session unblocks s.Run. done is buffered, so the goroutine
-		// above never blocks on the send even though nobody reads it now; no
-		// drain goroutine is needed.
-		_ = s.Close()
+	err = runSSHStep(ctx, func() error { return s.Run(command) })
+	if errors.Is(err, context.DeadlineExceeded) {
 		return out.String(), errors.New("remote command timeout")
 	}
+	if err != nil && stderr.Len() > 0 {
+		return out.String(), fmt.Errorf("%w: %s", err, stderr.String())
+	}
+	return out.String(), err
+}
+
+// ExecWithInput runs a command and writes input to its stdin before closing
+// the stream. It keeps large scripts out of the remote shell command line.
+func (m *Manager) ExecWithInput(id string, command string, input string, timeout time.Duration) (string, error) {
+	result, err := m.ExecuteCommandResultStream(context.Background(), id, command, &input, timeout, maxExecOutput, nil)
+	if err != nil {
+		return result.Stdout, err
+	}
+	if result.TimedOut {
+		return result.Stdout, errors.New("remote command timeout")
+	}
+	if result.ExitCode != 0 {
+		detail := strings.TrimSpace(result.Stderr)
+		if detail == "" {
+			detail = strings.TrimSpace(result.Error)
+		}
+		if detail != "" {
+			return result.Stdout, fmt.Errorf("remote command exited with status %d: %s", result.ExitCode, detail)
+		}
+		return result.Stdout, fmt.Errorf("remote command exited with status %d", result.ExitCode)
+	}
+	return result.Stdout, nil
 }
 
 func (m *Manager) get(id string) (*Session, error) {
@@ -815,77 +960,49 @@ func (m *Manager) ExecuteCommandResultStream(ctx context.Context, sessionID stri
 	if err != nil {
 		return result, &CommandNotStartedError{Stage: "lookup", Err: err, Retryable: true}
 	}
+	started := time.Now()
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
 	session.mu.RLock()
 	client := session.client
 	session.mu.RUnlock()
 	if client == nil {
-		return result, &CommandNotStartedError{Stage: "client", Err: errors.New("SSH client not available"), Retryable: true}
+		return result, &CommandNotStartedError{Stage: "client", Err: errors.New("SSH client not available"), Retryable: !session.sharedClient}
 	}
-	if err := ctx.Err(); err != nil {
-		return result, &CommandNotStartedError{Stage: "cancelled", Err: err}
-	}
-	sshSession, err := client.NewSession()
+	sshSession, err := openCommandSession(ctx, client)
 	if err != nil {
-		return result, &CommandNotStartedError{
-			Stage:     "channel_open",
-			Err:       fmt.Errorf("failed to create SSH session: %w", err),
-			Retryable: isRetryableChannelOpenError(err),
+		result.Duration = time.Since(started)
+		if errors.Is(err, context.DeadlineExceeded) {
+			result.markTimeout()
 		}
+		return result, err
 	}
-	defer sshSession.Close()
-	// Opening a channel is itself a network round trip. Cancellation during
-	// that wait must not be followed by an exec request.
-	if err := ctx.Err(); err != nil {
-		return result, &CommandNotStartedError{Stage: "cancelled", Err: err}
+	defer closeCommandSession(ctx, sshSession)
+	if session.cliMode == "raw-cli" && stdin == nil {
+		result, err = executeRawCLICommand(ctx, sshSession, command, maxOutput, onOutput)
+		result.Duration = time.Since(started)
+		if errors.Is(err, context.DeadlineExceeded) {
+			result.markTimeout()
+		}
+		return result, err
 	}
 	stdout := newLimitedBuffer(maxOutput)
 	stderr := newLimitedBuffer(maxOutput)
 	sshSession.Stdout = &commandOutputWriter{stream: "stdout", buffer: stdout, callback: onOutput}
 	sshSession.Stderr = &commandOutputWriter{stream: "stderr", buffer: stderr, callback: onOutput}
 	if stdin != nil {
-		stdinPipe, pipeErr := sshSession.StdinPipe()
-		if pipeErr != nil {
-			return result, &CommandNotStartedError{
-				Stage: "stdin",
-				Err:   fmt.Errorf("failed to open SSH stdin: %w", pipeErr),
-			}
-		}
-		go func(input string) {
-			_, _ = io.WriteString(stdinPipe, input)
-			_ = stdinPipe.Close()
-		}(*stdin)
+		sshSession.Stdin = strings.NewReader(*stdin)
 	}
-
-	started := time.Now()
-	done := make(chan error, 1)
-	go func() {
-		if err := ctx.Err(); err != nil {
-			done <- &CommandNotStartedError{Stage: "cancelled", Err: err}
-			return
-		}
-		done <- sshSession.Run(command)
-	}()
-
-	select {
-	case err = <-done:
+	err = runSSHStep(ctx, func() error { return sshSession.Run(command) })
+	switch {
+	case errors.Is(err, context.DeadlineExceeded):
+		result.markTimeout()
+		err = errors.New(result.Error)
+	case errors.Is(err, context.Canceled):
+		err = fmt.Errorf("command cancelled: %w", err)
+	default:
 		var exitErr *ssh.ExitError
 		result.RemoteExitObserved = err == nil || errors.As(err, &exitErr)
-	case <-ctx.Done():
-		_ = sshSession.Close()
-		err = fmt.Errorf("command cancelled: %w", ctx.Err())
-		select {
-		case <-done:
-		case <-time.After(2 * time.Second):
-		}
-	case <-time.After(timeout):
-		_ = sshSession.Close()
-		err = errors.New("remote command timeout")
-		result.TimedOut = true
-		result.ExitCode = 124
-		select {
-		case <-done:
-		case <-time.After(2 * time.Second):
-		}
 	}
 	result.Duration = time.Since(started)
 
@@ -1119,7 +1236,13 @@ func (m *Manager) clientConfig(profile types.Profile, sessionID string, timeoutS
 	var auth []ssh.AuthMethod
 	switch profile.AuthType {
 	case types.AuthPrivateKey:
-		key, err := os.ReadFile(profile.PrivateKeyPath)
+		keyPath := profile.PrivateKeyPath
+		if strings.HasPrefix(keyPath, "~/") || strings.HasPrefix(keyPath, `~\`) {
+			if home, homeErr := os.UserHomeDir(); homeErr == nil && home != "" {
+				keyPath = filepath.Join(home, keyPath[2:])
+			}
+		}
+		key, err := os.ReadFile(keyPath)
 		if err != nil {
 			return nil, cleanup, err
 		}

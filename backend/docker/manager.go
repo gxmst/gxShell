@@ -75,6 +75,23 @@ func sanitizeLogStreamID(streamID string) error {
 	return nil
 }
 
+var execIDPattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$`)
+
+// ExecTerminalCommand is for a dedicated attached PTY on desktop and mobile.
+// Never type this command into the user's existing host shell.
+func ExecTerminalCommand(containerID, containerName string) (string, string, error) {
+	containerID = strings.TrimSpace(containerID)
+	if !execIDPattern.MatchString(containerID) {
+		return "", "", fmt.Errorf("invalid container identifier")
+	}
+	label := strings.TrimSpace(strings.TrimPrefix(containerName, "/"))
+	if label == "" {
+		label = containerID[:min(12, len(containerID))]
+	}
+	cmd := fmt.Sprintf("docker exec -it '%s' sh -c 'if command -v bash >/dev/null 2>&1; then exec bash; else exec sh; fi'", containerID)
+	return label + " · exec", cmd, nil
+}
+
 func (m *Manager) ListContainers(sessionID string, all bool) ([]types.ContainerInfo, error) {
 	flag := ""
 	if all {

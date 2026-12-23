@@ -155,7 +155,7 @@ func (a *App) flushWindowLayout() {
 
 // Each native window owns its normal rectangle even when several views share
 // the same kind. A maximised or minimised rectangle must never replace it.
-func (a *App) trackWindowLayout(win *application.WebviewWindow, minW, minH int) {
+func (a *App) trackWindowLayout(win *application.WebviewWindow, minW, minH int, view *desktopView) {
 	key := layoutKey(win.Name())
 	ready := false
 	var normal config.WindowPlacement
@@ -197,6 +197,16 @@ func (a *App) trackWindowLayout(win *application.WebviewWindow, minW, minH int) 
 				win.SetBounds(bounds)
 				if saved.Maximised {
 					readNormal()
+					if view != nil {
+						a.windowMu.Lock()
+						if !view.revealed {
+							view.pendingMaximise = true
+							a.windowMu.Unlock()
+							ready = true
+							return
+						}
+						a.windowMu.Unlock()
+					}
 					win.Maximise()
 				}
 			}
@@ -225,12 +235,8 @@ func (a *App) trackWindowLayout(win *application.WebviewWindow, minW, minH int) 
 }
 
 func (a *App) windowZoom() float64 {
-	if a.store != nil {
-		if settings, err := a.store.GetSettings(); err == nil {
-			return float64(settings.UIScale) / 100
-		}
-	}
-	return 1
+	_, _, scale := a.windowRuntimePrefs()
+	return float64(scale) / 100
 }
 
 func (a *App) applyWindowZoom(percent int) {

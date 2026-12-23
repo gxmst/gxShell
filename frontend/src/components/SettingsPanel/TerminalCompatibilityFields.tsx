@@ -9,7 +9,8 @@ export function TerminalCompatibilityFields({ value, onChange, locale }: {
   return <>
     <label className="settings-field">
       <span className="settings-field-label">{t(locale, "terminalEncoding")}</span>
-      <select className="input compact-input" value={value.encoding || "utf-8"} onChange={(event) => onChange({ encoding: event.target.value })}>
+      <select className="input compact-input" value={value.encoding || "auto"} onChange={(event) => onChange({ encoding: event.target.value })}>
+        <option value="auto">{t(locale, "terminalEncodingAuto")}</option>
         <option value="utf-8">UTF-8</option>
         <option value="gbk">GBK / CP936</option>
         <option value="gb18030">GB18030</option>

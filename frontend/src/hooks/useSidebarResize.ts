@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type RefObject } from "react";
-import { types } from "../../wailsjs/go/models";
+import { UpdateSidebarLayout } from "../../wailsjs/go/app/App";
 import type { Tab } from "../types";
 import type { useProfiles } from "./useProfiles";
 import type { useTerminal } from "./useTerminal";
@@ -20,10 +20,9 @@ function clampSidebarPanelWidth(value: number, viewportWidth: number): number {
 }
 
 export function useSidebarResize({
-  settings: profileSettings, saveSettings: profileSaveSettings, tabsRef, refitTerminal,
+  settings: profileSettings, tabsRef, refitTerminal,
 }: {
   settings: ReturnType<typeof useProfiles>["settings"];
-  saveSettings: ReturnType<typeof useProfiles>["saveSettings"];
   tabsRef: RefObject<Tab[]>;
   refitTerminal: ReturnType<typeof useTerminal>["refitTerminal"];
 }) {
@@ -67,10 +66,10 @@ export function useSidebarResize({
     if (!settings) return;
     const effective = width ?? sidebarPanelWidthRef.current;
     if (settings.sidebarWidth === effective) return;
-    profileSaveSettings(new types.AppSettings({ ...settings, sidebarWidth: effective })).catch(() => {
+    UpdateSidebarLayout(effective, 0).catch(() => {
       // A failed write only costs the restored width next launch.
     });
-  }, [profileSettings, profileSaveSettings, refitTerminal, tabsRef]);
+  }, [profileSettings, refitTerminal, tabsRef]);
 
   useEffect(() => () => window.clearTimeout(refitTimer.current), []);
 

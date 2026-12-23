@@ -12,6 +12,7 @@ import (
 	"time"
 	"unicode/utf16"
 
+	"gxShell/backend/backup"
 	"gxShell/backend/config"
 	"gxShell/backend/secrets"
 	sshmanager "gxShell/backend/ssh"
@@ -303,7 +304,7 @@ func (a *App) planBackup(payload backupPayload, workspaces, policy string, resto
 			plan.preview.Changes = append(plan.preview.Changes, backupChange{"credential", "secret://" + name, "add"})
 		}
 	}
-	merged, count, warnings, err := mergeBackupKnownHosts(string(plan.before["known_hosts"]), payload.KnownHosts)
+	merged, count, warnings, err := backup.MergeKnownHosts(string(plan.before["known_hosts"]), payload.KnownHosts)
 	if err != nil {
 		return nil, err
 	}

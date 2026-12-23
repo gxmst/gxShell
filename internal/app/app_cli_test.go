@@ -124,6 +124,19 @@ func TestCliProfileNameDoesNotExposeProfileName(t *testing.T) {
 	}
 }
 
+func TestCliNeverChoosesContainerAsHost(t *testing.T) {
+	sessions := []types.SessionInfo{
+		{ID: "exec-child", ProfileID: "one", State: types.SessionConnected},
+		{ID: "parent", ProfileID: "one", State: types.SessionConnected},
+	}
+	if got := chooseConnectedCliSession("one", "exec-child", sessions); got != "parent" {
+		t.Fatalf("unexpected CLI session %q", got)
+	}
+	if got := chooseConnectedCliSession("one", "", sessions[:1]); got != "" {
+		t.Fatalf("unexpected fallback %q", got)
+	}
+}
+
 func TestChooseConnectedCliSessionKeepsPreferredSession(t *testing.T) {
 	sessions := []types.SessionInfo{
 		{ID: "session-b", ProfileID: "profile-1", State: types.SessionConnected},

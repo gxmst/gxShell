@@ -7,7 +7,9 @@ import (
 	"fmt"
 	"net/url"
 	"path"
+	"strconv"
 	"strings"
+	"time"
 
 	"gxShell/backend/types"
 	runtime "gxShell/internal/desktop"
@@ -72,7 +74,7 @@ func (a *App) requestFrontendClose() {
 	a.windowMu.Lock()
 	hasEditors := false
 	for _, view := range a.viewWindows {
-		if view.form {
+		if view != nil && view.form && !view.hiddenReusable {
 			hasEditors = true
 			break
 		}
@@ -102,18 +104,64 @@ func (a *App) CloseWindow() {
 	runtime.Quit(ctx)
 }
 
-// SetWindowBackgroundColour syncs the native window background with the
-// active theme's --bg. It is called on mount and on every theme switch: the
-// window background is what shows through before the webview paints and at
-// the edges during a resize, and no single hardcoded value can match six
-// themes. Alpha mirrors the startup value in main.go — the window is opaque;
-// the flag only keeps the channel uniform.
+// SetWindowBackgroundColour syncs the native window background across all open
+// windows with the active theme's --bg. It is called on mount and on every theme
+// switch so resize edges and newly opened surfaces match the active palette.
 func (a *App) SetWindowBackgroundColour(r, g, b uint8) {
 	ctx := a.ctx.Get()
 	if ctx == nil {
 		return
 	}
 	runtime.WindowSetBackgroundColour(ctx, r, g, b, 1)
+	color := application.NewRGB(r, g, b)
+	a.windowMu.Lock()
+	views := make([]*application.WebviewWindow, 0, len(a.viewWindows))
+	for _, view := range a.viewWindows {
+		if view != nil && view.window != nil {
+			views = append(views, view.window)
+		}
+	}
+	a.windowMu.Unlock()
+	if len(views) > 0 {
+		application.InvokeAsync(func() {
+			for _, win := range views {
+				win.SetBackgroundColour(color)
+			}
+		})
+	}
+}
+
+func (a *App) visibleViewCountLocked() int {
+	count := 0
+	for _, view := range a.viewWindows {
+		if view != nil && !view.hiddenReusable {
+			count++
+		}
+	}
+	return count
+}
+
+func (a *App) closeAllViewWindows() {
+	a.forceClose.Store(true)
+	a.windowMu.Lock()
+	views := make([]*application.WebviewWindow, 0, len(a.viewWindows))
+	for _, view := range a.viewWindows {
+		if view == nil {
+			continue
+		}
+		if view.revealTimer != nil {
+			view.revealTimer.Stop()
+			view.revealTimer = nil
+		}
+		if view.window != nil {
+			views = append(views, view.window)
+		}
+	}
+	a.viewWindows = nil
+	a.windowMu.Unlock()
+	for _, win := range views {
+		win.Close()
+	}
 }
 
 // The workbench owns the shared workspace state. Keep it alive while an
@@ -124,7 +172,7 @@ func (a *App) hideMainWithViews() bool {
 		return false
 	}
 	a.windowMu.Lock()
-	hide := len(a.viewWindows) > 0
+	hide := a.visibleViewCountLocked() > 0
 	if hide {
 		a.restoreMainAfterViews = true
 		main.Hide()
@@ -134,7 +182,16 @@ func (a *App) hideMainWithViews() bool {
 }
 
 func (a *App) OpenTerminalWindow(id, title string) error {
-	return a.openSessionView("terminal", id, title)
+	backend, err := a.terminalBackend(id)
+	if err != nil {
+		return err
+	}
+	backend.SetOutputConsumer(id, "terminal-"+id, true)
+	if err := a.openSessionView("terminal", id, title); err != nil {
+		backend.SetOutputConsumer(id, "terminal-"+id, false)
+		return err
+	}
+	return nil
 }
 
 func (a *App) OpenSessionPanel(kind, id, title string) error {
@@ -142,6 +199,30 @@ func (a *App) OpenSessionPanel(kind, id, title string) error {
 		return errors.New("unknown session panel")
 	}
 	return a.openSessionView(kind, id, title)
+}
+
+// ReopenSessionPanels follows a successful reconnect. The native window name
+// and its URL both carry the session ID (including for OpenPanelDocument), so
+// each panel needs a new frame. Keep the original if opening its successor fails.
+func (a *App) ReopenSessionPanels(oldID, newID string) error {
+	if oldID == "" || newID == "" || oldID == newID {
+		return nil
+	}
+	var failures []error
+	for _, kind := range []string{"sftp", "monitor", "transfers"} {
+		a.windowMu.Lock()
+		previous := a.viewWindows[kind+"-"+oldID]
+		a.windowMu.Unlock()
+		if previous == nil || previous.window == nil {
+			continue
+		}
+		if err := a.OpenSessionPanel(kind, newID, strings.TrimPrefix(previous.title, "gxShell · ")); err != nil {
+			failures = append(failures, fmt.Errorf("%s: %w", kind, err))
+			continue
+		}
+		previous.window.Close()
+	}
+	return errors.Join(failures...)
 }
 
 // Only the session identifier enters the URL. Each view has an independent
@@ -154,19 +235,119 @@ func (a *App) openSessionView(kind, id, title string) error {
 	if err != nil {
 		return err
 	}
-	if _, err = backend.Get(id); err != nil {
+	info, err := backend.Get(id)
+	if err != nil {
 		return err
 	}
+	width, height, minW, minH := 860, 580, 380, 260
+	switch kind {
+	case "terminal":
+		width, height, minW, minH = 880, 580, 360, 240
+	case "monitor":
+		width, height, minW, minH = 820, 560, 420, 340
+	case "transfers":
+		width, height, minW, minH = 560, 540, 380, 320
+	}
+	displayTitle := strings.TrimSpace(title)
+	if displayTitle == "" {
+		displayTitle = strings.TrimSpace(info.Name)
+	}
+	params := url.Values{kind: {id}}
+	if displayTitle != "" {
+		params.Set("title", displayTitle)
+	}
+	if info.State != "" {
+		params.Set("state", string(info.State))
+	}
+	if info.ProfileID != "" {
+		params.Set("profile", info.ProfileID)
+	}
+	if a.local != nil && backend == a.local {
+		params.Set("local", "1")
+	}
 	return a.openView(application.WebviewWindowOptions{
-		Name: kind + "-" + id, Title: "gxShell · " + strings.TrimSpace(title),
-		URL: "/?" + kind + "=" + url.QueryEscape(id), Width: 840, Height: 560, MinWidth: 320, MinHeight: 200,
+		Name: kind + "-" + id, Title: "gxShell · " + displayTitle,
+		URL: "/?" + params.Encode(), Width: width, Height: height, MinWidth: minW, MinHeight: minH,
 	}, false)
 }
 
 type desktopView struct {
-	window     *application.WebviewWindow
-	form       bool
-	guardClose bool
+	window          *application.WebviewWindow
+	title           string
+	form            bool
+	reusable        bool
+	hiddenReusable  bool
+	guardClose      bool
+	revealed        bool
+	pendingMaximise bool
+	revealTimer     *time.Timer
+}
+
+const childWindowRevealFallback = 900 * time.Millisecond
+
+// OpenSettingsWindow opens the singleton Preferences window (reusing its hidden
+// WebView after close so subsequent opens feel instantaneous).
+func (a *App) OpenSettingsWindow(title string) error {
+	if runtime.MainWindow(a.ctx.Get()) == nil {
+		return errors.New("desktop unavailable")
+	}
+	displayTitle := strings.TrimSpace(title)
+	if displayTitle == "" {
+		displayTitle = "Settings"
+	}
+	return a.openViewWithOptions(application.WebviewWindowOptions{
+		Name: "settings", Title: "gxShell · " + displayTitle, URL: "/?settings=1",
+		Width: 980, Height: 690, MinWidth: 720, MinHeight: 520,
+	}, true, true, nil)
+}
+
+func parseQuickTarget(raw string) (username, host string, port int, ok bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || strings.ContainsAny(trimmed, " \t\r\n") {
+		return "", "", 0, false
+	}
+	at := strings.IndexByte(trimmed, '@')
+	if at <= 0 || at == len(trimmed)-1 {
+		return "", "", 0, false
+	}
+	username = trimmed[:at]
+	rest := trimmed[at+1:]
+	port = 22
+	if strings.HasPrefix(rest, "[") {
+		end := strings.IndexByte(rest, ']')
+		if end <= 1 {
+			return "", "", 0, false
+		}
+		host = rest[1:end]
+		tail := rest[end+1:]
+		if strings.HasPrefix(tail, ":") {
+			p, err := strconv.Atoi(tail[1:])
+			if err != nil || p < 1 || p > 65535 {
+				return "", "", 0, false
+			}
+			port = p
+		} else if tail != "" {
+			return "", "", 0, false
+		}
+		return username, host, port, true
+	}
+	if strings.Count(rest, ":") > 1 {
+		return "", "", 0, false
+	}
+	if idx := strings.LastIndexByte(rest, ':'); idx > 0 {
+		if p, err := strconv.Atoi(rest[idx+1:]); err == nil && p >= 1 && p <= 65535 {
+			host = rest[:idx]
+			port = p
+		} else {
+			return "", "", 0, false
+		}
+	} else {
+		host = rest
+	}
+	if host == "" {
+		return "", "", 0, false
+	}
+	return username, host, port, true
 }
 
 func (a *App) OpenConnectionWindow(kind, id, title string) error {
@@ -175,7 +356,9 @@ func (a *App) OpenConnectionWindow(kind, id, title string) error {
 	}
 	key := "connection-" + kind
 	params := url.Values{"connection": {kind}}
-	width, height := 680, 730
+	width, height := 680, 720
+	reusable := false
+	var reopenData any
 	switch kind {
 	case "new":
 		key += "-" + types.NewID("draft")
@@ -186,18 +369,30 @@ func (a *App) OpenConnectionWindow(kind, id, title string) error {
 		key += "-" + id
 		params.Set("id", id)
 	case "quick":
-		width, height = 495, 400
+		width, height = 500, 430
+		reusable = true
+		if u, h, p, ok := parseQuickTarget(id); ok {
+			params.Set("username", u)
+			params.Set("host", h)
+			params.Set("port", strconv.Itoa(p))
+			reopenData = map[string]any{"username": u, "host": h, "port": p}
+		}
 	case "bulk":
+		width, height = 640, 620
 	default:
 		return errors.New("unknown connection form")
 	}
-	return a.openView(application.WebviewWindowOptions{
+	return a.openViewWithOptions(application.WebviewWindowOptions{
 		Name: key, Title: "gxShell · " + title, URL: "/?" + params.Encode(),
 		Width: width, Height: height, MinWidth: 390, MinHeight: 310,
-	}, true)
+	}, true, reusable, reopenData)
 }
 
 func (a *App) openView(options application.WebviewWindowOptions, form bool) error {
+	return a.openViewWithOptions(options, form, false, nil)
+}
+
+func (a *App) openViewWithOptions(options application.WebviewWindowOptions, form bool, reusable bool, reopenData any) error {
 	if runtime.MainWindow(a.ctx.Get()) == nil {
 		return errors.New("desktop unavailable")
 	}
@@ -206,21 +401,40 @@ func (a *App) openView(options application.WebviewWindowOptions, form bool) erro
 	key := options.Name
 	a.windowMu.Lock()
 	existing := a.viewWindows[key]
+	wasHidden := existing != nil && existing.hiddenReusable
+	if wasHidden {
+		existing.hiddenReusable = false
+		existing.revealed = false
+	}
 	a.windowMu.Unlock()
 	if existing != nil {
-		existing.window.Show()
-		if existing.window.IsMinimised() {
-			existing.window.UnMinimise()
+		if (wasHidden || reopenData != nil) && existing.window != nil {
+			themeName, _, scale := a.windowRuntimePrefs()
+			spec := resolveWindowThemeSpec(themeName)
+			title := options.Title
+			win := existing.window
+			application.InvokeAsync(func() {
+				if title != "" {
+					win.SetTitle(title)
+				}
+				win.SetZoom(float64(scale) / 100)
+				win.SetBackgroundColour(spec.bg)
+				active := true
+				applyNativeWindowChrome(win, spec, &active)
+				win.DispatchWailsEvent(&application.CustomEvent{Name: "window:reopen", Data: reopenData})
+			})
 		}
-		existing.window.Focus()
+		a.revealViewByKey(key, existing, true)
 		return nil
 	}
+	themeName, lang, scale := a.windowRuntimePrefs()
+	applyWindowThemeOptions(&options, themeName)
+	options.URL = appendURLWindowParams(options.URL, themeName, lang)
 	options.EnableFileDrop = strings.HasPrefix(key, "sftp-")
-	options.Zoom = a.windowZoom()
+	options.Zoom = float64(scale) / 100
 	options.Hidden = true
-	options.BackgroundColour = application.NewRGB(14, 18, 23)
 	win := application.Get().Window.NewWithOptions(options)
-	view := &desktopView{window: win, form: form}
+	view := &desktopView{window: win, title: options.Title, form: form, reusable: reusable}
 	a.windowMu.Lock()
 	if a.viewWindows == nil {
 		a.viewWindows = make(map[string]*desktopView)
@@ -239,8 +453,28 @@ func (a *App) openView(options application.WebviewWindowOptions, form bool) erro
 			win.DispatchWailsEvent(&application.CustomEvent{Name: "connection:close-requested"})
 			return
 		}
+		if view.revealTimer != nil {
+			view.revealTimer.Stop()
+			view.revealTimer = nil
+		}
+		if view.reusable && !a.forceClose.Load() {
+			e.Cancel()
+			view.hiddenReusable = true
+			view.revealed = false
+			restoreMain := a.visibleViewCountLocked() == 0 && a.restoreMainAfterViews
+			if restoreMain {
+				a.restoreMainAfterViews = false
+			}
+			a.windowMu.Unlock()
+			win.Hide()
+			if main := runtime.MainWindow(a.ctx.Get()); main != nil && restoreMain && !a.forceClose.Load() && !main.IsVisible() {
+				main.Show()
+				main.Focus()
+			}
+			return
+		}
 		delete(a.viewWindows, key)
-		restoreMain := len(a.viewWindows) == 0 && a.restoreMainAfterViews
+		restoreMain := a.visibleViewCountLocked() == 0 && a.restoreMainAfterViews
 		if restoreMain {
 			a.restoreMainAfterViews = false
 		}
@@ -250,6 +484,9 @@ func (a *App) openView(options application.WebviewWindowOptions, form bool) erro
 		}
 		ctx := a.ctx.Get()
 		if id, ok := strings.CutPrefix(key, "terminal-"); ok {
+			if backend, err := a.terminalBackend(id); err == nil {
+				backend.SetOutputConsumer(id, key, false)
+			}
 			runtime.EventsEmit(ctx, "terminal:window-closed", id)
 		}
 		if main := runtime.MainWindow(ctx); main != nil && restoreMain && !a.forceClose.Load() && !main.IsVisible() {
@@ -257,13 +494,92 @@ func (a *App) openView(options application.WebviewWindowOptions, form bool) erro
 			main.Focus()
 		}
 	})
-	a.trackWindowLayout(win, options.MinWidth, options.MinHeight)
+	a.trackWindowLayout(win, options.MinWidth, options.MinHeight, view)
+	win.RegisterHook(events.Common.WindowFocus, func(*application.WindowEvent) {
+		active := true
+		applyNativeWindowChrome(win, resolveWindowThemeSpec(a.currentThemeName()), &active)
+	})
+	win.RegisterHook(events.Common.WindowLostFocus, func(*application.WindowEvent) {
+		active := false
+		applyNativeWindowChrome(win, resolveWindowThemeSpec(a.currentThemeName()), &active)
+	})
 	if options.EnableFileDrop {
 		a.watchFileDrops(win)
 	}
-	win.Show()
-	win.Focus()
+	// Keep the native window hidden until the renderer commits its first themed
+	// frame and invokes RevealWindow, with a bounded fallback so a failed page
+	// never remains permanently invisible.
+	timer := time.AfterFunc(childWindowRevealFallback, func() {
+		a.revealViewByKey(key, view, false)
+	})
+	a.windowMu.Lock()
+	if a.viewWindows[key] == view && !view.revealed {
+		view.revealTimer = timer
+	} else {
+		timer.Stop()
+	}
+	a.windowMu.Unlock()
 	return nil
+}
+
+// RevealWindow shows a hidden child window once its first themed UI frame has
+// committed. Calling it on an already visible window is a no-op.
+func (a *App) RevealWindow(ctx context.Context) {
+	win := callerWindow(ctx)
+	if win == nil {
+		return
+	}
+	key := win.Name()
+	a.windowMu.Lock()
+	view := a.viewWindows[key]
+	if view == nil || view.window != win {
+		a.windowMu.Unlock()
+		return
+	}
+	a.windowMu.Unlock()
+	a.revealViewByKey(key, view, false)
+}
+
+func (a *App) revealViewByKey(key string, view *desktopView, forceFocus bool) {
+	a.windowMu.Lock()
+	if a.viewWindows[key] != view {
+		a.windowMu.Unlock()
+		return
+	}
+	alreadyRevealed := view.revealed
+	if alreadyRevealed && !forceFocus {
+		a.windowMu.Unlock()
+		return
+	}
+	view.revealed = true
+	maximise := view.pendingMaximise
+	view.pendingMaximise = false
+	if view.revealTimer != nil {
+		view.revealTimer.Stop()
+		view.revealTimer = nil
+	}
+	win := view.window
+	a.windowMu.Unlock()
+	if win == nil {
+		return
+	}
+	application.InvokeAsync(func() {
+		a.windowMu.Lock()
+		stillOpen := a.viewWindows[key] == view
+		a.windowMu.Unlock()
+		if !stillOpen {
+			return
+		}
+		win.Show()
+		if maximise {
+			win.Maximise()
+		}
+		if win.IsMinimised() {
+			win.UnMinimise()
+		}
+		win.Focus()
+		win.DispatchWailsEvent(&application.CustomEvent{Name: "window:revealed"})
+	})
 }
 
 // The editor handles native X and Alt+F4 after its discard listener is ready.
@@ -301,11 +617,30 @@ func (a *App) CloseTerminalWindow(id string) {
 	}
 }
 
+func (a *App) dispatchTerminalDataToChild(sessionID string, payload map[string]any) {
+	a.windowMu.Lock()
+	view := a.viewWindows["terminal-"+sessionID]
+	var win *application.WebviewWindow
+	if view != nil && !view.hiddenReusable {
+		win = view.window
+	}
+	a.windowMu.Unlock()
+	if win != nil {
+		win.DispatchWailsEvent(&application.CustomEvent{Name: "terminal:data", Data: payload})
+	}
+}
+
+// ShowWorkbench brings a pending workbench dialog to the foreground when
+// a detached terminal is the only visible window.
+func (a *App) ShowWorkbench() {
+	ctx := a.ctx.Get()
+	runtime.WindowShow(ctx)
+	runtime.WindowUnminimise(ctx)
+}
+
 func (a *App) DockTerminalWindow(ctx context.Context) {
 	if w, ok := ctx.Value(application.WindowKey).(application.Window); ok && strings.HasPrefix(w.Name(), "terminal-") {
-		ctxMain := a.ctx.Get()
-		runtime.WindowShow(ctxMain)
-		runtime.WindowUnminimise(ctxMain)
+		a.ShowWorkbench()
 		w.Close()
 	}
 }

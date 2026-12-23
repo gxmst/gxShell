@@ -71,5 +71,6 @@ func (a *App) UpdateProfilesBatch(ids []string, patch types.ProfileBatchPatch) (
 		return nil, err
 	}
 	desktop.EventsEmit(a.ctx.Get(), "profiles:changed")
+	a.refreshSystemTray()
 	return sanitizeProfiles(profiles), nil
 }

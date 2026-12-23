@@ -80,6 +80,7 @@ processes stopped. Existing `state` and `outcome` values remain compatible.
 Always request and inspect JSON. `outcome` is authoritative:
 
 - `succeeded`: the remote command exited successfully.
+- Raw CLI returns `outcome: unverified` when the device supplies output without an exit status. Inspect the output and verify the device state before any retry. This terminal job state has no `exitCode`.
 - `remote_failed`: the remote program or shell returned a non-zero exit code. gxShell did not block it. Inspect `exitCode`, `stdout`, and `stderr`.
 - `blocked`: gxShell policy or the user stopped the operation. Inspect `blockedBy`, `reason`, and `detail`.
 - `timeout`: the SSH exec channel timed out; the remote system may have made partial changes.
@@ -99,6 +100,13 @@ For `exec`, also inspect `riskTier`, `riskCategories`, `approval`, and
   window.
 - T3 irreversible, self-locking, credential, or public action: immediate native
   click and never part of an "Allow all" batch under scoped trust.
+
+Be mindful of irreversible operations (overwriting configs, deleting files or
+data, firewall/network changes, or stopping critical services). Whenever
+practical, take a backup first (such as a timestamped copy of the target file or
+current state export) so the change can be rolled back cleanly, and run a
+separate verification check afterwards rather than treating exit code 0 alone as
+proof of success.
 
 The user may explicitly enable **Full trust for 1 hour** in the profile editor.
 During that window CLI / MCP commands in T1, T2 and T3 skip execution approvals

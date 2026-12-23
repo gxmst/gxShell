@@ -1,0 +1,30 @@
+.result-pager {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
+  font-size: var(--text-xs);
+  font-variant-numeric: tabular-nums;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.result-pager span { margin-right: 4px; }
+
+.result-pager button {
+  display: grid;
+  place-items: center;
+  border-radius: 6px;
+  width: 26px;
+  height: 26px;
+  color: var(--text);
+  background: var(--panel-raised);
+  border: 1px solid var(--border);
+}
+
+.result-pager button:enabled:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.result-pager button:disabled { opacity: 0.4; }

@@ -194,6 +194,24 @@ func (w *saveFailureWriter) Filewrite(request *sftp.Request) (io.WriterAt, error
 	return w.base.Filewrite(request)
 }
 
+func TestRemoteArchiveNeedsExplicitOverwriteAtCommit(t *testing.T) {
+	m, c := newTransferTestManager(t, sftp.InMemHandler())
+	putTransferTestFile(t, c, "/staged", []byte("new"))
+	putTransferTestFile(t, c, "/archive.tar.gz", []byte("old"))
+	if err := m.CommitRemoteArchive("test", "/staged", "/archive.tar.gz", false); !IsOverwriteRequired(err) {
+		t.Fatalf("expected conflict: %v", err)
+	}
+	if string(readTransferTestFile(t, c, "/archive.tar.gz")) != "old" {
+		t.Fatal("lost original archive")
+	}
+	if err := m.CommitRemoteArchive("test", "/staged", "/archive.tar.gz", true); err != nil {
+		t.Fatal(err)
+	}
+	if string(readTransferTestFile(t, c, "/archive.tar.gz")) != "new" {
+		t.Fatal("replacement did not land")
+	}
+}
+
 func TestRemoteSavePermissionFailurePreservesOriginal(t *testing.T) {
 	handlers := sftp.InMemHandler()
 	writer := &saveFailureWriter{base: handlers.FilePut}

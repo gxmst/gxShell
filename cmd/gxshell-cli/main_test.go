@@ -132,6 +132,21 @@ func TestParseTimeoutValidatesRange(t *testing.T) {
 	}
 }
 
+func TestUnverifiedDeviceOutputKeepsLiteralExitCodeLines(t *testing.T) {
+	const output = "last task\n(exit code: 7)"
+	const summary = "(Raw CLI: remote exit status unverified)"
+	result := map[string]any{
+		"outcome":       "unverified",
+		"output":        output,
+		"summary":       summary,
+		"displayOutput": output + "\n" + summary,
+	}
+	normalizeExecResult(result)
+	if result["output"] != output || result["summary"] != summary || !isTerminalJobState("unverified") {
+		t.Fatalf("unexpected device result: %v", result)
+	}
+}
+
 func TestNormalizeExecResultMovesSyntheticOutputToSummary(t *testing.T) {
 	result := map[string]any{
 		"exitCode": float64(1),

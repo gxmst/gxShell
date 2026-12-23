@@ -1,11 +1,14 @@
 package app
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"strings"
 
 	"gxShell/backend/config"
+	"gxShell/backend/localterm"
+	"gxShell/backend/termio"
 	"gxShell/backend/types"
 )
 
@@ -151,6 +154,30 @@ func (a *App) ConnectLocal(cols int, rows int) (types.SessionInfo, error) {
 	return a.local.ConnectWithOptions(settings.Terminal.LocalShell, settings.Terminal.LocalStartDirectory, cols, rows)
 }
 
+// ListLocalShells returns allowlisted local shells discovered on this machine.
+func (a *App) ListLocalShells() []types.LocalShellOption {
+	return localterm.DiscoverShells()
+}
+
+// ConnectLocalShell opens a local terminal using an allowlisted shell ID
+// returned by ListLocalShells.
+func (a *App) ConnectLocalShell(shellID string, cols int, rows int) (types.SessionInfo, error) {
+	shellID = strings.TrimSpace(shellID)
+	if shellID == "" {
+		return a.ConnectLocal(cols, rows)
+	}
+	settings, err := a.store.GetSettings()
+	if err != nil {
+		settings = config.DefaultSettings()
+	}
+	for _, option := range localterm.DiscoverShells() {
+		if option.ID == shellID {
+			return a.local.ConnectCommand(option.Command, option.Args, option.Label, settings.Terminal.LocalStartDirectory, cols, rows)
+		}
+	}
+	return types.SessionInfo{}, fmt.Errorf("local shell %q is not available", shellID)
+}
+
 // Reconnect re-establishes a disconnected SSH session.
 func (a *App) Reconnect(sessionID string) (types.SessionInfo, error) {
 	return a.ReconnectWithSecrets(sessionID, "", "")
@@ -158,6 +185,9 @@ func (a *App) Reconnect(sessionID string) (types.SessionInfo, error) {
 
 // ReconnectWithSecrets re-establishes a session with provided credentials.
 func (a *App) ReconnectWithSecrets(sessionID string, password string, privateKeyPassphrase string) (types.SessionInfo, error) {
+	if strings.HasPrefix(sessionID, "exec-") {
+		return types.SessionInfo{}, errors.New("attached exec sessions cannot be reconnected directly")
+	}
 	old, err := a.ssh.Get(sessionID)
 	if err != nil {
 		return types.SessionInfo{}, err
@@ -173,6 +203,30 @@ func (a *App) WriteToTerminal(sessionID string, data string) error {
 		return err
 	}
 	return backend.Write(sessionID, data)
+}
+
+// AcknowledgeTerminalOutput releases the renderer's parsed output bytes.
+// Each renderer releases its own credit after parsing the stream.
+func (a *App) AcknowledgeTerminalOutput(ctx context.Context, sessionID string, offset uint64) {
+	if backend, err := a.terminalBackend(sessionID); err == nil {
+		consumer := ""
+		if win := callerWindow(ctx); win != nil && strings.HasPrefix(win.Name(), "terminal-") {
+			if win.Name() != "terminal-"+sessionID {
+				return
+			}
+			consumer = win.Name()
+		}
+		backend.AcknowledgeOutput(sessionID, offset, consumer)
+	}
+}
+
+// ReplayTerminalOutput recovers events lost during a renderer reload.
+// Cumulative offsets let an existing parser discard the portion it received.
+func (a *App) ReplayTerminalOutput(sessionID string) []termio.OutputChunk {
+	if backend, err := a.terminalBackend(sessionID); err == nil {
+		return backend.ReplayOutput(sessionID)
+	}
+	return []termio.OutputChunk{}
 }
 
 // ResizeTerminal adjusts the terminal dimensions.

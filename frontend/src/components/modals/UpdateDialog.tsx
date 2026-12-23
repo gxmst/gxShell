@@ -1,7 +1,7 @@
 import { Download } from "lucide-react";
 import { BrowserOpenURL } from "../../../wailsjs/runtime/runtime";
 import { version } from "../../../wailsjs/go/models";
-import { DialogHeader, ModalShell } from "./ModalShell";
+import { DialogHeader, ModalShell, ModalDismissButton } from "./ModalShell";
 import { t } from "../../i18n";
 
 // The update prompt. gxShell does not replace its own binary: the primary
@@ -28,7 +28,7 @@ export function UpdateDialog({ result, locale = "en", onSkip, onClose }: { resul
       )}
       <div className="dialog-footer">
         <button className="btn-secondary" onClick={() => onSkip(latest.version)}>{t(locale, "updateSkip")}</button>
-        <button className="btn-secondary" onClick={onClose}>{t(locale, "updateLater")}</button>
+        <ModalDismissButton className="btn-secondary">{t(locale, "updateLater")}</ModalDismissButton>
         <button className="btn-primary" onClick={() => { BrowserOpenURL(latest.url); onClose(); }}>{t(locale, "updateOpenPage")}</button>
       </div>
     </ModalShell>

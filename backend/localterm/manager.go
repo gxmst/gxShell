@@ -1,6 +1,7 @@
 package localterm
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
@@ -13,6 +14,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"gxShell/backend/termio"
@@ -22,19 +24,23 @@ import (
 )
 
 type Manager struct {
-	mu       sync.RWMutex
-	sessions map[string]*Session
-	emit     func(event string, data any)
+	mu                sync.RWMutex
+	sessions          map[string]*Session
+	emit              func(event string, data any)
+	outputFlowEnabled atomic.Bool
 }
 
 type Session struct {
-	info      types.SessionInfo
-	pty       xpty.Pty
-	cmd       *exec.Cmd
-	writer    *termio.WriteQueue
-	done      chan struct{}
-	closeOnce sync.Once
-	mu        sync.RWMutex
+	info         types.SessionInfo
+	pty          xpty.Pty
+	cmd          *exec.Cmd
+	writer       *termio.WriteQueue
+	outputFlow   *termio.OutputFlow
+	outputReader io.ReadCloser
+	outputDone   chan struct{}
+	done         chan struct{}
+	closeOnce    sync.Once
+	mu           sync.RWMutex
 }
 
 func NewManager(emit func(event string, data any)) *Manager {
@@ -42,6 +48,27 @@ func NewManager(emit func(event string, data any)) *Manager {
 		sessions: map[string]*Session{},
 		emit:     emit,
 	}
+}
+
+func (m *Manager) EnableOutputFlowControl() { m.outputFlowEnabled.Store(true) }
+
+func (m *Manager) AcknowledgeOutput(id string, offset uint64, consumer string) {
+	if session, err := m.get(id); err == nil && session.outputFlow != nil {
+		session.outputFlow.AcknowledgeConsumer(consumer, offset)
+	}
+}
+
+func (m *Manager) SetOutputConsumer(id, consumer string, active bool) {
+	if session, err := m.get(id); err == nil && session.outputFlow != nil {
+		session.outputFlow.SetConsumer(consumer, active)
+	}
+}
+
+func (m *Manager) ReplayOutput(id string) []termio.OutputChunk {
+	if session, err := m.get(id); err == nil && session.outputFlow != nil {
+		return session.outputFlow.Pending()
+	}
+	return []termio.OutputChunk{}
 }
 
 const maxLocalSessions = 10
@@ -55,6 +82,17 @@ func (m *Manager) Connect(cols int, rows int) (types.SessionInfo, error) {
 // ambiguous command-line parsing and still supports pwsh, cmd, wsl, or a
 // custom shell executable.
 func (m *Manager) ConnectWithOptions(shellSetting string, startDirectory string, cols int, rows int) (types.SessionInfo, error) {
+	shell, err := resolveShell(shellSetting)
+	if err != nil {
+		return types.SessionInfo{}, err
+	}
+	return m.ConnectCommand(shell, nil, shellLabel(shell), startDirectory, cols, rows)
+}
+
+// ConnectCommand launches a validated local shell executable with optional
+// arguments and a display label. Callers that expose this over IPC must resolve
+// command/args strictly from DiscoverShells().
+func (m *Manager) ConnectCommand(command string, args []string, label string, startDirectory string, cols int, rows int) (types.SessionInfo, error) {
 	m.mu.RLock()
 	count := len(m.sessions)
 	m.mu.RUnlock()
@@ -67,10 +105,12 @@ func (m *Manager) ConnectWithOptions(shellSetting string, startDirectory string,
 	if rows <= 0 {
 		rows = 34
 	}
-
-	shell, err := resolveShell(shellSetting)
-	if err != nil {
-		return types.SessionInfo{}, err
+	command = strings.TrimSpace(command)
+	if command == "" {
+		return types.SessionInfo{}, errors.New("local shell command is empty")
+	}
+	if strings.TrimSpace(label) == "" {
+		label = shellLabel(command)
 	}
 	workingDirectory, err := resolveStartDirectory(startDirectory)
 	if err != nil {
@@ -84,7 +124,7 @@ func (m *Manager) ConnectWithOptions(shellSetting string, startDirectory string,
 		// envelope so data/error events can be fenced exactly like SSH events.
 		RuntimeID:  "local:" + id,
 		Generation: 1,
-		Name:       shellLabel(shell),
+		Name:       label,
 		State:      types.SessionConnecting,
 		Cols:       cols,
 		Rows:       rows,
@@ -98,7 +138,7 @@ func (m *Manager) ConnectWithOptions(shellSetting string, startDirectory string,
 		return types.SessionInfo{}, fmt.Errorf("create pty: %w", err)
 	}
 
-	cmd := exec.Command(shell)
+	cmd := exec.Command(command, args...)
 	cmd.Env = append(os.Environ(), "TERM=xterm-256color")
 	cmd.Dir = workingDirectory
 
@@ -106,12 +146,24 @@ func (m *Manager) ConnectWithOptions(shellSetting string, startDirectory string,
 		pty.Close()
 		return types.SessionInfo{}, fmt.Errorf("start shell: %w", err)
 	}
+	reader, err := prepareOutputReader(pty)
+	if err != nil {
+		_ = cmd.Process.Kill()
+		closePTY(pty, nil)
+		go func() { _ = xpty.WaitProcess(context.Background(), cmd) }()
+		return types.SessionInfo{}, fmt.Errorf("prepare pty output: %w", err)
+	}
 
 	session := &Session{
-		info: info,
-		pty:  pty,
-		cmd:  cmd,
-		done: make(chan struct{}),
+		info:         info,
+		pty:          pty,
+		cmd:          cmd,
+		done:         make(chan struct{}),
+		outputReader: reader,
+		outputDone:   make(chan struct{}),
+	}
+	if m.outputFlowEnabled.Load() {
+		session.outputFlow = termio.NewOutputFlow(session.done, termio.OutputWindow)
 	}
 	session.writer = termio.NewWriteQueue(session.done, 1024*1024, func(data []byte) error {
 		session.mu.RLock()
@@ -138,8 +190,9 @@ func (m *Manager) ConnectWithOptions(shellSetting string, startDirectory string,
 		if cmd.Process != nil {
 			_ = cmd.Process.Kill()
 		}
-		pty.Close()
-		go func() { _ = cmd.Wait() }()
+		close(session.done)
+		closePTY(pty, reader)
+		go func() { _ = xpty.WaitProcess(context.Background(), cmd) }()
 		return types.SessionInfo{}, fmt.Errorf("local terminal limit reached (%d max)", maxLocalSessions)
 	}
 	m.sessions[id] = session
@@ -153,7 +206,7 @@ func (m *Manager) ConnectWithOptions(shellSetting string, startDirectory string,
 	m.emit("terminal:connecting", info)
 	m.emit("terminal:connected", info)
 
-	go m.forwardOutput(id, pty)
+	go m.forwardOutput(session, reader)
 
 	go func() {
 		defer func() {
@@ -163,7 +216,11 @@ func (m *Manager) ConnectWithOptions(shellSetting string, startDirectory string,
 				})
 			}
 		}()
-		_ = cmd.Wait()
+		_ = xpty.WaitProcess(context.Background(), cmd)
+		// ConPTY finishes its output when the console closes. The independent
+		// reader remains open until it has delivered that final buffered output.
+		finishPTYOutput(pty)
+		<-session.outputDone
 		m.Disconnect(id)
 	}()
 
@@ -183,17 +240,21 @@ func (m *Manager) Disconnect(id string) error {
 	session.closeOnce.Do(func() {
 		session.mu.Lock()
 		close(session.done)
-		if session.cmd != nil && session.cmd.Process != nil {
-			_ = session.cmd.Process.Kill()
-		}
-		if session.pty != nil {
-			session.pty.Close()
-		}
+		cmd, pty, reader := session.cmd, session.pty, session.outputReader
 		if session.info.State != types.SessionError {
 			session.info.State = types.SessionDisconnected
 		}
 		info := session.info
 		session.mu.Unlock()
+		// Closing ConPTY may wait for its output reader. That reader publishes
+		// events under session.mu, so close the handles after releasing the lock.
+		if cmd != nil && cmd.Process != nil {
+			_ = cmd.Process.Kill()
+		}
+		closePTY(pty, reader)
+		if session.outputDone != nil {
+			<-session.outputDone
+		}
 		m.emit("terminal:disconnected", info)
 	})
 	return nil
@@ -271,15 +332,16 @@ func (m *Manager) get(id string) (*Session, error) {
 // termio.Pump (16ms/32KB batching + UTF-8 boundary handling). The pump's
 // internal reader also selects on session.done, so closing the pty cannot
 // strand a reader goroutine blocked on its handoff channel.
-func (m *Manager) forwardOutput(id string, reader io.Reader) {
-	m.mu.RLock()
-	session := m.sessions[id]
-	m.mu.RUnlock()
-	if session == nil {
-		return
-	}
+func (m *Manager) forwardOutput(session *Session, reader io.Reader) {
+	defer close(session.outputDone)
 	termio.Pump(reader, session.done, func(chunk string) {
-		m.emitSession("terminal:data", session, map[string]any{"data": chunk})
+		if session.outputFlow != nil {
+			session.outputFlow.Deliver(chunk, func(offset uint64) {
+				m.emitSession("terminal:data", session, map[string]any{"data": chunk, "outputOffset": offset})
+			})
+		} else {
+			m.emitSession("terminal:data", session, map[string]any{"data": chunk})
+		}
 	})
 }
 

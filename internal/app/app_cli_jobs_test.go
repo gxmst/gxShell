@@ -56,8 +56,16 @@ func TestCliRemoteOutcomeIsConservative(t *testing.T) {
 	}
 }
 
+func TestCliJobUnverifiedHasNoExitCode(t *testing.T) {
+	job := &cliJob{State: "unverified", RemoteState: "unknown", FinishedAt: time.Now()}
+	status := cliJobSnapshot(job, 0)
+	if status["exitCode"] != nil || status["outcome"] != "unverified" || status["message"] == nil {
+		t.Fatalf("unexpected outcome: %v", status)
+	}
+}
+
 func TestCliJobTerminalStates(t *testing.T) {
-	for _, state := range []string{"succeeded", "failed", "cancelled"} {
+	for _, state := range []string{"succeeded", "failed", "cancelled", "unverified"} {
 		if !isCliJobTerminal(state) {
 			t.Fatalf("%q should be terminal", state)
 		}

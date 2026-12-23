@@ -78,29 +78,52 @@
 .server-list {
   display: flex;
   flex-direction: column;
-  gap: 4px;
-  padding: 2px 2px 4px 0;
+  gap: 2px;
+  padding: 2px 2px 18px 0;
+  -webkit-mask-image: linear-gradient(to bottom, #000 calc(100% - 14px), transparent 100%);
+  mask-image: linear-gradient(to bottom, #000 calc(100% - 14px), transparent 100%);
 }
 
+/* Lightweight rows at rest keep the list calm and scannable; connected and
+   active sessions lift into distinct cards so focus lands where work happens. */
 .server-row {
-  min-height: 42px;
+  min-height: 40px;
   margin: 0;
-  padding: 6px 8px;
-  border-radius: 9px;
-  background: color-mix(in srgb, var(--panel-raised) 82%, transparent);
-  border: 1px solid color-mix(in srgb, var(--border) 82%, transparent);
-  box-shadow: var(--hairline);
+  padding: 5px 8px;
+  border-radius: 8px;
+  background: transparent;
+  border: 1px solid transparent;
+  box-shadow: none;
+  transition:
+    background var(--dur-fast) var(--ease),
+    border-color var(--dur-fast) var(--ease),
+    box-shadow var(--dur-fast) var(--ease);
 }
 
 .server-row:hover {
-  border-color: color-mix(in srgb, var(--accent) 28%, var(--border-strong));
-  background: var(--panel-raised);
+  border-color: var(--border);
+  background: color-mix(in srgb, var(--panel-raised) 74%, transparent);
+  box-shadow: var(--hairline);
+}
+
+.server-row-connected {
+  background: color-mix(in srgb, var(--panel-raised) 48%, transparent);
+  border-color: var(--border);
+}
+
+.server-row-connected:hover {
+  background: color-mix(in srgb, var(--panel-raised) 86%, transparent);
+  border-color: var(--border-strong);
   box-shadow: var(--shadow-sm);
 }
 
 .server-row-active {
-  border-color: color-mix(in srgb, var(--accent) 44%, var(--border));
-  background: color-mix(in srgb, var(--accent) 8%, var(--panel-raised));
+  border-color: color-mix(in srgb, var(--accent) 26%, var(--border-strong));
+  background: linear-gradient(
+    90deg,
+    color-mix(in srgb, var(--accent) 10%, var(--panel-raised)),
+    var(--panel-raised) 58%
+  );
   box-shadow: var(--shadow-sm);
 }
 
@@ -108,8 +131,8 @@
   content: "";
   position: absolute;
   left: 0;
-  top: 8px;
-  bottom: 8px;
+  top: 7px;
+  bottom: 7px;
   width: 3px;
   border-radius: 0 3px 3px 0;
   background: var(--accent);
@@ -117,11 +140,41 @@
 
 .server-row-active:hover {
   border-color: color-mix(in srgb, var(--accent) 56%, var(--border));
-  background: color-mix(in srgb, var(--accent) 11%, var(--panel-raised));
+  background: linear-gradient(
+    90deg,
+    color-mix(in srgb, var(--accent) 14%, var(--panel-raised)),
+    var(--panel-raised) 60%
+  );
 }
 
 .server-row-connected .server-avatar {
-  border-color: color-mix(in srgb, var(--ok) 32%, var(--border));
+  border-color: color-mix(in srgb, var(--ok) 40%, var(--border));
+  background: color-mix(in srgb, var(--ok) 8%, var(--panel-raised));
+}
+
+/* Host environment color rails on server rows. */
+.env-accent-red { --env-color: #ef4444; }
+.env-accent-amber { --env-color: #f59e0b; }
+.env-accent-blue { --env-color: #3b82f6; }
+.env-accent-green { --env-color: #10b981; }
+.env-accent-purple { --env-color: #8b5cf6; }
+
+.server-row[class*="env-accent-"]::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 8px;
+  bottom: 8px;
+  width: 3px;
+  border-radius: 0 3px 3px 0;
+  background: var(--env-color);
+  opacity: 0.78;
+}
+
+.server-row-active[class*="env-accent-"]::before {
+  top: 6px;
+  bottom: 6px;
+  opacity: 1;
 }
 
 
@@ -132,14 +185,30 @@
 
 .current-server-block {
   margin-top: 2px;
-  padding: 8px 9px;
-  border: 1px solid color-mix(in srgb, var(--border) 88%, transparent);
+  padding: 0 9px 8px;
+  overflow: hidden;
+  border: 1px solid var(--border);
   border-radius: 11px;
   background: var(--panel-raised);
-  box-shadow: var(--shadow-md);
+  box-shadow: var(--shadow-sm);
 }
 
-.current-server-block .section-title { padding: 0 2px 5px; }
+.current-server-block .section-title {
+  margin: 0 -9px 6px;
+  padding: 7px 10px 6px;
+  border-bottom: 1px solid var(--border);
+  background: color-mix(in srgb, var(--panel-soft) 50%, var(--panel-raised));
+  color: var(--text);
+  letter-spacing: 0.01em;
+  text-transform: none;
+  font-size: 11px;
+  font-weight: 650;
+}
+
+.current-server-block.current-server-block-collapsed .section-title {
+  margin-bottom: 5px;
+}
+
 .current-server-block .tool-body { padding-right: 1px; }
 
 .monitor-panel {
@@ -385,22 +454,7 @@
 .panel-item:hover .panel-item-actions,
 .panel-item:focus-within .panel-item-actions { opacity: 1; }
 
-.panel-empty {
-  display: flex;
-  min-height: 130px;
-  flex: 1;
-  align-items: center;
-  justify-content: center;
-  flex-direction: column;
-  gap: 8px;
-  padding: 20px 16px;
-  border: 1px dashed color-mix(in srgb, var(--border) 86%, transparent);
-  border-radius: var(--radius-md);
-  color: var(--muted);
-  background: color-mix(in srgb, var(--panel-raised) 20%, transparent);
-  font-size: var(--text-sm);
-  text-align: center;
-}
+/* .panel-empty moved to base.css so standalone sub-windows share it. */
 
 /* An inline advisory above a list that is showing real rows but is known to be
    incomplete — e.g. site configs the current user cannot read. Deliberately
@@ -465,7 +519,7 @@
   gap: 10px;
   padding: 7px 3px 9px;
   background:
-    radial-gradient(220px 120px at 90% 0, color-mix(in srgb, #c084fc 4%, transparent), transparent 75%),
+    radial-gradient(220px 120px at 90% 0, color-mix(in srgb, var(--accent) 5%, transparent), transparent 75%),
     transparent;
 }
 
@@ -480,38 +534,39 @@
   width: 40px;
   height: 40px;
   border-radius: 12px;
-  color: #d8b4fe;
-  border: 1px solid color-mix(in srgb, #c084fc 22%, transparent);
-  background: color-mix(in srgb, #c084fc 9%, transparent);
+  color: var(--accent);
+  border: 1px solid color-mix(in srgb, var(--accent) 26%, transparent);
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
 }
 
 .ai-msg-user .ai-msg-content {
   border-radius: 15px 15px 4px 15px;
-  background: linear-gradient(145deg, color-mix(in srgb, #8b5cf6 20%, var(--panel-raised)), color-mix(in srgb, var(--accent) 11%, var(--panel)));
-  box-shadow: 0 7px 18px color-mix(in srgb, #8b5cf6 10%, transparent);
+  background: linear-gradient(145deg, color-mix(in srgb, var(--accent) 18%, var(--panel-raised)), color-mix(in srgb, var(--accent) 10%, var(--panel-raised)));
+  border-color: color-mix(in srgb, var(--accent) 30%, var(--border));
+  box-shadow: var(--shadow-sm);
 }
 
 .ai-msg-assistant .ai-msg-content {
   border-radius: 15px 15px 15px 4px;
-  background: var(--panel-soft);
-  box-shadow: none;
+  background: var(--panel-raised);
+  box-shadow: var(--shadow-sm);
 }
 
 .ai-msg-icon {
   box-sizing: content-box;
   padding: 4px;
   border-radius: 8px;
-  color: #d8b4fe;
-  background: color-mix(in srgb, #c084fc 10%, transparent);
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 11%, transparent);
 }
 
 .ai-input-row {
   gap: 6px;
   padding: 6px;
-  border: 1px solid color-mix(in srgb, #c084fc 18%, var(--border));
+  border: 1px solid color-mix(in srgb, var(--accent) 22%, var(--border));
   border-radius: 13px;
-  background: var(--panel-soft);
-  box-shadow: none;
+  background: var(--panel-raised);
+  box-shadow: var(--shadow-sm);
 }
 
 .ai-input {
@@ -531,15 +586,15 @@
   width: 34px;
   height: 34px;
   border-radius: 10px;
-  background: linear-gradient(145deg, #c084fc, #7c3aed);
-  box-shadow: inset 0 1px 0 rgba(255,255,255,.18), 0 7px 18px color-mix(in srgb, #8b5cf6 24%, transparent);
+  background: var(--accent);
+  color: var(--accent-contrast);
+  box-shadow: var(--shadow-sm);
 }
 
 .ai-settings-popup {
   border-radius: var(--radius-md);
-  background: color-mix(in srgb, var(--panel-raised) 96%, black);
-  box-shadow: var(--shadow-lg), inset 0 1px 0 color-mix(in srgb, white 5%, transparent);
-  backdrop-filter: blur(16px);
+  background: var(--panel-raised);
+  box-shadow: var(--shadow-lg);
 }
 
 .ai-tool-call {
@@ -563,18 +618,17 @@
 
 .ctx-menu,
 .tab-action-dropdown {
-  border-radius: 13px;
-  background: color-mix(in srgb, var(--panel-raised) 93%, black);
-  box-shadow: var(--shadow-lg), inset 0 1px 0 color-mix(in srgb, white 5%, transparent);
-  backdrop-filter: blur(18px) saturate(1.12);
+  border-radius: 12px;
+  background: var(--panel-raised);
+  box-shadow: var(--shadow-lg);
 }
 
 .floating-card,
 .floating-terminal,
 .transfer-modal {
-  border-color: color-mix(in srgb, var(--border-strong) 88%, transparent);
-  background: linear-gradient(145deg, color-mix(in srgb, var(--panel-raised) 96%, black), color-mix(in srgb, var(--panel) 96%, black));
-  box-shadow: 0 0 0 1px color-mix(in srgb, var(--text) 5%, transparent), var(--shadow-lg);
+  border-color: var(--border-strong);
+  background: var(--panel-raised);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--border) 60%, transparent), var(--shadow-lg);
 }
 
 .cast-progress-input {
@@ -595,296 +649,16 @@
   backdrop-filter: blur(18px) saturate(1.12);
 }
 
-.modal {
-  position: relative;
-  border-color: color-mix(in srgb, var(--border-strong) 92%, transparent);
-  border-radius: 20px;
-  background:
-    radial-gradient(420px 180px at 0 0, color-mix(in srgb, var(--accent) 8%, transparent), transparent 72%),
-    linear-gradient(145deg, color-mix(in srgb, var(--panel-raised) 98%, black), color-mix(in srgb, var(--panel) 98%, black));
-  box-shadow: 0 0 0 1px color-mix(in srgb, var(--text) 6%, transparent), var(--shadow-lg);
-}
-
-.modal::before {
-  content: "";
-  position: absolute;
-  inset: 0 22px auto;
-  height: 1px;
-  background: linear-gradient(90deg, transparent, color-mix(in srgb, var(--accent) 38%, transparent), transparent);
-  pointer-events: none;
-}
-
-.modal > * { position: relative; }
-
-.modal-compact {
-  width: min(430px, calc(100vw - 36px));
-  padding: 18px;
-}
-
-.field-label {
-  display: flex;
-  min-width: 0;
-  flex-direction: column;
-  gap: 5px;
-}
-
-.field-label-text {
-  color: var(--muted);
-  font-size: 10.5px;
-  font-weight: 650;
-}
-
-.dialog-header,
-.profile-modal-heading {
-  display: flex;
-  min-width: 0;
-  align-items: center;
-  gap: 10px;
-}
-
-.dialog-header {
-  margin-bottom: 10px;
-  padding-bottom: 10px;
-  border-bottom: 1px solid color-mix(in srgb, var(--border) 78%, transparent);
-}
-
-.dialog-header-icon {
-  display: inline-flex;
-  width: 28px;
-  height: 28px;
-  flex: 0 0 28px;
-  align-items: center;
-  justify-content: center;
-  border: 1px solid color-mix(in srgb, var(--accent) 28%, transparent);
-  border-radius: 9px;
-  color: var(--accent);
-  background: color-mix(in srgb, var(--accent) 11%, transparent);
-  box-shadow: 0 4px 14px color-mix(in srgb, var(--accent) 11%, transparent);
-}
-
-.dialog-header-copy,
-.profile-modal-heading > span:last-child {
-  display: flex;
-  min-width: 0;
-  flex-direction: column;
-  gap: 1px;
-}
-
-.dialog-header-copy strong,
-.profile-modal-title {
-  color: var(--text);
-  font-size: 14px;
-  font-weight: 760;
-  letter-spacing: -.02em;
-}
-
-.dialog-header-copy small,
-.profile-modal-heading small {
-  overflow: hidden;
-  color: var(--muted);
-  font-size: 10px;
-  line-height: 1.3;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.dialog-header-copy small {
-  white-space: pre-wrap;
-}
-
-.dialog-body-copy {
-  padding: 2px 1px 4px;
-  color: var(--muted);
-  font-size: var(--text-sm);
-  line-height: 1.5;
-  white-space: pre-wrap;
-}
-
-.dialog-form {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.dialog-form.compact { gap: 6px; }
-
-.backup-form { margin-top: 12px; }
-.backup-option { display: flex; align-items: flex-start; gap: 8px; font-size: var(--text-sm); }
-.backup-option input { flex: 0 0 auto; margin-top: 3px; }
-.backup-hint { color: var(--muted); font-size: var(--text-xs); line-height: 1.6; overflow-wrap: anywhere; }
-.backup-summary { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
-.backup-summary > div { border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; }
-.backup-summary dt { color: var(--muted); font-size: var(--text-xs); }
-.backup-summary dd { margin: 2px 0 0; font-weight: 600; }
-.backup-ai-changes { min-width: 0; padding: 10px; border: 1px solid var(--border); border-radius: 8px; }
-.backup-ai-changes table { width: 100%; table-layout: fixed; border-collapse: collapse; font-size: var(--text-xs); }
-.backup-ai-changes th, .backup-ai-changes td { padding: 6px; text-align: left; vertical-align: top; overflow-wrap: anywhere; border-bottom: 1px solid var(--border); }
-.backup-ai-changes th:first-child { width: 24%; }
-.backup-details { min-width: 0; font-size: var(--text-sm); }
-.backup-details summary { cursor: pointer; padding: 4px 0; font-weight: 600; }
-.backup-details ul { max-height: 170px; overflow: auto; margin: 4px 0; padding: 0; list-style: none; }
-.backup-details li { display: flex; justify-content: space-between; gap: 12px; padding: 5px 0; border-bottom: 1px solid var(--border); overflow-wrap: anywhere; }
-.backup-details li > span { min-width: 0; }
-.backup-details li > strong { flex: 0 0 auto; color: var(--muted); font-size: var(--text-xs); }
-.backup-warnings li { display: block; color: var(--muted); }
-.backup-form .dialog-footer { flex-wrap: wrap; }
-
-.dialog-code-preview {
-  margin-top: 10px;
-  padding: 8px 10px;
-  border: 1px solid color-mix(in srgb, var(--accent) 17%, var(--border));
-  border-radius: 9px;
-  background: color-mix(in srgb, var(--terminal) 64%, transparent);
-  box-shadow: inset 0 1px 8px color-mix(in srgb, var(--shadow-color) 20%, transparent);
-}
-
-/* Release notes in the update dialog. Same surface as .dialog-code-preview, but
-   scrollable: the body comes from the release feed and can be any length. */
-.update-notes {
-  margin-top: 10px;
-  padding: 8px 10px;
-  border: 1px solid color-mix(in srgb, var(--border) 76%, transparent);
-  border-radius: 9px;
-  background: color-mix(in srgb, var(--panel-raised) 34%, transparent);
-}
-
-.update-notes-title {
-  margin-bottom: 4px;
-  color: var(--muted);
-  font-size: var(--text-xs);
-  font-weight: 600;
-}
-
-.update-notes-body {
-  max-height: 200px;
-  overflow: auto;
-  margin: 0;
-  color: var(--text);
-  font-family: inherit;
-  font-size: var(--text-sm);
-  line-height: 1.5;
-  white-space: pre-wrap;
-  word-break: break-word;
-}
-
-.dialog-footer,
-.profile-modal-footer {
-  display: flex;
-  align-items: center;
-  justify-content: flex-end;
-  gap: 8px;
-  margin-top: 12px;
-  padding-top: 10px;
-  border-top: 1px solid color-mix(in srgb, var(--border) 78%, transparent);
-}
-
-.profile-modal-header {
-  padding-bottom: 10px;
-  border-bottom: 1px solid color-mix(in srgb, var(--border) 78%, transparent);
-}
-
-.profile-modal-grid {
-  margin-top: 10px;
-  padding: 8px 10px;
-  gap: 6px 8px;
-  border: 1px solid color-mix(in srgb, var(--border) 76%, transparent);
-  border-radius: var(--radius-md);
-  background: color-mix(in srgb, var(--panel-raised) 34%, transparent);
-}
-
-.profile-modal-checks {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 4px 8px;
-}
-
-.profile-modal-tunnel-header {
-  margin-top: 10px;
-  padding: 7px 9px;
-  border: 1px solid color-mix(in srgb, var(--border) 76%, transparent);
-  border-radius: 8px;
-  background: color-mix(in srgb, var(--panel-raised) 40%, transparent);
-}
-
-.profile-modal-tunnel-row {
-  margin-top: 5px;
-  padding: 6px;
-  border: 1px solid color-mix(in srgb, var(--border) 72%, transparent);
-  border-radius: 8px;
-  background: color-mix(in srgb, var(--terminal) 28%, transparent);
-}
-
-.profile-modal-footer {
-  justify-content: space-between;
-  /* The server form is taller than the modal, and .modal is the scroll
-     container, so a static footer put Save below the fold — reachable only by
-     scrolling to the very bottom. Pinning it to the bottom edge keeps the
-     primary action in reach at any scroll depth. The negative margin plus
-     padding lets the background span the modal's full padding box so rows
-     scroll under it cleanly rather than beside it. */
-  position: sticky;
-  bottom: -14px;
-  z-index: 4;
-  margin: 12px -20px -14px;
-  padding: 10px 20px 14px;
-  background: linear-gradient(
-    to bottom,
-    color-mix(in srgb, var(--panel-raised) 88%, transparent),
-    var(--panel-raised) 55%
-  );
-  backdrop-filter: blur(8px);
-}
-
-.check {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  min-height: 26px;
-  padding: 3px 7px;
-  border: 1px solid color-mix(in srgb, var(--border) 68%, transparent);
-  border-radius: 6px;
-  background: color-mix(in srgb, var(--panel-raised) 26%, transparent);
-  font-size: 11px;
-  line-height: 1.2;
-  cursor: pointer;
-  user-select: none;
-  transition: border-color var(--dur-fast) var(--ease), background var(--dur-fast) var(--ease);
-}
-
-.check input[type="checkbox"] {
-  accent-color: var(--accent);
-  margin: 0;
-  cursor: pointer;
-}
-
-.check:hover {
-  border-color: color-mix(in srgb, var(--accent) 26%, var(--border));
-  background: color-mix(in srgb, var(--panel-raised) 48%, transparent);
-}
-
-.modal .input {
-  background: color-mix(in srgb, var(--terminal) 32%, var(--panel-raised));
-}
-
-.modal-palette {
-  border-radius: 18px;
-  background: color-mix(in srgb, var(--panel-raised) 96%, black);
-  box-shadow: 0 0 0 1px color-mix(in srgb, var(--text) 6%, transparent), var(--shadow-lg);
-  backdrop-filter: blur(18px);
-}
-
-.cmdk-search { padding: 16px 18px; }
-.cmdk-item { border-radius: 11px; }
+/* Shared modal, dialog, backup, profile-modal and checkbox chrome moved to
+   modal.css so standalone connection windows load them without unified.css. */
 
 .toast {
-  border-radius: 13px;
-  background: color-mix(in srgb, var(--panel-raised) 92%, black);
-  box-shadow: var(--shadow-lg), inset 0 1px 0 color-mix(in srgb, white 5%, transparent);
-  backdrop-filter: blur(16px);
+  border-radius: 12px;
+  background: var(--panel-raised);
+  box-shadow: var(--shadow-lg);
 }
 
-.empty-state,
-.terminal-empty-card {
+.empty-state {
   border: 1px dashed color-mix(in srgb, var(--section-accent, var(--accent)) 24%, var(--border));
   border-radius: var(--radius-md);
   background: linear-gradient(145deg, color-mix(in srgb, var(--section-accent, var(--accent)) 7%, var(--panel-raised)), color-mix(in srgb, var(--panel) 48%, transparent));
@@ -933,10 +707,9 @@
   backdrop-filter: blur(16px);
 }
 
-.logs-viewer,
 .log-viewer-content {
-  border-color: color-mix(in srgb, var(--border-strong) 84%, transparent);
-  background: linear-gradient(145deg, color-mix(in srgb, var(--panel-raised) 96%, black), color-mix(in srgb, var(--panel) 96%, black));
+  border-color: var(--border-strong);
+  background: var(--panel-raised);
   box-shadow: var(--shadow-lg);
 }
 

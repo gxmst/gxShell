@@ -45,7 +45,7 @@ func TestTerminalAndLoggingBounds(t *testing.T) {
 func TestTerminalCompatibilityDefaultsAndAliases(t *testing.T) {
 	for _, tc := range []struct{ input, want string }{
 		{" CP936 ", "gbk"}, {"CP950", "big5"}, {"cp1252", "windows-1252"},
-		{"GB18030", "gb18030"}, {"unsupported", "utf-8"}, {"", "utf-8"},
+		{"GB18030", "gb18030"}, {"unsupported", "auto"}, {"", "auto"}, {"auto", "auto"},
 	} {
 		got := NormalizeTerminalSettings(types.TerminalSettings{Encoding: tc.input, TerminalType: "bad\nTERM", BackspaceKey: "bad", DeleteKey: "bad"})
 		if got.Encoding != tc.want || got.TerminalType != "xterm-256color" || got.BackspaceKey != "del" || got.DeleteKey != "escape" {

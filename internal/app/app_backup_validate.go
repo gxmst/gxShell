@@ -12,6 +12,7 @@ import (
 	"unicode/utf16"
 
 	"gxShell/backend/ai"
+	"gxShell/backend/backup"
 	"gxShell/backend/config"
 	"gxShell/backend/networkproxy"
 	"gxShell/backend/types"
@@ -175,7 +176,7 @@ func validateBackup(payload *backupPayload) error {
 			}
 		}
 	}
-	_, _, _, err = mergeBackupKnownHosts("", payload.KnownHosts)
+	_, _, _, err = backup.MergeKnownHosts("", payload.KnownHosts)
 	return err
 }
 

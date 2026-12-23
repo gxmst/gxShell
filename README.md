@@ -24,7 +24,7 @@ commands, metrics, and documents. No personal server data is used.*
 
 ## Download
 
-Current version: **1.8.4** — [release notes](CHANGELOG.md#184---2026-11-27).
+Current source version: **1.8.6**. The latest downloadable release is **1.8.4** — [release notes](CHANGELOG.md#184---2026-11-27).
 
 Download the latest [Windows x64 release](https://github.com/gxmst/gxShell/releases/latest).
 The recommended zip keeps the desktop app at its root. The optional CLI,
@@ -136,7 +136,7 @@ without leaving the workspace. Click either screenshot for the full-size view.
 - [MCP server](docs/mcp.md) over stdio and Streamable HTTP for Claude Code, Codex and compatible clients, sharing the CLI's authorization and SSH connections.
 - [Application proxy](docs/proxy.md): follow system, connect directly or use a manual HTTP/HTTPS/SOCKS5 proxy for AI and updates, with optional SSH first-hop proxying.
 - Built-in AI assistant over any OpenAI-compatible API, with streaming replies, terminal context, and confirmation before any remote tool call.
-- Multi-session SSH terminal with independent terminals for the same server, two- or four-pane layouts, named workspaces, reconnect and broadcast input. Tabs have stable widths, a separate pinned area, overflow arrows, server grouping and search, stable terminal numbers, and confirmed bulk closing.
+- Multi-session SSH terminal with independent terminals for the same server, two- or four-pane layouts, named workspaces, reconnect and broadcast input. Visible tabs share the available width, and a `+N` count opens the full searchable picker. Pinned tabs retain a separate area, alongside server grouping, stable terminal numbers, and confirmed bulk closing.
 - Per-server terminal appearance, SSH character encoding, TERM, and Backspace/Delete preferences.
 - SFTP browsing, pipelined uploads, downloads, pause/cancel and resumable transfers with verified partial contents, and local/remote document workflows.
 - Linux monitoring, Docker operations, SSH tunnels, services, firewall, cron, and website helpers over SSH.

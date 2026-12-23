@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import clsx from "clsx";
-import { Box, Eye, Loader2, Play, RefreshCw, RotateCcw, Square, StopCircle, Trash2 } from "lucide-react";
+import { Box, Eye, Loader2, Play, RefreshCw, RotateCcw, Square, StopCircle, Terminal, Trash2 } from "lucide-react";
 import { types } from "../../../wailsjs/go/models";
 import { ListContainers, StreamContainerLogs, StopContainerLogs, RestartContainer, StopContainer, StartContainer, RemoveContainer } from "../../../wailsjs/go/app/App";
 import { EventsOn } from "../../../wailsjs/runtime/runtime";
@@ -35,7 +35,12 @@ function appendBoundedLog(previous: string, chunk: string) {
   return `[gxShell: older Docker log output was truncated]\n${combined.slice(combined.length - MAX_LOG_CHARS)}`;
 }
 
-export function ContainerPanel(props: { active?: Tab; locale: string; onNotify: (text: string, tone?: Toast["tone"]) => void }) {
+export function ContainerPanel(props: {
+  active?: Tab;
+  locale: string;
+  onNotify: (text: string, tone?: Toast["tone"]) => void;
+  onExecContainer?: (container: types.ContainerInfo) => void;
+}) {
   const { locale: propLocale, active: propActive, onNotify: propOnNotify } = props;
   const lang = propLocale;
   const [containers, setContainers] = useState<types.ContainerInfo[]>([]);
@@ -409,6 +414,11 @@ export function ContainerPanel(props: { active?: Tab; locale: string; onNotify: 
               <button className="container-action-btn" onClick={() => viewLogs(c)} title={t(lang, "viewLogs")}><Eye size={11} /></button>
               {c.state === "running" ? (
                 <>
+                  {props.onExecContainer && (
+                    <button className="container-action-btn" onClick={() => props.onExecContainer?.(c)} title={t(lang, "containerExec")} aria-label={t(lang, "containerExec")}>
+                      <Terminal size={11} />
+                    </button>
+                  )}
                   <button className="container-action-btn" onClick={() => void restart(c)} title={t(lang, "restart")} disabled={actionLoading === c.id}>
                     {actionLoading === c.id ? <Loader2 size={11} className="animate-spin" /> : <RotateCcw size={11} />}
                   </button>

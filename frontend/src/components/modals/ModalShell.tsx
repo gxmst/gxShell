@@ -1,7 +1,8 @@
 import clsx from "clsx";
 import { createPortal } from "react-dom";
-import { useEffect, useRef, useSyncExternalStore } from "react";
+import { createContext, useCallback, useContext, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { isImeComposing } from "../../utils/ime";
+import { EXIT_MS, shouldAnimateExit } from "../../utils/motion";
 import {
   getActiveOverlayId,
   getOverlayLayer,
@@ -16,6 +17,14 @@ import { EventsOn } from "../../../wailsjs/runtime/runtime";
 
 let overlaySequence = 0;
 
+const DismissContext = createContext<(() => void) | undefined>(undefined);
+
+/** Route explicit cancellation through the same guard and exit as Escape. */
+export function ModalDismissButton(props: Omit<React.ButtonHTMLAttributes<HTMLButtonElement>, "type" | "onClick">) {
+  const dismiss = useContext(DismissContext);
+  return <button type="button" {...props} onClick={dismiss} />;
+}
+
 /**
  * Full-viewport modal shell. Portaled to the app shell so nested sidebar
  * ancestors never clip or re-frame the dialog while theme variables still apply.
@@ -29,6 +38,7 @@ export function ModalShell({
   priority = 0,
   dismissOnBackdrop = true,
   dismissOnEscape = true,
+  animateClose = true,
   standalone = false,
   className,
 }: {
@@ -42,6 +52,8 @@ export function ModalShell({
   priority?: number;
   dismissOnBackdrop?: boolean;
   dismissOnEscape?: boolean;
+  /** Disable the pre-close fade when `onClose` may intercept dismissal (dirty/busy guard). */
+  animateClose?: boolean;
   standalone?: boolean;
   className?: string;
 }) {
@@ -53,6 +65,41 @@ export function ModalShell({
   const restoreFocusRef = useRef<HTMLElement | null>(null);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
+  const [closing, setClosing] = useState(false);
+  const closingRef = useRef(false);
+  const mountedRef = useRef(true);
+  const closeTimerRef = useRef<number | null>(null);
+  const recoveryFrameRef = useRef<number | null>(null);
+  const requestClose = useCallback(() => {
+    if (closingRef.current) return;
+    if (standalone || !animateClose || !shouldAnimateExit()) {
+      onCloseRef.current();
+      return;
+    }
+    closingRef.current = true;
+    setClosing(true);
+    closeTimerRef.current = window.setTimeout(() => {
+      closeTimerRef.current = null;
+      onCloseRef.current();
+      // Safety net: if onClose intercepted dismissal (e.g. unsaved-changes or
+      // busy guard) and kept this shell mounted, restore interactivity instead
+      // of leaving it stuck hidden.
+      recoveryFrameRef.current = window.requestAnimationFrame(() => {
+        recoveryFrameRef.current = null;
+        if (!mountedRef.current) return;
+        closingRef.current = false;
+        setClosing(false);
+      });
+    }, EXIT_MS);
+  }, [animateClose, standalone]);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (closeTimerRef.current !== null) window.clearTimeout(closeTimerRef.current);
+      if (recoveryFrameRef.current !== null) window.cancelAnimationFrame(recoveryFrameRef.current);
+    };
+  }, []);
   const overlayIdRef = useRef("");
   if (!overlayIdRef.current) overlayIdRef.current = `gx-overlay-${++overlaySequence}`;
   const overlayId = overlayIdRef.current;
@@ -65,7 +112,7 @@ export function ModalShell({
     const off = EventsOn("connection:close-requested", () => {
       if (getActiveOverlayId() === overlayId) onCloseRef.current();
     });
-    void RegisterConnectionWindow();
+    void RegisterConnectionWindow()?.catch?.(() => undefined);
     return off;
   }, [standalone, overlayId]);
 
@@ -90,7 +137,9 @@ export function ModalShell({
       || dialog.querySelector<HTMLElement>('input:not([disabled]), textarea:not([disabled]), select:not([disabled])')
       || focusable()[0]
       || dialog;
-    window.requestAnimationFrame(() => initial.focus());
+    const focusFrame = window.requestAnimationFrame(() => {
+      if (!closingRef.current && !dialog.contains(document.activeElement)) initial.focus();
+    });
 
     const onKeyDown = (event: KeyboardEvent) => {
       // Escape cancels an open input-method composition, and cancelling a
@@ -101,7 +150,7 @@ export function ModalShell({
       if (event.key === "Escape" && dismissOnEscape && !isImeComposing(event)) {
         event.preventDefault();
         event.stopPropagation();
-        onCloseRef.current();
+        requestClose();
         return;
       }
       if (event.key !== "Tab") return;
@@ -123,13 +172,14 @@ export function ModalShell({
     };
     dialog.addEventListener("keydown", onKeyDown);
     return () => {
+      window.cancelAnimationFrame(focusFrame);
       dialog.removeEventListener("keydown", onKeyDown);
       window.requestAnimationFrame(() => {
         const restoreTarget = restoreFocusRef.current;
         if (!hasActiveOverlay() && restoreTarget?.isConnected) restoreTarget.focus();
       });
     };
-  }, [dismissOnEscape, ownsFocus]);
+  }, [dismissOnEscape, ownsFocus, requestClose]);
 
   useEffect(() => {
     if (dialogRef.current) dialogRef.current.inert = !ownsFocus;
@@ -147,11 +197,17 @@ export function ModalShell({
     <div
       className={clsx("modal-backdrop", palette && "modal-backdrop-palette")}
       data-overlay-owner={ownsFocus ? "true" : "false"}
+      data-closing={closing ? "true" : undefined}
       aria-hidden={!ownsFocus || undefined}
       style={{ zIndex: getOverlayLayer(overlayId), pointerEvents: ownsFocus ? "auto" : "none" }}
+      onKeyDownCapture={(event) => {
+        if (!closingRef.current) return;
+        event.preventDefault();
+        event.stopPropagation();
+      }}
       onMouseDown={(event) => {
         if (!ownsFocus || !dismissOnBackdrop || event.target !== event.currentTarget) return;
-        onCloseRef.current();
+        requestClose();
       }}
       onWheel={(event) => event.stopPropagation()}
     >
@@ -165,13 +221,14 @@ export function ModalShell({
           palette && compact && "modal-palette-compact",
           className,
         )}
+        data-closing={closing ? "true" : undefined}
         role="dialog"
         aria-modal="true"
         aria-label={ariaLabel}
         tabIndex={-1}
         onMouseDown={(e) => e.stopPropagation()}
       >
-        {children}
+        <DismissContext.Provider value={requestClose}>{children}</DismissContext.Provider>
       </div>
     </div>,
     host,

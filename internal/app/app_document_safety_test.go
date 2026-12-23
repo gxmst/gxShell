@@ -54,7 +54,7 @@ func TestTextDocumentPreservesUTF8AndRefusesAFileChangedToBinary(t *testing.T) {
 	a := NewApp()
 	a.allowFile(path)
 	if got, err := a.ReadLocalFile(path); err != nil || got.Content != string(original) {
-		t.Fatalf("UTF-8 read changed content: %q %v", got, err)
+		t.Fatalf("UTF-8 read changed content: %+v %v", got, err)
 	}
 	if _, err := a.WriteLocalFile(path, string(original), ""); err != nil {
 		t.Fatal(err)
@@ -189,6 +189,6 @@ func TestDocumentAuthorizationRejectsReplacedDirectories(t *testing.T) {
 	}
 	a.allowFile(sibling)
 	if got, err := a.ReadLocalFile(sibling); err != nil || got.Content != "replacement" {
-		t.Fatalf("explicitly reopening should restore access: %q %v", got, err)
+		t.Fatalf("explicitly reopening should restore access: %+v %v", got, err)
 	}
 }

@@ -6,6 +6,7 @@ import type { Drawer } from "./types";
 
 export const appThemes = [
   "Light",
+  "Slate Contrast",
   "Yuzu Study",
   "Sakura Mist",
   "Matcha Green",
@@ -37,6 +38,7 @@ export const fontPresets = [
 // attribute, so only the display label is localized — the keys stay English.
 const themeLabelKeys: Record<string, LangKey> = {
   "Light": "themeLight",
+  "Slate Contrast": "themeSlateContrast",
   "Yuzu Study": "themeYuzuStudy",
   "Sakura Mist": "themeSakuraMist",
   "Matcha Green": "themeMatchaGreen",
@@ -67,6 +69,7 @@ export const emptyProfile = (): types.Profile =>
     description: "",
     tags: [],
     favorite: false,
+    color: "",
     cliEnabled: false,
     cliAlias: ""
   });
@@ -93,6 +96,28 @@ export const terminalThemes: Record<string, any> = {
     brightMagenta: "#6b21a8",
     brightCyan: "#0369a1",
     brightWhite: "#0f172a"
+  },
+  "Slate Contrast": {
+    background: "#0f1520",
+    foreground: "#e2eaf5",
+    cursor: "#60a5fa",
+    selectionBackground: "#26466d",
+    black: "#0f1520",
+    red: "#fb7185",
+    green: "#4ade80",
+    yellow: "#fbbf24",
+    blue: "#60a5fa",
+    magenta: "#c084fc",
+    cyan: "#38bdf8",
+    white: "#dbe5f4",
+    brightBlack: "#64748b",
+    brightRed: "#fda4af",
+    brightGreen: "#86efac",
+    brightYellow: "#fde047",
+    brightBlue: "#93c5fd",
+    brightMagenta: "#d8b4fe",
+    brightCyan: "#7dd3fc",
+    brightWhite: "#f8fafc"
   },
   "Yuzu Study": {
     background: "#fffdf9",
@@ -161,26 +186,26 @@ export const terminalThemes: Record<string, any> = {
     brightWhite: "#0a1910"
   },
   Dark: {
-    background: "#0b0e13",
-    foreground: "#cbd5e1",
-    cursor: "#66d9ef",
-    selectionBackground: "#284766",
-    black: "#0b0f14",
-    red: "#ff6b6b",
-    green: "#51d88a",
-    yellow: "#f6c760",
-    blue: "#64d2ff",
-    magenta: "#c792ea",
-    cyan: "#5de4c7",
-    white: "#d7e3f4",
-    brightBlack: "#4b5563",
-    brightRed: "#f87171",
-    brightGreen: "#4ade80",
+    background: "#07080b",
+    foreground: "#dce3ee",
+    cursor: "#60a5fa",
+    selectionBackground: "#243b5a",
+    black: "#090b0f",
+    red: "#f87171",
+    green: "#4ade80",
+    yellow: "#fbbf24",
+    blue: "#60a5fa",
+    magenta: "#c084fc",
+    cyan: "#38bdf8",
+    white: "#dbe3f0",
+    brightBlack: "#5b6372",
+    brightRed: "#fca5a5",
+    brightGreen: "#86efac",
     brightYellow: "#fde047",
-    brightBlue: "#60a5fa",
-    brightMagenta: "#c084fc",
-    brightCyan: "#38bdf8",
-    brightWhite: "#f3f4f6"
+    brightBlue: "#93c5fd",
+    brightMagenta: "#d8b4fe",
+    brightCyan: "#7dd3fc",
+    brightWhite: "#f8fafc"
   },
   "gx Dark": {
     background: "#0b0e13",

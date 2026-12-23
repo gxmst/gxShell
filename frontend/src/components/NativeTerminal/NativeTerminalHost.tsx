@@ -3,12 +3,14 @@ import { OpenTerminalWindow, CloseTerminalWindow } from "../../../wailsjs/go/app
 import { EventsOn } from "../../../wailsjs/runtime/runtime";
 import type { types } from "../../../wailsjs/go/models";
 import type { useTerminal } from "../../hooks/useTerminal";
+import { isHostTerminal } from "../../utils/sessionIdentity";
 import type { Tab } from "../../types";
 import { terminalChannel, type TerminalMessage } from "./channel";
 
-export function NativeTerminalHost({ tab, settings, override, terminal, onDock, notify }: {
+export function NativeTerminalHost({ tab, settings, override, terminal, onDock, onReconnect, notify }: {
   tab: Tab; settings: types.AppSettings; override?: types.TerminalSettings;
   terminal: ReturnType<typeof useTerminal>; onDock: (id: string) => void;
+  onReconnect: (tab: Tab) => Promise<void>;
   notify: (text: string, tone: "error") => void;
 }) {
   const info = useMemo(() => ({
@@ -23,8 +25,8 @@ export function NativeTerminalHost({ tab, settings, override, terminal, onDock, 
       smartHighlight: settings.smartHighlight,
     },
   }), [tab.title, tab.state, settings, override]);
-  const latest = useRef({ info, terminal, onDock, notify });
-  latest.current = { info, terminal, onDock, notify };
+  const latest = useRef({ tab, info, terminal, onDock, onReconnect, notify });
+  latest.current = { tab, info, terminal, onDock, onReconnect, notify };
   const channelRef = useRef<BroadcastChannel | null>(null);
   const id = tab.id;
   useEffect(() => {
@@ -35,7 +37,25 @@ export function NativeTerminalHost({ tab, settings, override, terminal, onDock, 
     let disposed = false;
     let opened = false;
     let nativeClosed = false;
+    let reconnecting = false;
     const post = (message: TerminalMessage) => { if (!disposed) channel.postMessage(message); };
+    const reconnect = async () => {
+      if (disposed || nativeClosed || reconnecting) return;
+      const { tab, onReconnect } = latest.current;
+      if (!isHostTerminal(tab) || (tab.state !== "disconnected" && tab.state !== "error")) {
+        post({ kind: "reconnect-finished" });
+        return;
+      }
+      reconnecting = true;
+      try {
+        await onReconnect(tab);
+        post({ kind: "reconnect-finished" });
+      } catch (error) {
+        post({ kind: "reconnect-finished", error: String(error) });
+      } finally {
+        reconnecting = false;
+      }
+    };
     const fail = (error: unknown) => {
       if (disposed) return;
       latest.current.notify(String(error), "error");
@@ -61,7 +81,14 @@ export function NativeTerminalHost({ tab, settings, override, terminal, onDock, 
         stopMirror = latest.current.terminal.mirrorTerminal(id, snapshot => {
           window.clearTimeout(timeout);
           post({ kind: "screen", snapshot, info: latest.current.info });
-        }, chunk => post({ kind: "output", data: chunk }));
+        }, (chunk, seq, outputOffset) => {
+          // Live PTY bytes carry a backend seq and stream directly from Go to
+          // the detached window; only synthetic workbench messages (no seq)
+          // need BroadcastChannel forwarding.
+          if (seq === undefined && outputOffset === undefined) post({ kind: "output", data: chunk });
+        });
+      } else if (data.kind === "reconnect") {
+        void reconnect();
       } else if (data.kind === "grid" && Number.isInteger(data.cols) && Number.isInteger(data.rows) && data.cols > 0 && data.rows > 0) {
         latest.current.terminal.resizeMirror(id, data.cols, data.rows);
       }

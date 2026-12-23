@@ -1,17 +1,23 @@
 import { useState } from "react";
 import { Braces, Terminal } from "lucide-react";
-import { DialogHeader, ModalShell, Label } from "./ModalShell";
-import { fillPlaceholders } from "../../utils/commandVars";
+import { DialogHeader, ModalShell, Label, ModalDismissButton } from "./ModalShell";
+import {
+  fillPlaceholders,
+  loadRememberedVars,
+  saveRememberedVars,
+  type CommandPlaceholder,
+} from "../../utils/commandVars";
 import { t } from "../../i18n";
 import { isImeComposing } from "../../utils/ime";
 
-// Prompts the user to fill each <name> placeholder in a command template before
-// it runs. Shows a live preview of the resolved command. Submits only when
-// every placeholder has a value.
+// Prompts the user to fill each <name> or {{name:default}} placeholder in a
+// command template before it runs. Remembers the last value entered per
+// variable name and shows a live preview of the resolved command.
 export function CommandVarsDialog({
   commandName,
   template,
   placeholders,
+  placeholderSpecs,
   locale,
   onSubmit,
   onClose,
@@ -19,16 +25,28 @@ export function CommandVarsDialog({
   commandName: string;
   template: string;
   placeholders: string[];
+  placeholderSpecs?: CommandPlaceholder[];
   locale: string;
   onSubmit: (resolved: string) => void;
   onClose: () => void;
 }) {
-  const [values, setValues] = useState<Record<string, string>>({});
-  const allFilled = placeholders.every((name) => (values[name] || "").trim() !== "");
+  const specs: CommandPlaceholder[] = placeholderSpecs ?? placeholders.map((name) => ({ name }));
+  const [values, setValues] = useState<Record<string, string>>(() => {
+    const saved = loadRememberedVars();
+    const initial: Record<string, string> = {};
+    for (const spec of specs) {
+      if (saved[spec.name]) initial[spec.name] = saved[spec.name];
+      else if (spec.defaultValue !== undefined) initial[spec.name] = spec.defaultValue;
+      else initial[spec.name] = "";
+    }
+    return initial;
+  });
+  const allFilled = specs.every((spec) => (values[spec.name] || "").trim() !== "");
   const preview = fillPlaceholders(template, values);
 
   const submit = () => {
     if (!allFilled) return;
+    saveRememberedVars(values);
     onSubmit(fillPlaceholders(template, values));
   };
 
@@ -36,14 +54,14 @@ export function CommandVarsDialog({
     <ModalShell onClose={onClose} compact ariaLabel={commandName || t(locale, "cmd")}>
       <DialogHeader icon={<Braces size={15} />} title={commandName || t(locale, "cmd")} description={t(locale, "commandVarsHint")} />
       <div className="dialog-form compact">
-        {placeholders.map((name, i) => (
-          <Label key={name} text={name}>
+        {specs.map((spec, i) => (
+          <Label key={spec.name} text={spec.defaultValue !== undefined ? `${spec.name} (${t(locale, "commandVarDefault", { value: spec.defaultValue })})` : spec.name}>
             <input
               autoFocus={i === 0}
               className="input"
-              value={values[name] || ""}
-              placeholder={name}
-              onChange={(e) => setValues((prev) => ({ ...prev, [name]: e.target.value }))}
+              value={values[spec.name] || ""}
+              placeholder={spec.defaultValue ?? spec.name}
+              onChange={(e) => setValues((prev) => ({ ...prev, [spec.name]: e.target.value }))}
               onKeyDown={(e) => {
                 // Enter commits an IME candidate while composing, so it must not
                 // submit the dialog with the half-typed text.
@@ -59,7 +77,7 @@ export function CommandVarsDialog({
         <code className="block break-all font-mono text-[11.5px] text-text">{preview}</code>
       </div>
       <div className="dialog-footer">
-        <button className="btn-secondary" onClick={onClose}>{t(locale, "cancel")}</button>
+        <ModalDismissButton className="btn-secondary">{t(locale, "cancel")}</ModalDismissButton>
         <button className="btn-primary" disabled={!allFilled} onClick={submit}>{t(locale, "run")}</button>
       </div>
     </ModalShell>

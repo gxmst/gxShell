@@ -3,12 +3,19 @@ import { KeyRound, MoreHorizontal, PlugZap } from "lucide-react";
 import { types } from "../../../wailsjs/go/models";
 import { t } from "../../i18n";
 import { ConfirmDialog } from "./ConfirmDialog";
-import { DialogHeader, Label, ModalShell } from "./ModalShell";
+import { DialogHeader, Label, ModalShell, ModalDismissButton } from "./ModalShell";
 import { isImeComposing } from "../../utils/ime";
+
+export type QuickConnectPrefill = {
+  host?: string;
+  port?: number;
+  username?: string;
+};
 
 export function QuickConnectModal(props: {
   standalone?: boolean;
   language: string;
+  prefill?: QuickConnectPrefill;
   onClose: () => void;
   onPickKey: () => Promise<string>;
   onSave: (profile: types.Profile) => Promise<types.Profile>;
@@ -18,9 +25,12 @@ export function QuickConnectModal(props: {
   const rememberedUser = useMemo(() => {
     try { return localStorage.getItem("gx:quickConnectUser") || "root"; } catch { return "root"; }
   }, []);
-  const [host, setHost] = useState("");
-  const [port, setPort] = useState(22);
-  const [username, setUsername] = useState(rememberedUser);
+  const initialHost = props.prefill?.host || "";
+  const initialPort = props.prefill?.port && props.prefill.port >= 1 && props.prefill.port <= 65535 ? props.prefill.port : 22;
+  const initialUser = props.prefill?.username || rememberedUser;
+  const [host, setHost] = useState(initialHost);
+  const [port, setPort] = useState(initialPort);
+  const [username, setUsername] = useState(initialUser);
   const [authType, setAuthType] = useState("password");
   const [password, setPassword] = useState("");
   const [privateKeyPath, setPrivateKeyPath] = useState("");
@@ -34,7 +44,7 @@ export function QuickConnectModal(props: {
   const [discard, setDiscard] = useState(false);
   const close = () => {
     if (submittingRef.current) return;
-    if (props.standalone && (host || port !== 22 || username !== rememberedUser || authType !== "password" || password || privateKeyPath || passphrase || saveProfile)) {
+    if (props.standalone && (host !== initialHost || port !== initialPort || username !== initialUser || authType !== "password" || password || privateKeyPath || passphrase || saveProfile)) {
       setDiscard(true);
     } else props.onClose();
   };
@@ -116,7 +126,7 @@ export function QuickConnectModal(props: {
         <Label text={t(lang, "port")}><input className="input compact-input" type="number" value={port} onChange={(event) => setPort(Number(event.target.value) || 22)} /></Label>
         <Label text={t(lang, "username")}><input className="input compact-input" value={username} onChange={(event) => setUsername(event.target.value)} /></Label>
         <Label text={t(lang, "auth")}><select className="input compact-input" value={authType} onChange={(event) => setAuthType(event.target.value)}><option value="password">{t(lang, "password")}</option><option value="privateKey">{t(lang, "privateKey")}</option><option value="agent">{t(lang, "authAgent")}</option></select></Label>
-        {authType === "password" && <Label text={t(lang, "password")}><input className="input compact-input" type="password" value={password} onChange={(event) => setPassword(event.target.value)} onKeyDown={(event) => {
+        {authType === "password" && <Label text={t(lang, "password")} className="col-span-2"><input className="input compact-input" type="password" value={password} onChange={(event) => setPassword(event.target.value)} onKeyDown={(event) => {
           if (isImeComposing(event)) return;
           if (event.key === "Enter") submit();
         }} /></Label>}
@@ -132,7 +142,7 @@ export function QuickConnectModal(props: {
       </div>
       {error && <div className="profile-modal-error" role="alert">{error}</div>}
       <div className="profile-modal-footer">
-        <button className="btn-secondary" disabled={busy} onClick={close}>{t(lang, "cancel")}</button>
+        <ModalDismissButton className="btn-secondary" disabled={busy}>{t(lang, "cancel")}</ModalDismissButton>
         <button className="btn-primary" disabled={busy} onClick={submit}><PlugZap size={13} /> {busy ? t(lang, "connecting") : (saveProfile ? t(lang, "saveAndConnect") : t(lang, "connectOnce"))}</button>
       </div>
       {discard && <ConfirmDialog locale={lang} title={t(lang, "discardEdits")} body={t(lang, "unsavedChangesHint")}

@@ -63,7 +63,13 @@
   border-radius: var(--radius-md);
   background: color-mix(in srgb, var(--panel-raised) 96%, var(--bg));
   box-shadow: var(--shadow-lg, var(--shadow-md));
-  animation: activity-panel-in var(--dur-fast) var(--ease-out) both;
+  transform-origin: top right;
+  animation: activity-panel-in var(--dur) var(--ease-out) both;
+}
+
+.activity-center-panel[data-closing="true"] {
+  pointer-events: none;
+  animation: dropdown-out var(--dur-exit) var(--ease-in) both;
 }
 
 .activity-center-header {
@@ -131,6 +137,7 @@
 }
 
 .activity-center-filters {
+  position: relative;
   display: flex;
   gap: 4px;
   padding: 7px 10px 6px;
@@ -138,6 +145,7 @@
 }
 
 .activity-center-filters button {
+  position: relative;
   min-height: 25px;
   padding: 3px 9px;
   border: 1px solid transparent;
@@ -145,6 +153,24 @@
   color: var(--muted);
   background: transparent;
   font-size: var(--text-xs);
+  transition:
+    background var(--dur-fast) var(--ease),
+    color var(--dur-fast) var(--ease),
+    transform var(--dur-press) var(--ease-snappy);
+}
+
+.activity-center-filters button:active {
+  transform: scale(.97);
+}
+
+.activity-filter-indicator {
+  position: absolute;
+  top: 0;
+  left: 0;
+  pointer-events: none;
+  border: 1px solid color-mix(in srgb, var(--accent) 35%, var(--border));
+  border-radius: var(--radius-sm);
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
 }
 
 .activity-center-filters button:hover,
@@ -154,9 +180,15 @@
   background: color-mix(in srgb, var(--accent) 10%, transparent);
 }
 
+.activity-center-filters[data-indicator-ready="true"] button.active {
+  background: transparent;
+  border-color: transparent;
+}
+
 .activity-center-list {
   min-height: 70px;
   overflow: auto;
+  animation: ui-enter var(--dur-panel) var(--ease-out);
 }
 
 .activity-center-empty {
@@ -303,4 +335,132 @@
     width: auto;
     max-height: calc(100vh - 16px);
   }
+}
+
+/* ── Change Audit Timeline ───────────────────────────── */
+.audit-source-strip {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 6px 12px 4px;
+  border-bottom: 1px solid var(--border);
+}
+
+.audit-source-strip button {
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--muted);
+  font-size: 10px;
+  font-weight: 600;
+  transition: background var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
+}
+
+.audit-source-strip button:hover {
+  color: var(--text);
+  background: color-mix(in srgb, var(--panel-raised) 70%, transparent);
+}
+
+.audit-source-strip button.active {
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 34%, var(--border));
+  background: var(--accent-soft);
+}
+
+.audit-item {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-left-width: 3px;
+  border-radius: var(--radius-sm);
+  background: color-mix(in srgb, var(--panel-raised) 72%, transparent);
+  cursor: pointer;
+  transition: background var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease);
+}
+
+.audit-item:hover {
+  background: var(--panel-raised);
+  border-color: var(--border-strong);
+}
+
+.audit-outcome-ok { border-left-color: var(--ok); }
+.audit-outcome-warn { border-left-color: var(--warn); }
+.audit-outcome-bad { border-left-color: var(--bad); }
+
+.audit-item-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.audit-item-head time {
+  margin-left: auto;
+  color: var(--muted-2);
+  font-size: 9.5px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.audit-source-pill {
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--panel-soft);
+  border: 1px solid var(--border);
+  color: var(--muted);
+  font-family: var(--font-mono);
+  font-size: 9px;
+  font-weight: 700;
+}
+
+.audit-item-op {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text);
+  font-size: 11px;
+  font-weight: 650;
+}
+
+.audit-outcome-pill {
+  flex: 0 0 auto;
+  padding: 0 5px;
+  border-radius: 999px;
+  font-size: 9px;
+  font-weight: 680;
+}
+
+.audit-pill-ok { color: var(--ok); background: color-mix(in srgb, var(--ok) 14%, transparent); }
+.audit-pill-warn { color: var(--warn); background: color-mix(in srgb, var(--warn) 14%, transparent); }
+.audit-pill-bad { color: var(--bad); background: color-mix(in srgb, var(--bad) 14%, transparent); }
+
+.audit-item-target {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--muted);
+}
+
+.audit-item-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 9.5px;
+  color: var(--muted-2);
+}
+
+.audit-backup-chip {
+  padding: 0 5px;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  color: var(--accent);
+  font-family: var(--font-mono);
+  font-weight: 600;
 }

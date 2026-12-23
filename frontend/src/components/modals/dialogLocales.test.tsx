@@ -62,7 +62,8 @@ describe("BatchCommandDialog locale", () => {
       />,
     );
 
-    expect(screen.getByText("已发送")).toBeInTheDocument();
+    expect(screen.getByText("已入队")).toBeInTheDocument();
+    expect(screen.getByText("1/2")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /停止/ })).toBeInTheDocument();
   });
 });

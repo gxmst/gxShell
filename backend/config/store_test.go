@@ -5,6 +5,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"gxShell/backend/types"
@@ -520,6 +521,29 @@ func TestGetSettingsNormalizesHandEditedTerminalValues(t *testing.T) {
 	}
 }
 
+func TestOversizedCommandSavePreservesReadableConfig(t *testing.T) {
+	s := newTestStore(t)
+	for _, name := range []string{"previous", "current"} {
+		if err := s.SaveCommands([]types.CommandTemplate{{Name: name}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A command within the limit can exceed it after JSON escaping.
+	if err := s.SaveCommands([]types.CommandTemplate{{Command: strings.Repeat("<", maxConfigFileSize/5)}}); err == nil {
+		t.Fatal("accepted oversized configuration")
+	}
+	for _, store := range []*Store{s, {dir: s.dir}} {
+		got, err := store.ListCommands()
+		if err != nil || len(got) != 1 || got[0].Name != "current" {
+			t.Fatalf("lost current configuration: %v", err)
+		}
+	}
+	backup, err := os.ReadFile(filepath.Join(s.dir, "commands.json.bak"))
+	if err != nil || !strings.Contains(string(backup), "previous") {
+		t.Fatalf("backup was replaced: %v", err)
+	}
+}
+
 func TestMigrateCommandDefaultsDoesNotReseedExistingLibrary(t *testing.T) {
 	s := newTestStore(t)
 	commands := []types.CommandTemplate{
@@ -636,5 +660,69 @@ func TestSaveProfilesPreservingSecretsRetainsOnlyListedProfiles(t *testing.T) {
 	}
 	if got[1].Password != "" || got[1].PrivateKeyPassphrase != "" {
 		t.Fatalf("unpreserved profile credentials were not stripped: %#v", got[1])
+	}
+}
+
+func TestKeepAliveAndRightClickNormalization(t *testing.T) {
+	defaults := DefaultSettings()
+	if defaults.KeepAliveIntervalSec != 30 {
+		t.Fatalf("default keepAliveIntervalSec = %d, want 30", defaults.KeepAliveIntervalSec)
+	}
+	if defaults.Terminal.RightClickAction != "menu" {
+		t.Fatalf("default rightClickAction = %q, want menu", defaults.Terminal.RightClickAction)
+	}
+
+	cases := []struct {
+		in   int
+		want int
+	}{
+		{-5, 30},
+		{0, 0},
+		{5, 10},
+		{10, 10},
+		{45, 45},
+		{999, 300},
+	}
+	for _, tc := range cases {
+		got := NormalizeSettings(types.AppSettings{KeepAliveIntervalSec: tc.in})
+		if got.KeepAliveIntervalSec != tc.want {
+			t.Fatalf("NormalizeSettings(keepAlive=%d) = %d, want %d", tc.in, got.KeepAliveIntervalSec, tc.want)
+		}
+	}
+
+	for _, action := range []string{"menu", "paste", "smart"} {
+		got := NormalizeTerminalSettings(types.TerminalSettings{RightClickAction: action})
+		if got.RightClickAction != action {
+			t.Fatalf("NormalizeTerminalSettings(rightClick=%q) = %q", action, got.RightClickAction)
+		}
+	}
+	if got := NormalizeTerminalSettings(types.TerminalSettings{RightClickAction: "bogus"}); got.RightClickAction != "menu" {
+		t.Fatalf("invalid rightClickAction normalized to %q, want menu", got.RightClickAction)
+	}
+
+	// Legacy settings.json missing keepAliveIntervalSec gets backfilled to 30s,
+	// whereas an explicit 0 (disabled) is preserved across migration.
+	s := newTestStore(t)
+	writeSettingsJSON(t, s, `{"themeName":"Dark","smartHighlight":true,"consentDefaultsVersion":1,"terminal":{"fontFamily":"Mono","fontSize":14,"lineHeight":1.25,"cursorStyle":"block","cursorBlink":true,"themeName":"Dark","backgroundOpacity":1,"scrollbackLines":5000}}`)
+	s.MigrateSettingsDefaults()
+	got, err := s.GetSettings()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.KeepAliveIntervalSec != 30 {
+		t.Fatalf("migrated keepAliveIntervalSec = %d, want 30", got.KeepAliveIntervalSec)
+	}
+
+	got.KeepAliveIntervalSec = 0
+	if err := s.SaveSettings(got); err != nil {
+		t.Fatal(err)
+	}
+	s.MigrateSettingsDefaults()
+	reloaded, err := s.GetSettings()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reloaded.KeepAliveIntervalSec != 0 {
+		t.Fatalf("explicit keepAliveIntervalSec=0 overwritten to %d", reloaded.KeepAliveIntervalSec)
 	}
 }

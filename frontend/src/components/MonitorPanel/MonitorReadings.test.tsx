@@ -26,3 +26,8 @@ it("labels each load window and distinguishes a missing reading from zero", () =
   }
   expect(screen.getByText("4 个逻辑核")).toBeInTheDocument();
 });
+
+it("omits load averages when the operating system does not provide them", () => {
+  const { container } = render(<LoadAverages lang="en" metrics={new types.Metrics({ os: "windows", cpuCount: 8 })} />);
+  expect(container.firstChild).toBeNull();
+});

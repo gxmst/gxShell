@@ -1,6 +1,7 @@
 import type { JsonDocumentMode, JsonFormatResult, JsonValidationResult } from './jsonDocuments';
+import { MAX_SYNC_JSON_CHARS } from './jsonDocumentLimits';
 
-export const MAX_SYNC_JSON_CHARS = 256 * 1024;
+export { MAX_SYNC_JSON_CHARS };
 export type JsonDocumentTask = { action: 'validate' | 'format'; text: string; mode: JsonDocumentMode };
 export type JsonDocumentTaskReply = { result: JsonValidationResult | JsonFormatResult } | { error: string };
 

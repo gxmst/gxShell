@@ -1,6 +1,6 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
-import { ModalShell } from "./ModalShell";
+import { ModalDismissButton, ModalShell } from "./ModalShell";
 
 describe("ModalShell", () => {
   it("focuses the first field, traps Tab, and closes on Escape", async () => {
@@ -90,5 +90,49 @@ describe("ModalShell", () => {
     await waitFor(() => expect(screen.queryByRole("dialog", { name: "Inner" })).not.toBeInTheDocument());
     unmount();
     await waitFor(() => expect(origin).toHaveFocus());
+  });
+
+  it("recovers interactivity when onClose intercepts dismissal during exit animation", async () => {
+    vi.useFakeTimers();
+    const origAnimate = Element.prototype.animate;
+    const origGetAnimations = Element.prototype.getAnimations;
+    Element.prototype.animate = vi.fn() as unknown as typeof Element.prototype.animate;
+    Element.prototype.getAnimations = () => [];
+    const onClose = vi.fn();
+
+    try {
+      render(
+        <ModalShell onClose={onClose} ariaLabel="Guarded">
+          <ModalDismissButton>Cancel</ModalDismissButton>
+        </ModalShell>,
+      );
+
+      const dialog = screen.getByRole("dialog", { name: "Guarded" });
+      fireEvent.keyDown(dialog, { key: "Escape" });
+      expect(dialog).toHaveAttribute("data-closing", "true");
+      expect(onClose).not.toHaveBeenCalled();
+
+      // Exit timer fires, onClose intercepts (modal stays mounted), next frame restores it.
+      act(() => {
+        vi.advanceTimersByTime(150);
+      });
+      expect(onClose).toHaveBeenCalledTimes(1);
+      expect(dialog).not.toHaveAttribute("data-closing");
+
+      // Explicit cancel goes through the same exit and ignores repeated clicks.
+      const cancel = screen.getByRole("button", { name: "Cancel" });
+      fireEvent.click(cancel);
+      fireEvent.click(cancel);
+      expect(dialog).toHaveAttribute("data-closing", "true");
+      expect(onClose).toHaveBeenCalledTimes(1);
+      act(() => {
+        vi.advanceTimersByTime(150);
+      });
+      expect(onClose).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+      Element.prototype.animate = origAnimate;
+      Element.prototype.getAnimations = origGetAnimations;
+    }
   });
 });

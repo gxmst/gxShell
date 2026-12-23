@@ -4,25 +4,13 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"unicode/utf8"
+
+	"gxShell/backend/document"
 )
 
-const documentNotText = "GX_DOCUMENT_NOT_TEXT"
+const documentNotText = document.NotText
 
-// Filenames identify supported document types, not their encoding. Reject
-// binary/legacy-encoded bytes before JSON serialization can replace invalid
-// UTF-8, and repeat this check before saving over an existing document.
-func validateTextDocument(data []byte) error {
-	if !utf8.Valid(data) {
-		return fmt.Errorf("%s: only UTF-8 text can be edited", documentNotText)
-	}
-	for _, b := range data {
-		if b < 0x20 && b != '\t' && b != '\n' && b != '\r' && b != '\f' && b != '\b' && b != 0x1b {
-			return fmt.Errorf("%s: binary content cannot be edited", documentNotText)
-		}
-	}
-	return nil
-}
+func validateTextDocument(data []byte) error { return document.Validate(data) }
 
 func openRegularDocument(root *os.Root, name string) (*os.File, os.FileInfo, error) {
 	before, err := root.Lstat(name)

@@ -6,6 +6,7 @@ import type { SplitPane, Tab } from "../types";
 import { useSessions } from "./useSessions";
 import { useNamedWorkspaces } from "./useNamedWorkspaces";
 import { captureWorkspace, WORKSPACES_KEY } from "../utils/workspaces";
+import { applyBackupWorkspaces } from "../utils/backupWorkspaces";
 
 const bridge = vi.hoisted(() => ({ files: vi.fn(), connect: vi.fn(), events: new Map<string, (...args: any[]) => void>() }));
 vi.mock("../../wailsjs/go/app/App", () => ({ RestoreTextFiles: bridge.files, Connect: bridge.connect, ConnectWithSecrets: bridge.connect, ConnectTerminal: bridge.connect, ConnectQuick: vi.fn(), ConnectLocal: vi.fn(), Disconnect: vi.fn(), ListSessions: vi.fn(async () => []), Reconnect: vi.fn(), ReconnectWithSecrets: vi.fn(), StopMonitor: vi.fn() }));
@@ -26,6 +27,42 @@ describe("workspace restoration lifecycle", () => {
     vi.stubGlobal("localStorage", { getItem: (key: string) => storage.get(key) ?? null, setItem: (key: string, value: string) => storage.set(key, value) });
     bridge.files.mockReset().mockResolvedValue([]);
     bridge.connect.mockReset().mockImplementation(async (id: string) => new types.SessionInfo({ id: `session-${id}`, profileId: id, state: "connected" }));
+  });
+
+  it("protects a pending settings-window import and keeps imported items on the next rename", async () => {
+    const original = captureWorkspace("Existing", [server("a")], profiles, "session-a", null);
+    const imported = captureWorkspace("Imported", [server("b")], profiles, "session-b", null);
+    const previous = JSON.stringify([original]);
+    const next = JSON.stringify([original, imported]);
+    localStorage.setItem(WORKSPACES_KEY, previous);
+    const { result } = renderHook(useHarness);
+    await act(async () => {
+      await applyBackupWorkspaces(previous, next, async () => {
+        expect(() => result.current.manager.remove(original.id)).toThrow();
+        expect(localStorage.getItem(WORKSPACES_KEY)).toBe(next);
+        bridge.events.get("backup:applied")!();
+      });
+    });
+    expect(result.current.manager.workspaces.map(w => w.name)).toEqual(["Existing", "Imported"]);
+    act(() => result.current.manager.rename(original.id, "Renamed"));
+    expect(JSON.parse(localStorage.getItem(WORKSPACES_KEY)!)).toMatchObject([{ name: "Renamed" }, { name: "Imported" }]);
+  });
+
+  it("allows the workbench to rename a workspace after a settings-window import rolls back", async () => {
+    const original = captureWorkspace("Existing", [server("a")], profiles, "session-a", null);
+    const imported = captureWorkspace("Imported", [server("b")], profiles, "session-b", null);
+    const previous = JSON.stringify([original]);
+    localStorage.setItem(WORKSPACES_KEY, previous);
+    const { result } = renderHook(useHarness);
+    await act(async () => {
+      await expect(applyBackupWorkspaces(previous, JSON.stringify([original, imported]), async () => {
+        expect(() => result.current.manager.rename(original.id, "Too early")).toThrow();
+        throw new Error("native commit failed");
+      })).rejects.toThrow("native commit failed");
+    });
+    expect(localStorage.getItem(WORKSPACES_KEY)).toBe(previous);
+    act(() => result.current.manager.rename(original.id, "Renamed"));
+    expect(JSON.parse(localStorage.getItem(WORKSPACES_KEY)!)).toMatchObject([{ id: original.id, name: "Renamed" }]);
   });
 
   it("does not steal focus or reorder tabs after a later user action", async () => {

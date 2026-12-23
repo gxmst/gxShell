@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { types } from "../../wailsjs/go/models";
 import { RestoreTextFiles } from "../../wailsjs/go/app/App";
+import { EventsOn } from "../../wailsjs/runtime/runtime";
 import type { SplitPane } from "../types";
 import type { useSessions } from "./useSessions";
 import { needsSecret } from "../utils/format";
@@ -11,10 +12,22 @@ import { t, type LangKey } from "../i18n";
 
 type SecretPrompt = { profile: types.Profile; submit: (password: string, passphrase: string) => Promise<void>; cancel: () => void };
 
+function readWorkspaces(language: string) {
+  try {
+    const raw = localStorage.getItem(WORKSPACES_KEY);
+    return { items: parseWorkspaces(raw, language || "en"), raw, error: "" };
+  } catch (err) {
+    return { items: [], raw: undefined, error: String(err) };
+  }
+}
+
 export function useNamedWorkspaces(options: { sessions: ReturnType<typeof useSessions>; profiles: types.Profile[]; floating: string[]; split: SplitPane | null; setSplit: (split: SplitPane | null) => void; dock: (ids: string[]) => void; language: string }) {
-  const [initial] = useState(() => { try { return { items: parseWorkspaces(localStorage.getItem(WORKSPACES_KEY), options.language || "en"), error: "" }; } catch (err) { return { items: [], error: String(err) }; } });
-  const [workspaces, setWorkspaces] = useState<NamedWorkspace[]>(initial.items);
-  const saved = useRef(workspaces);
+  const [snapshotState, setSnapshotState] = useState(() => readWorkspaces(options.language));
+  const saved = useRef(snapshotState);
+  const publish = useCallback((next: typeof snapshotState) => {
+    saved.current = next;
+    setSnapshotState(next);
+  }, []);
   const current = useRef(options);
   current.current = options;
   // Workspace operations report both notices and thrown errors to the user, so
@@ -30,6 +43,11 @@ export function useNamedWorkspaces(options: { sessions: ReturnType<typeof useSes
   const operation = useRef(0);
   const running = useRef(false);
   const importing = useRef(false);
+  // A storage event also fires for a temporary reservation that may roll back.
+  // Only the native commit event makes another window's import authoritative.
+  useEffect(() => EventsOn("backup:applied", () => {
+    if (!importing.current) publish(readWorkspaces(current.current.language));
+  }), [publish]);
   useEffect(() => () => { operation.current++; pendingSecret.current?.(null); }, []);
   useEffect(() => {
     if (!pending || pending.token !== operation.current) return;
@@ -49,37 +67,40 @@ export function useNamedWorkspaces(options: { sessions: ReturnType<typeof useSes
 
   const persist = useCallback((next: NamedWorkspace[]) => {
     if (importing.current) throw new Error(tr("workspacesImportInProgress"));
-    localStorage.setItem(WORKSPACES_KEY, JSON.stringify(next));
-    saved.current = next;
-    setWorkspaces(next);
-  }, [tr]);
+    // A second renderer can reserve storage before the commit event arrives.
+    if (localStorage.getItem(WORKSPACES_KEY) !== saved.current.raw) throw new Error(tr("workspacesImportInProgress"));
+    const raw = JSON.stringify(next);
+    localStorage.setItem(WORKSPACES_KEY, raw);
+    publish({ items: next, raw, error: "" });
+  }, [publish, tr]);
   const restoreBackup = useCallback(async (previous: string | null, next: string, apply: () => Promise<void>) => {
     if (running.current || importing.current) throw new Error(tr("workspacesBusy"));
     importing.current = true;
     setBusy(true);
     try {
       const parsed = await applyBackupWorkspaces(previous, next, apply, current.current.language || "en");
-      saved.current = parsed;
-      setWorkspaces(parsed);
+      publish({ items: parsed, raw: next, error: "" });
     } finally {
       importing.current = false;
       setBusy(false);
     }
-  }, [tr]);
+  }, [publish, tr]);
   const snapshot = useCallback((name: string, id?: string) => {
     const o = current.current;
-    if (!id && saved.current.length >= 30) throw new Error(tr("workspacesLimit", { count: "30" }));
-    if (saved.current.some((w) => w.id !== id && w.name.toLowerCase() === name.trim().toLowerCase())) throw new Error(tr("workspacesNameExists"));
+    const items = saved.current.items;
+    if (!id && items.length >= 30) throw new Error(tr("workspacesLimit", { count: "30" }));
+    if (items.some((w) => w.id !== id && w.name.toLowerCase() === name.trim().toLowerCase())) throw new Error(tr("workspacesNameExists"));
     const captured = captureWorkspace(name, o.sessions.tabs.filter((tab) => !o.floating.includes(tab.id)), o.profiles, o.sessions.activeTab, o.split, o.language || "en");
     if (id) captured.id = id;
-    persist([...saved.current.filter((w) => w.id !== id), captured]);
+    persist([...items.filter((w) => w.id !== id), captured]);
   }, [persist, tr]);
   const rename = useCallback((id: string, name: string) => {
     if (!name.trim() || name.trim().length > 64) throw new Error(tr("workspacesNameLength"));
-    if (saved.current.some((w) => w.id !== id && w.name.toLowerCase() === name.trim().toLowerCase())) throw new Error(tr("workspacesNameExists"));
-    persist(saved.current.map((w) => w.id === id ? { ...w, name: name.trim(), updatedAt: Date.now() } : w));
+    const items = saved.current.items;
+    if (items.some((w) => w.id !== id && w.name.toLowerCase() === name.trim().toLowerCase())) throw new Error(tr("workspacesNameExists"));
+    persist(items.map((w) => w.id === id ? { ...w, name: name.trim(), updatedAt: Date.now() } : w));
   }, [persist, tr]);
-  const remove = useCallback((id: string) => persist(saved.current.filter((w) => w.id !== id)), [persist]);
+  const remove = useCallback((id: string) => persist(saved.current.items.filter((w) => w.id !== id)), [persist]);
 
   const cancel = useCallback(() => {
     operation.current++;
@@ -137,5 +158,5 @@ export function useNamedWorkspaces(options: { sessions: ReturnType<typeof useSes
     }
   }, [tr]);
 
-  return { workspaces, snapshot, rename, remove, restoreBackup, open, cancel, busy, progress, secretPrompt, storageError: initial.error };
+  return { workspaces: snapshotState.items, snapshot, rename, remove, restoreBackup, open, cancel, busy, progress, secretPrompt, storageError: snapshotState.error };
 }

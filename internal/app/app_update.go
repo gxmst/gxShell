@@ -78,6 +78,8 @@ func (a *App) checkForUpdate(ctx context.Context, manual bool) version.CheckResu
 // re-derives the AI configuration and restarts the monitor pollers, which is a
 // lot of unrelated machinery to set in motion for a "don't remind me" click.
 func (a *App) SkipUpdateVersion(v string) error {
+	a.settingsMu.Lock()
+	defer a.settingsMu.Unlock()
 	settings, err := a.store.GetSettings()
 	if err != nil {
 		return err

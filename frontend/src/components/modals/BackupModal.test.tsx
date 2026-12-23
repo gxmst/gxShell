@@ -1,9 +1,25 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { DiscardBackupPreview, ExportBackup, PreviewBackup } from "../../../wailsjs/go/app/App";
+import {
+  DiscardBackupPreview,
+  ExportBackup,
+  ExportBackupTo1Password,
+  GetOnePasswordStatus,
+  ListOnePasswordBackups,
+  PreviewBackup,
+  PreviewBackupFrom1Password,
+} from "../../../wailsjs/go/app/App";
 import { BackupModal } from "./BackupModal";
 
-vi.mock("../../../wailsjs/go/app/App", () => ({ ExportBackup: vi.fn(), PreviewBackup: vi.fn(), DiscardBackupPreview: vi.fn() }));
+vi.mock("../../../wailsjs/go/app/App", () => ({
+  ExportBackup: vi.fn(),
+  PreviewBackup: vi.fn(),
+  DiscardBackupPreview: vi.fn(),
+  GetOnePasswordStatus: vi.fn(),
+  ListOnePasswordBackups: vi.fn(),
+  ExportBackupTo1Password: vi.fn(),
+  PreviewBackupFrom1Password: vi.fn(),
+}));
 
 const preview = {
   token: "preview-token", createdAt: "2026-09-10T00:00:00Z", profiles: 1, commands: 2, workspacesAdded: 1,
@@ -132,5 +148,73 @@ describe("encrypted backup dialog", () => {
     expect(screen.getByLabelText("Backup passphrase")).toHaveValue("");
     expect(view.onImported).not.toHaveBeenCalled();
     expect(DiscardBackupPreview).toHaveBeenCalledWith("preview-token");
+  });
+
+  it("does not invoke 1Password CLI on default local file mount", () => {
+    setup("export");
+    expect(GetOnePasswordStatus).not.toHaveBeenCalled();
+  });
+
+  it("shows guidance and disables export when 1Password CLI is unavailable", async () => {
+    vi.mocked(GetOnePasswordStatus).mockResolvedValue({ available: false, signedIn: false, error: "not found" });
+    setup("export");
+    fireEvent.click(screen.getByRole("tab", { name: "1Password" }));
+    expect(await screen.findByText("1Password CLI (op) was not found")).toBeInTheDocument();
+    expect(screen.getByText("winget install AgileBits.1Password.CLI")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Save to 1Password" })).toBeDisabled();
+    expect(ExportBackupTo1Password).not.toHaveBeenCalled();
+  });
+
+  it("exports an encrypted backup to the chosen 1Password vault and title", async () => {
+    vi.mocked(GetOnePasswordStatus).mockResolvedValue({
+      available: true,
+      version: "2.31.1",
+      signedIn: true,
+      account: "ops@example.test",
+      vaults: [{ id: "v1", name: "OpsVault" }, { id: "v2", name: "Personal" }],
+    });
+    vi.mocked(ExportBackupTo1Password).mockResolvedValue({ path: "1Password · Personal / My Servers", warnings: [] });
+    const view = setup("export");
+    fireEvent.click(screen.getByRole("tab", { name: "1Password" }));
+    await screen.findByText(/Connected to 1Password/);
+    fireEvent.change(screen.getByLabelText("Vault"), { target: { value: "Personal" } });
+    fireEvent.change(screen.getByLabelText("Backup document title"), { target: { value: "My Servers" } });
+    fireEvent.change(screen.getByLabelText("Backup passphrase"), { target: { value: "test passphrase" } });
+    fireEvent.change(screen.getByLabelText("Confirm passphrase"), { target: { value: "test passphrase" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save to 1Password" }));
+    await waitFor(() => expect(ExportBackupTo1Password).toHaveBeenCalledWith(
+      "test passphrase",
+      "[]",
+      false,
+      false,
+      "Personal",
+      "My Servers",
+    ));
+    expect(view.onExported).toHaveBeenCalledWith("1Password · Personal / My Servers");
+    expect(view.onClose).toHaveBeenCalledOnce();
+  });
+
+  it("lists, previews, and applies a backup restored from 1Password", async () => {
+    vi.mocked(GetOnePasswordStatus).mockResolvedValue({
+      available: true,
+      version: "2.31.1",
+      signedIn: true,
+      vaults: [{ id: "v1", name: "OpsVault" }],
+    });
+    vi.mocked(ListOnePasswordBackups).mockResolvedValue([
+      { id: "doc-1", title: "gxShell Backup", vaultId: "v1", vaultName: "OpsVault", updatedAt: "2026-12-19T10:00:00Z" },
+    ]);
+    vi.mocked(PreviewBackupFrom1Password).mockResolvedValue(JSON.stringify(preview));
+    const view = setup("import");
+    fireEvent.click(screen.getByRole("tab", { name: "1Password" }));
+    await screen.findByRole("option", { name: /gxShell Backup/ });
+    expect(ListOnePasswordBackups).toHaveBeenCalledWith("OpsVault");
+    fireEvent.change(screen.getByLabelText("Backup passphrase"), { target: { value: "test passphrase" } });
+    fireEvent.click(screen.getByRole("button", { name: "Download and preview" }));
+    await screen.findByText("Server · Existing");
+    expect(PreviewBackupFrom1Password).toHaveBeenCalledWith("test passphrase", "[]", "keep", true, "OpsVault", "doc-1");
+    fireEvent.click(screen.getByRole("button", { name: "Apply backup" }));
+    await waitFor(() => expect(view.onImported).toHaveBeenCalledOnce());
+    expect(view.onApply).toHaveBeenCalledWith("preview-token", null, "[]");
   });
 });

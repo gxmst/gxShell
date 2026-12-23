@@ -5,6 +5,7 @@ import (
 	"strings"
 	"time"
 
+	sshmanager "gxShell/backend/ssh"
 	"gxShell/backend/types"
 
 	runtime "gxShell/internal/desktop"
@@ -20,6 +21,7 @@ type terminalAutomationEnvelope struct {
 	SessionID  string
 	RuntimeID  string
 	Generation uint64
+	Command    string
 	CreatedAt  time.Time
 }
 
@@ -147,7 +149,7 @@ func (a *App) beginTerminalAutomationDetails(sessionID, source, tool, command, r
 	activityID := types.NewID(source)
 	runtimeID, generation, _ := a.resolveTerminalAutomationRuntime(sessionID)
 	a.rememberTerminalAutomationEnvelope(activityID, terminalAutomationEnvelope{
-		SessionID: sessionID, RuntimeID: runtimeID, Generation: generation,
+		SessionID: sessionID, RuntimeID: runtimeID, Generation: generation, Command: command,
 	})
 	a.emitTerminalAutomation(terminalAutomationEvent{
 		SessionID:     sessionID,
@@ -166,28 +168,31 @@ func (a *App) beginTerminalAutomationDetails(sessionID, source, tool, command, r
 	return activityID
 }
 
-func (a *App) finishTerminalAutomation(sessionID, activityID, source, tool, output, errorText string, exitCode int, duration time.Duration, truncated bool) {
+func (a *App) finishTerminalAutomation(sessionID, activityID, source, tool, output, errorText string, result sshmanager.CommandExecutionResult) {
 	output, echoTruncated := limitTerminalAutomationOutput(output)
-	phase := "completed"
-	if errorText != "" || exitCode != 0 {
-		phase = "failed"
+	phase, outcome := "completed", "success"
+	switch {
+	case errorText != "" || result.ExitCode != 0 || result.TimedOut:
+		phase, outcome = "failed", "failed"
+	case !result.RemoteExitObserved:
+		phase, outcome = "unverified", "verification_failed"
 	}
 	runtimeID := ""
 	var generation uint64
-	// Pin only when the begin-time envelope is still there. If it was dropped by
-	// the size cap or the TTL, we know nothing about the original transport, so
-	// a best-effort resolve is strictly better than emitting an event with no
-	// runtime identity at all — an unfenceable event is worse than one fenced
-	// against a possibly newer generation.
+	auditTarget := tool
 	pinned := false
 	if envelope, ok := a.takeTerminalAutomationEnvelope(activityID); ok {
 		if envelope.SessionID != "" {
 			sessionID = envelope.SessionID
 		}
+		if strings.TrimSpace(envelope.Command) != "" {
+			auditTarget = envelope.Command
+		}
 		runtimeID = envelope.RuntimeID
 		generation = envelope.Generation
 		pinned = true
 	}
+	a.recordAuditEntry(source, tool, auditTarget, sessionID, outcome, "", result.Duration.Milliseconds(), errorText, "")
 	a.emitTerminalAutomation(terminalAutomationEvent{
 		SessionID:     sessionID,
 		RuntimeID:     runtimeID,
@@ -198,9 +203,9 @@ func (a *App) finishTerminalAutomation(sessionID, activityID, source, tool, outp
 		Tool:          tool,
 		Output:        output,
 		Error:         errorText,
-		ExitCode:      exitCode,
-		DurationMs:    duration.Milliseconds(),
-		Truncated:     truncated || echoTruncated,
+		ExitCode:      result.ExitCode,
+		DurationMs:    result.Duration.Milliseconds(),
+		Truncated:     result.Truncated || echoTruncated,
 		runtimePinned: pinned,
 	})
 }

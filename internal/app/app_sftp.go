@@ -17,8 +17,16 @@ func (a *App) GetTransferSnapshot() sftpmanager.TransferSnapshot {
 	return a.sftp.TransferSnapshot()
 }
 
+func (a *App) SetTransferSpeedLimit(bytesPerSecond int64) error {
+	return a.sftp.SetTransferSpeedLimit(bytesPerSecond)
+}
+
 func (a *App) ClearTransferHistory(sessionID string) {
 	a.sftp.ClearTransferHistory(sessionID)
+}
+
+func (a *App) ClearTransferHistoryIfCurrent(sessionID, runtimeID string, revisions []uint64) bool {
+	return a.sftp.ClearTransferHistoryIfCurrent(sessionID, runtimeID, revisions)
 }
 
 // ListRemoteDir lists files in a remote directory via SFTP.
@@ -74,34 +82,7 @@ func (a *App) ReadRemoteTextFile(sessionID, remotePath string) (types.DocumentCo
 // silently discard that work. An empty expectedVersion writes unconditionally,
 // which is what the overwrite branch of the conflict dialog sends.
 func (a *App) WriteRemoteTextFile(sessionID, remotePath, content, expectedVersion string) (types.DocumentSaveResult, error) {
-	remotePath = cleanRemoteMarkdownPath(remotePath)
-	if !isRemoteSupportedTextPath(remotePath) {
-		return types.DocumentSaveResult{}, fmt.Errorf("remote file is not a supported text file")
-	}
-	if len(content) > maxTextFileSize {
-		return types.DocumentSaveResult{}, fmt.Errorf("content too large (max %d MiB)", maxTextFileSize/(1024*1024))
-	}
-	if err := validateTextDocument([]byte(content)); err != nil {
-		return types.DocumentSaveResult{}, err
-	}
-	// Compare and write as one operation across workbench and native editors.
-	a.documentSaveMu.Lock()
-	defer a.documentSaveMu.Unlock()
-	current, err := a.sftp.ReadRemoteFile(sessionID, remotePath, maxTextFileSize)
-	if err != nil {
-		return types.DocumentSaveResult{}, err
-	}
-	if err := validateTextDocument(current); err != nil {
-		return types.DocumentSaveResult{}, err
-	}
-	currentVersion := documentVersion(current)
-	if documentSaveConflict(expectedVersion, currentVersion) {
-		return types.DocumentSaveResult{Conflict: true, Version: currentVersion}, nil
-	}
-	if err := a.sftp.WriteRemoteFile(sessionID, remotePath, []byte(content)); err != nil {
-		return types.DocumentSaveResult{}, err
-	}
-	return types.DocumentSaveResult{Saved: true, Version: documentVersion([]byte(content))}, nil
+	return a.WriteRemoteTextFileWithBackup(sessionID, remotePath, content, expectedVersion, false)
 }
 
 // ListRemoteTextFilesInDir lists supported document siblings for a remote

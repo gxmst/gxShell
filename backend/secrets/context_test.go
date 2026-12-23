@@ -231,3 +231,151 @@ func TestProtectContextCommonCredentialFieldsKeepWorkingDirectory(t *testing.T) 
 		}
 	}
 }
+
+func TestProtectContextAcceptsCredentialLikeKey(t *testing.T) {
+	stableValue := strings.Repeat("A1_", 8)
+	captured := ""
+	output := ProtectContext("key="+stableValue, nil, func(_ string, raw string) (string, error) {
+		captured = raw
+		return "secret://test-key", nil
+	})
+	if captured != stableValue || !strings.Contains(output, "secret://test-key") {
+		t.Fatalf("credential-like key was not captured: value=%q output=%s", captured, output)
+	}
+	if got := ProtectContext("key=ordinary-value", nil, nil); got != "key=ordinary-value" {
+		t.Fatalf("ordinary key was changed: %s", got)
+	}
+}
+
+func TestProtectContextKeepsOperationalContext(t *testing.T) {
+	for _, input := range []string{
+		"UI_PASSWORD= UI_ADDR=127.0.0.1:39117 ./syncer",
+		"DB_PASSWORD=\nDB_HOST=localhost",
+		"--password= --listen=:8080",
+		"level=debug message=\"unfinished line",
+		"PWD=/srv/app\nOLDPWD=/root\nPRIVATE_KEY=~/.ssh/id_ed25519",
+		"token_count=2048 token_file=/tmp/auth secret_path=C:\\keys\\key",
+		"access_token = get_access_token_v2\nsecret: env.SECRET_V2",
+		"api_key = getAPIKey()\npassword=$DB_PASSWORD\ntoken=${ACCESS_TOKEN}",
+		"internal/auth/token.go:L643-669\njsonwebtoken=9.2.0-beta1",
+		"token=1e-8*435M\naccess_token_expires_at=2026-08-30T11:44:31Z",
+		"token 是 expired，密码是什么？RSA 密钥为 2048 位",
+		"key=human-readable-description auth=kerberos",
+		"token := getAccessToken()\npassword == input\napi_key = os.Getenv(\"KEY\")",
+		"password=\"{{ .Values.rootPassword }}\" token={{ .Token }}",
+		"credential=$CREDENTIAL\nsecret=$ENV_SECRET",
+		"token: secret://sk-" + strings.Repeat("x", 24),
+		"token: secret://dev-sk-" + strings.Repeat("x", 24),
+		"mysql -P3306 -p dbname ; ssh -p2222 example.test",
+		"{\"authorization\":\"Bearer $API_KEY\",\"token\":\"$TOKEN\"}",
+		"UI_PASSWORD= UI_TOKEN= UI_KEY=",
+	} {
+		known := map[string]string{}
+		got := ProtectContext(input, known, func(label, value string) (string, error) {
+			t.Errorf("%q incorrectly captured as a credential in %q", label, input)
+			return "secret://unexpected", nil
+		})
+		if got != input || len(known) != 0 {
+			t.Errorf("unrelated data changed: %q -> %q", input, got)
+		}
+	}
+}
+
+func TestProtectContextProtectsOnlyTheCredential(t *testing.T) {
+	for _, test := range []struct{ prefix, value, suffix string }{
+		{"DB_PASS=", "four", " HOST=localhost"},
+		{"password=", "MySecretPass1", ""},
+		{"password=", "pass_word_42", ""},
+		{"password=", "12345e67", ""},
+		{"password=", "1.2.3", ""},
+		{"password=", "private", ""},
+		{"password=", "pass", ""},
+		{"UI_PASSWORD= UI_TOKEN=", "opaque_token_123", " HOME=/root"},
+		{"status: command=\"PASSWORD=", "nested-sample", "\""},
+		{"--password '", "phrase with spaces", "' --dry-run"},
+		{"mysql -u root -p'", "phrase with spaces", "' db"},
+		{"password := \"", "demo-secret", "\""},
+		{"token = ", "encoded444=", ""},
+		{"secret=", "fresh/3+56", ""},
+		{"DB_PASSWORD=", "$(cat)-literal", ""},
+		{"Authorization: Bearer ", "myToken123", "\nAccept: application/json"},
+		{"Proxy-Authorization: Basic ", base64.StdEncoding.EncodeToString([]byte("example:fixture")), ""},
+		{"redis://:", "redis-sample", "@localhost/0"},
+		{"url=https://example.test/path?token=", "query-sample", "&limit=10"},
+		{"服务器密码是 ", "Test9ab", "，请保管好。"},
+		{"访问令牌：", "zh-sample-4", "。"},
+		{"export API_KEY = ", base64.StdEncoding.EncodeToString([]byte("local-fixture")), ""},
+	} {
+		t.Run(test.prefix+test.value, func(t *testing.T) {
+			const ref = "secret://example"
+			known := map[string]string{}
+			calls := 0
+			capture := func(label, value string) (string, error) {
+				calls++
+				if value != test.value {
+					t.Errorf("captured wrong value for %q: %q", label, value)
+				}
+				return ref, nil
+			}
+			got := ProtectContext(test.prefix+test.value+test.suffix, known, capture)
+			want := test.prefix + ref + test.suffix
+			if got != want || calls != 1 {
+				t.Fatalf("got %q (%d captures), want %q", got, calls, want)
+			}
+			if next := ProtectContext(got, known, capture); next != got || calls != 1 {
+				t.Fatalf("second pass changed reference: %q, %d captures", next, calls)
+			}
+		})
+	}
+}
+
+func TestProtectContextKnownValuesRespectShortWordAndReferenceBoundaries(t *testing.T) {
+	known := map[string]string{"a": "secret://a", "pass": "secret://pass", "123": "secret://code", "redacted": "secret://mask"}
+	input := "password=pass status=passed data=a id=1234 (123) secret://a <redacted>"
+	want := "password=secret://pass status=passed data=secret://a id=1234 (secret://code) secret://a <redacted>"
+	if got := ProtectContext(input, known, nil); got != want {
+		t.Fatalf("a short secret damaged operational context: %s", got)
+	}
+}
+
+func TestProtectContextJSONExplicitCredentialsAndReferences(t *testing.T) {
+	input := "{\"authorization\":\"Bearer myToken123\",\"password\":\"user_password_123\",\"密码\":\"demo123\",\"token_count\":42}"
+	known := map[string]string{}
+	output := ProtectContext(input, known, func(label, value string) (string, error) {
+		return fmt.Sprintf("secret://test-%d", len(known)), nil
+	})
+	var got map[string]any
+	if err := json.Unmarshal([]byte(output), &got); err != nil {
+		t.Fatal(err)
+	}
+	if len(known) != 3 || got["authorization"] != "Bearer "+known["myToken123"] || got["password"] != known["user_password_123"] || got["密码"] != known["demo123"] || got["token_count"] != float64(42) {
+		t.Fatalf("structured credentials changed shape: %s", output)
+	}
+}
+
+func TestProtectContextKeepsFormattingOfUnchangedJSON(t *testing.T) {
+	input := " {\n  \"token_count\" : 512, \"auth\": \"kerberos\", \"key\": \"name\", \"url\": \"https://example.test\"\n }\n"
+	if got := ProtectContext(input, nil, nil); got != input {
+		t.Fatalf("changed layout of an ordinary document: %q", got)
+	}
+	duplicate := `{"message":"password=` + strings.Repeat("sample", 2) + `","message":"ok"}`
+	if got := ProtectContext(duplicate, nil, nil); strings.Contains(got, "sample") || !json.Valid([]byte(got)) {
+		t.Fatalf("duplicate field leaked or corrupted JSON: %s", got)
+	}
+}
+
+func TestProtectContextNeverStoresPartialValues(t *testing.T) {
+	for _, input := range []string{
+		`password="incomplete-sample\`,
+		`password="incomplete-sample\"`,
+		`{"private_key":"-----BEGIN PRIVATE KEY-----\nincomplete-sample"}`,
+	} {
+		got := ProtectContext(input, nil, func(label, value string) (string, error) {
+			t.Fatal("stored an incomplete credential")
+			return "", nil
+		})
+		if strings.Contains(got, "sample") || !strings.Contains(got, "redacted") {
+			t.Fatalf("partial credential exposed: %q", got)
+		}
+	}
+}

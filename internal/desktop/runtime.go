@@ -121,6 +121,15 @@ func OpenFileDialog(ctx context.Context, o OpenDialogOptions) (string, error) {
 		Window: w, CanChooseFiles: true, Title: o.Title, Directory: o.DefaultDirectory, Filters: o.Filters, ShowHiddenFiles: o.ShowHiddenFiles,
 	}).PromptForSingleSelection()
 }
+func OpenDirectoryDialog(ctx context.Context, o OpenDialogOptions) (string, error) {
+	w := MainWindow(ctx)
+	if w == nil {
+		return "", errNoWindow
+	}
+	return application.Get().Dialog.OpenFileWithOptions(&application.OpenFileDialogOptions{
+		Window: w, CanChooseDirectories: true, CanChooseFiles: false, Title: o.Title, Directory: o.DefaultDirectory, ShowHiddenFiles: o.ShowHiddenFiles,
+	}).PromptForSingleSelection()
+}
 func SaveFileDialog(ctx context.Context, o SaveDialogOptions) (string, error) {
 	w := MainWindow(ctx)
 	if w == nil {

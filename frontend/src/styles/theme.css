@@ -1,26 +1,30 @@
+:root,
 .app-shell {
-  /* Default dark — neutral slate workbench: flat surfaces that step up clearly,
-     one restrained azure accent, no neon. Tuned to read like a mature desktop
-     tool (VS Code Dark Modern / Zed / Linear) rather than an AI demo. */
-  --bg: #0e1217;
-  --rail-bg: #10141b;
-  --panel: #151a21;
-  --panel-soft: #1a212a;
-  --panel-raised: #212a35;
+  /* Default dark — Linear/Raycast-grade obsidian carbon workbench with whisper
+     neutral hairlines, top specular highlights, and rich contrast for accents. */
+  --bg: #090a0d;
+  --rail-bg: #0c0e12;
+  --panel: #101217;
+  --panel-soft: #151820;
+  --panel-raised: #1a1e27;
   --bg-secondary: var(--panel-soft);
-  --terminal: #0b0e13;
-  --terminal-top: #12161d;
-  --border: rgba(146, 164, 188, .14);
-  --border-strong: rgba(146, 164, 188, .26);
-  --text: #e6e9ef;
-  --muted: #9aa4b2;
-  --muted-2: #6b7480;
-  --accent: #4d90d6;
-  --accent-soft: rgba(77, 144, 214, .12);
-  --ok: #3fb984;
-  --warn: #d9a441;
-  --bad: #e5687a;
+  --terminal: #07080b;
+  --terminal-bg: var(--terminal);
+  --xterm-canvas: var(--terminal);
+  --surface-canvas: var(--terminal);
+  --terminal-top: #0e1015;
+  --border: rgba(255, 255, 255, .075);
+  --border-strong: rgba(255, 255, 255, .145);
+  --text: #edf0f6;
+  --muted: #8b93a3;
+  --muted-2: #5a6272;
+  --accent: #60a5fa;
+  --accent-soft: rgba(96, 165, 250, .13);
+  --ok: #34d399;
+  --warn: #f2b84b;
+  --bad: #f87171;
   --error: var(--bad);
+  --danger: var(--bad);
 
   /* Radius scale — components pick a step instead of inventing values. */
   --radius-xs: 5px;
@@ -39,15 +43,13 @@
   --space-6: 24px;
 
   /* Type scale. */
-  --text-xs: 10px;
-  --text-sm: 11px;
+  --text-xs: 10.5px;
+  --text-sm: 11.5px;
   --text-md: 12.5px;
   --text-base: 13px;
   --text-lg: 15px;
 
-  /* Layout proportions. The activity rail is fixed chrome, so it is added to
-     the panel rather than taken out of it: only --sidebar-panel-width is tuned
-     (App clamps it to the viewport) and the total follows. */
+  /* Layout proportions. */
   --rail-width: 48px;
   --sidebar-panel-width: 328px;
   --sidebar-width: calc(var(--sidebar-panel-width) + var(--rail-width) + 1px);
@@ -59,172 +61,201 @@
   --ease: cubic-bezier(0.4, 0, 0.2, 1);
   --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
   --ease-in: cubic-bezier(0.4, 0, 1, 1);
-  /* Kept as an alias so existing references stay valid, but the overshoot is
-     removed — production tools don't bounce. Now a plain ease-out. */
-  --ease-spring: cubic-bezier(0.16, 1, 0.3, 1);
-  --dur-fast: 100ms;
-  --dur: 150ms;
+  --ease-snappy: cubic-bezier(0.2, 0.8, 0.2, 1);
+  --ease-spring: cubic-bezier(0.34, 1.38, 0.64, 1);
+  --dur-press: 85ms;
+  --dur-fast: 105ms;
+  --dur-exit: 115ms;
+  --dur: 155ms;
   --dur-slow: 220ms;
   --dur-panel: 180ms;
+  --click-sheen-color: color-mix(in srgb, var(--accent) 28%, rgba(255, 255, 255, 0.22));
 
   /* Typography. */
   --font-ui: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   --font-mono: "Cascadia Code", "JetBrains Mono", "Fira Code", Consolas, ui-monospace, "SF Mono", monospace;
   --mono: var(--font-mono);
 
-  /* Elevation: a close contact shadow defines the edge; the softer downward
-     shadow establishes height. Each theme supplies its own neutral shadow. */
-  --shadow-color: rgba(0, 3, 8, 0.55);
-  --shadow-sm: 0 1px 2px color-mix(in srgb, var(--shadow-color) 48%, transparent), 0 3px 8px color-mix(in srgb, var(--shadow-color) 22%, transparent);
-  --shadow-md: 0 1px 3px color-mix(in srgb, var(--shadow-color) 48%, transparent), 0 6px 16px -4px color-mix(in srgb, var(--shadow-color) 48%, transparent);
-  --shadow-lg: 0 2px 6px color-mix(in srgb, var(--shadow-color) 55%, transparent), 0 16px 40px -8px color-mix(in srgb, var(--shadow-color) 75%, transparent);
-  /* Formerly a glow; now just a hairline border + normal elevation so raised
-     surfaces read as edges, not light sources. */
+  /* Elevation. */
+  --shadow-color: rgba(0, 0, 0, 0.65);
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.42), 0 4px 12px rgba(0, 0, 0, 0.24), inset 0 1px 0 rgba(255, 255, 255, 0.05);
+  --shadow-md: 0 2px 6px rgba(0, 0, 0, 0.48), 0 12px 28px -6px rgba(0, 0, 0, 0.52), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  --shadow-lg: 0 4px 12px rgba(0, 0, 0, 0.56), 0 22px 48px -10px rgba(0, 0, 0, 0.72), inset 0 1px 0 rgba(255, 255, 255, 0.07);
   --shadow-glow: 0 0 0 1px var(--border-strong), var(--shadow-lg);
 
-  /* Signal / focus. The old accent "glow ring" was the biggest GPT tell —
-     every active tab, selected row, hovered button and card wore the same blue
-     halo. It's retired to `none`: each element now signals state with its own
-     real indicator (underline bar, left bar, background fill, border) instead
-     of a shared ring. Kept as aliases so the 7 call sites stay valid.
-     The keyboard focus ring (--ring) is a separate a11y affordance and stays. */
+  /* Signal / focus. */
   --glow-accent: none;
   --glow-ok: none;
-  --ring: 0 0 0 2px color-mix(in srgb, var(--accent) 42%, transparent);
-  --ring-soft: 0 0 0 3px color-mix(in srgb, var(--accent) 14%, transparent);
+  --ring: 0 0 0 2px color-mix(in srgb, var(--accent) 44%, transparent);
+  --ring-soft: 0 0 0 3px color-mix(in srgb, var(--accent) 16%, transparent);
 
-  --accent-contrast: #041018;
-  --bg-hover: color-mix(in srgb, var(--panel-raised) 72%, transparent);
-  --surface: color-mix(in srgb, var(--panel-raised) 56%, transparent);
-  --surface-strong: color-mix(in srgb, var(--panel-raised) 82%, transparent);
-  --hairline: inset 0 1px 0 color-mix(in srgb, var(--text) 6%, transparent);
+  --accent-contrast: #04101c;
+  --bg-hover: color-mix(in srgb, var(--panel-raised) 78%, transparent);
+  --hover: var(--bg-hover);
+  --input-bg: color-mix(in srgb, var(--terminal) 36%, var(--panel-raised));
+  --surface: color-mix(in srgb, var(--panel-raised) 62%, transparent);
+  --surface-strong: color-mix(in srgb, var(--panel-raised) 86%, transparent);
+  --hairline: inset 0 1px 0 color-mix(in srgb, var(--text) 7%, transparent);
 
-  /* Scrollbar tokens (overridden lightly by light themes). */
+  /* Scrollbar tokens. */
   --scrollbar-size: 6px;
   --scrollbar-thumb: color-mix(in srgb, var(--muted) 48%, transparent);
   --scrollbar-thumb-strong: color-mix(in srgb, var(--accent) 58%, var(--muted));
 
   /* Code + syntax. */
-  --code-bg: color-mix(in srgb, var(--terminal) 78%, black);
+  --code-bg: color-mix(in srgb, var(--terminal) 84%, var(--bg));
   --code-fg: var(--text);
   --code-border: var(--border);
   --code-keyword: #7dd3fc;
   --code-string: #86efac;
   --code-number: #fcd34d;
   --code-title: #fdba74;
+  --code-variable: #c4b5fd;
   --code-comment: var(--muted);
+}
 
+.app-shell {
   height: 100vh;
   overflow: hidden;
-  /* Flat background. No accent light-bleed — a tool window is a flat surface. */
   background: var(--bg);
   color: var(--text);
   font-family: var(--font-ui);
 }
 
-/* Sakura Mist — elegant morning rose / sakura light theme */
+/* Sakura Mist — refined morning rose light theme */
+:root[data-theme="Sakura Mist"],
 .app-shell[data-theme="Sakura Mist"] {
-  --bg: #faf0f4;
-  --rail-bg: #f1e3ea;
-  --panel: #f7f1f4;
-  --panel-soft: #eee4ea;
+  --bg: #f4e5ec;
+  --rail-bg: #ead4df;
+  --panel: #f7ecf1;
+  --panel-soft: #eddbe4;
   --panel-raised: #ffffff;
-  --bg-secondary: #f6e6ee;
-  --terminal: #fdf7fa;
-  --terminal-top: #f8ecf3;
-  --border: rgba(190, 110, 155, .20);
-  --border-strong: rgba(190, 110, 155, .34);
-  --text: #3b2533;
-  --muted: #7d5a71;
-  --muted-2: #a27e96;
-  --accent: #ad426b;
-  --accent-soft: rgba(212, 77, 125, .12);
+  --bg-secondary: #f1dfe8;
+  --terminal: #fdf8fa;
+  --terminal-bg: var(--terminal);
+  --terminal-top: #f2e2ea;
+  --border: rgba(176, 92, 138, .22);
+  --border-strong: rgba(176, 92, 138, .36);
+  --text: #351f2d;
+  --muted: #725067;
+  --muted-2: #98738b;
+  --accent: #b83c6b;
+  --accent-soft: rgba(184, 60, 107, .12);
   --ok: #15803d;
-  --warn: #c2870c;
+  --warn: #b87b08;
   --bad: #dc2626;
   --error: var(--bad);
-  --shadow-color: rgba(60, 25, 45, 0.16);
+  --danger: var(--bad);
+  --shadow-color: rgba(68, 26, 49, 0.16);
+  --shadow-sm: 0 1px 2px rgba(68, 26, 49, .07), 0 2px 5px rgba(68, 26, 49, .06);
+  --shadow-md: 0 2px 4px rgba(68, 26, 49, .07), 0 8px 18px -4px rgba(68, 26, 49, .10);
   --accent-contrast: #ffffff;
-  --scrollbar-thumb: color-mix(in srgb, var(--accent) 28%, transparent);
-  --scrollbar-thumb-strong: color-mix(in srgb, var(--accent) 55%, transparent);
-  --code-bg: #fbf0f6;
-  --code-border: rgba(190, 110, 155, .25);
+  --bg-hover: color-mix(in srgb, var(--accent) 7%, var(--panel-raised));
+  --hover: var(--bg-hover);
+  --input-bg: #ffffff;
+  --scrollbar-thumb: color-mix(in srgb, var(--accent) 30%, transparent);
+  --scrollbar-thumb-strong: color-mix(in srgb, var(--accent) 56%, transparent);
+  --code-bg: #f9edf3;
+  --code-border: rgba(176, 92, 138, .26);
   --code-keyword: #9333ea;
   --code-string: #15803d;
   --code-number: #b45309;
-  --code-title: #d44d7d;
-  --code-comment: #a27e96;
+  --code-title: #be2b63;
+  --code-variable: #7c3aed;
+  --code-comment: #8f6a82;
+  --click-sheen-color: color-mix(in srgb, var(--accent) 20%, transparent);
 }
 
-/* Matcha Green — fresh forest mint / matcha light theme */
+/* Matcha Green — fresh forest mint light theme */
+:root[data-theme="Matcha Green"],
 .app-shell[data-theme="Matcha Green"] {
-  --bg: #edf6f0;
-  --rail-bg: #e2eee6;
-  --panel: #f0f5f1;
-  --panel-soft: #e4ede7;
+  --bg: #e2efe7;
+  --rail-bg: #d4e6db;
+  --panel: #eaf3ed;
+  --panel-soft: #dceae1;
   --panel-raised: #ffffff;
-  --bg-secondary: #e3efe7;
-  --terminal: #f4faf6;
-  --terminal-top: #eaf3ed;
-  --border: rgba(56, 138, 92, .20);
-  --border-strong: rgba(56, 138, 92, .34);
-  --text: #192e21;
-  --muted: #4e6b57;
-  --muted-2: #72917c;
-  --accent: #237a4b;
-  --accent-soft: rgba(22, 163, 74, .12);
+  --bg-secondary: #dcebe1;
+  --terminal: #f6fbf8;
+  --terminal-bg: var(--terminal);
+  --terminal-top: #e1eee6;
+  --border: rgba(42, 118, 74, .22);
+  --border-strong: rgba(42, 118, 74, .36);
+  --text: #16291d;
+  --muted: #44624e;
+  --muted-2: #688672;
+  --accent: #1f7a49;
+  --accent-soft: rgba(31, 122, 73, .12);
   --ok: #15803d;
-  --warn: #c2870c;
+  --warn: #b87b08;
   --bad: #dc2626;
   --error: var(--bad);
-  --shadow-color: rgba(20, 50, 30, 0.16);
+  --danger: var(--bad);
+  --shadow-color: rgba(18, 48, 29, 0.16);
+  --shadow-sm: 0 1px 2px rgba(18, 48, 29, .07), 0 2px 5px rgba(18, 48, 29, .06);
+  --shadow-md: 0 2px 4px rgba(18, 48, 29, .07), 0 8px 18px -4px rgba(18, 48, 29, .10);
   --accent-contrast: #ffffff;
-  --scrollbar-thumb: color-mix(in srgb, var(--accent) 28%, transparent);
-  --scrollbar-thumb-strong: color-mix(in srgb, var(--accent) 55%, transparent);
-  --code-bg: #eef6f1;
-  --code-border: rgba(56, 138, 92, .25);
-  --code-keyword: #0284c7;
+  --bg-hover: color-mix(in srgb, var(--accent) 7%, var(--panel-raised));
+  --hover: var(--bg-hover);
+  --input-bg: #ffffff;
+  --scrollbar-thumb: color-mix(in srgb, var(--accent) 30%, transparent);
+  --scrollbar-thumb-strong: color-mix(in srgb, var(--accent) 56%, transparent);
+  --code-bg: #ebf4ee;
+  --code-border: rgba(42, 118, 74, .26);
+  --code-keyword: #0369a1;
   --code-string: #15803d;
   --code-number: #b45309;
-  --code-title: #16a34a;
-  --code-comment: #72917c;
+  --code-title: #15803d;
+  --code-variable: #0f766e;
+  --code-comment: #668370;
+  --click-sheen-color: color-mix(in srgb, var(--accent) 20%, transparent);
 }
 
 /* Yuzu Study — warm cream latte light theme */
+:root[data-theme="Yuzu Study"],
 .app-shell[data-theme="Yuzu Study"] {
-  --bg: #fcf7ed;
-  --rail-bg: #efe7d8;
-  --panel: #f6f2e9;
-  --panel-soft: #ece5d8;
-  --panel-raised: #ffffff;
-  --bg-secondary: #f4ecdc;
-  --terminal: #fffdf9;
-  --terminal-top: #f7efe1;
-  --border: rgba(169, 116, 63, .20);
-  --border-strong: rgba(169, 116, 63, .34);
-  --text: #342519;
-  --muted: #6b5640;
-  --muted-2: #93795c;
+  --bg: #f4ecdc;
+  --rail-bg: #e8dcc6;
+  --panel: #f7f0e2;
+  --panel-soft: #ebe0cc;
+  --panel-raised: #fffdf9;
+  --bg-secondary: #efe5d2;
+  --terminal: #fffcf6;
+  --terminal-bg: var(--terminal);
+  --terminal-top: #f0e6d2;
+  --border: rgba(148, 96, 46, .22);
+  --border-strong: rgba(148, 96, 46, .36);
+  --text: #2e2014;
+  --muted: #634e38;
+  --muted-2: #8a7054;
   --accent: #b4692c;
-  --accent-soft: rgba(180, 105, 44, .12);
-  --ok: #5f8a3f;
-  --warn: #c2870c;
+  --accent-soft: rgba(180, 105, 44, .13);
+  --ok: #4d7c2c;
+  --warn: #b87b08;
   --bad: #c0492f;
   --error: var(--bad);
-  --shadow-color: rgba(74, 52, 28, 0.20);
+  --danger: var(--bad);
+  --shadow-color: rgba(66, 44, 22, 0.18);
+  --shadow-sm: 0 1px 2px rgba(66, 44, 22, .07), 0 2px 5px rgba(66, 44, 22, .06);
+  --shadow-md: 0 2px 4px rgba(66, 44, 22, .08), 0 8px 18px -4px rgba(66, 44, 22, .11);
   --accent-contrast: #fffaf0;
-  --scrollbar-thumb: color-mix(in srgb, var(--accent) 28%, transparent);
-  --scrollbar-thumb-strong: color-mix(in srgb, var(--accent) 55%, transparent);
-  --code-bg: #f7efe1;
-  --code-border: rgba(169, 116, 63, .28);
+  --bg-hover: color-mix(in srgb, var(--accent) 7%, var(--panel-raised));
+  --hover: var(--bg-hover);
+  --input-bg: #fffdf9;
+  --scrollbar-thumb: color-mix(in srgb, var(--accent) 30%, transparent);
+  --scrollbar-thumb-strong: color-mix(in srgb, var(--accent) 56%, transparent);
+  --code-bg: #f5ebd8;
+  --code-border: rgba(148, 96, 46, .28);
   --code-keyword: #9a4a1e;
   --code-string: #4d7c1f;
   --code-number: #9a5c00;
-  --code-title: #a03a8f;
-  --code-comment: #93795c;
+  --code-title: #9b3578;
+  --code-variable: #7c4d25;
+  --code-comment: #856c50;
+  --click-sheen-color: color-mix(in srgb, var(--accent) 20%, transparent);
 }
 
 /* Legacy themes remain available with their original appearance. */
+:root[data-theme="Deep Blue"],
 .app-shell[data-theme="Deep Blue"] {
   --bg: #04101f;
   --rail-bg: #041224;
@@ -233,6 +264,7 @@
   --panel-raised: #123862;
   --bg-secondary: #0b2648;
   --terminal: #020c18;
+  --terminal-bg: var(--terminal);
   --terminal-top: #061528;
   --border: rgba(100, 180, 255, .26);
   --border-strong: rgba(100, 180, 255, .42);
@@ -245,6 +277,7 @@
   --warn: #fbbf24;
   --bad: #fb7185;
   --error: var(--bad);
+  --danger: var(--bad);
   --accent-contrast: #021018;
   --scrollbar-thumb: color-mix(in srgb, var(--accent) 32%, transparent);
   --scrollbar-thumb-strong: color-mix(in srgb, var(--accent) 70%, white 10%);
@@ -252,8 +285,10 @@
   --code-string: #6ee7b7;
   --code-number: #fcd34d;
   --code-title: #fda4af;
+  --code-variable: #bae6fd;
 }
 
+:root[data-theme="Ember Terminal"],
 .app-shell[data-theme="Ember Terminal"] {
   --bg: #0a0b09;
   --rail-bg: #0b0d09;
@@ -262,6 +297,7 @@
   --panel-raised: #273022;
   --bg-secondary: #1a1f17;
   --terminal: #050604;
+  --terminal-bg: var(--terminal);
   --terminal-top: #0e100c;
   --border: rgba(165, 230, 95, .24);
   --border-strong: rgba(165, 230, 95, .40);
@@ -274,6 +310,7 @@
   --warn: #facc15;
   --bad: #fb7185;
   --error: var(--bad);
+  --danger: var(--bad);
   --accent-contrast: #0a1204;
   --scrollbar-thumb: color-mix(in srgb, var(--accent) 30%, transparent);
   --scrollbar-thumb-strong: color-mix(in srgb, var(--accent) 65%, transparent);
@@ -281,8 +318,10 @@
   --code-string: #86efac;
   --code-number: #fde047;
   --code-title: #fdba74;
+  --code-variable: #d9f99d;
 }
 
+:root[data-theme="Twilight Amber"],
 .app-shell[data-theme="Twilight Amber"] {
   --bg: #120d09;
   --rail-bg: #140d09;
@@ -291,6 +330,7 @@
   --panel-raised: #3a281c;
   --bg-secondary: #261a12;
   --terminal: #0a0705;
+  --terminal-bg: var(--terminal);
   --terminal-top: #16100c;
   --border: rgba(255, 180, 110, .26);
   --border-strong: rgba(255, 180, 110, .42);
@@ -303,6 +343,7 @@
   --warn: #fbbf24;
   --bad: #fb7185;
   --error: var(--bad);
+  --danger: var(--bad);
   --accent-contrast: #1a0e06;
   --scrollbar-thumb: color-mix(in srgb, var(--accent) 32%, transparent);
   --scrollbar-thumb-strong: color-mix(in srgb, var(--accent) 68%, transparent);
@@ -310,39 +351,99 @@
   --code-string: #bef264;
   --code-number: #fde68a;
   --code-title: #f9a8d4;
+  --code-variable: #fed7aa;
 }
 
-/* Light — neutral surfaces, with clear tonal stepping and crisp raised cards. */
+/* Light — layered cool-slate workbench with crisp white cards, distinct rail
+   and sharp borders so surfaces never wash out into flat pale gray. */
+:root[data-theme="Light"],
 .app-shell[data-theme="Light"] {
-  --bg: #eef1f6;
-  --rail-bg: #e7ebf2;
-  --panel: #f4f6fa;
-  --panel-soft: #eaeef5;
+  --bg: #e6ebf2;
+  --rail-bg: #dde4ee;
+  --panel: #eff3f8;
+  --panel-soft: #e3e9f2;
   --panel-raised: #ffffff;
   --bg-secondary: var(--panel-soft);
-  --terminal: #fcfcfd;
-  --terminal-top: #eef1f6;
-  --border: rgba(34, 43, 58, .11);
-  --border-strong: rgba(34, 43, 58, .22);
-  --text: #222834;
-  --muted: #626d7f;
-  --muted-2: #838d9c;
+  --terminal: #fafbfd;
+  --terminal-bg: var(--terminal);
+  --terminal-top: #e9eef5;
+  --border: rgba(15, 23, 42, .095);
+  --border-strong: rgba(15, 23, 42, .18);
+  --text: #1a2230;
+  --muted: #536075;
+  --muted-2: #768398;
   --accent: #2563eb;
-  --accent-soft: rgba(37, 99, 235, .09);
+  --accent-soft: rgba(37, 99, 235, .11);
   --ok: #15803d;
   --warn: #b45309;
   --bad: #dc2626;
-  --shadow-color: rgba(24, 34, 54, 0.12);
-  --shadow-sm: 0 1px 2px rgba(24, 34, 54, .06), 0 1px 3px rgba(24, 34, 54, .05);
-  --shadow-md: 0 1px 3px rgba(24, 34, 54, .06), 0 6px 14px -4px rgba(24, 34, 54, .08);
+  --error: var(--bad);
+  --danger: var(--bad);
+  --shadow-color: rgba(20, 32, 54, 0.14);
+  --shadow-sm: 0 1px 2px rgba(20, 32, 54, .07), 0 2px 5px rgba(20, 32, 54, .05);
+  --shadow-md: 0 2px 4px rgba(20, 32, 54, .07), 0 8px 18px -4px rgba(20, 32, 54, .10);
+  --shadow-lg: 0 4px 10px rgba(20, 32, 54, .08), 0 18px 38px -8px rgba(20, 32, 54, .16);
   --accent-contrast: #ffffff;
-  --scrollbar-thumb: color-mix(in srgb, var(--muted) 36%, transparent);
-  --scrollbar-thumb-strong: color-mix(in srgb, var(--accent) 48%, transparent);
-  --code-bg: #f2f4f6;
-  --code-border: rgba(42, 50, 65, .16);
+  --bg-hover: color-mix(in srgb, var(--accent) 6%, var(--panel-raised));
+  --hover: var(--bg-hover);
+  --input-bg: #ffffff;
+  --scrollbar-thumb: color-mix(in srgb, var(--muted) 38%, transparent);
+  --scrollbar-thumb-strong: color-mix(in srgb, var(--accent) 52%, transparent);
+  --code-bg: #eef2f7;
+  --code-border: rgba(26, 39, 60, .16);
   --code-keyword: #7c3aed;
   --code-string: #0f7d3d;
   --code-number: #b45309;
   --code-title: #b0378a;
-  --code-comment: #667080;
+  --code-variable: #1d4ed8;
+  --code-comment: #647185;
+  --click-sheen-color: color-mix(in srgb, var(--accent) 20%, transparent);
+}
+
+/* Slate Contrast — crisp cool-slate light workbench chrome paired with a deep
+   obsidian terminal canvas for maximum command/log contrast without eye fatigue. */
+:root[data-theme="Slate Contrast"],
+.app-shell[data-theme="Slate Contrast"] {
+  --bg: #dfe6f0;
+  --rail-bg: #d5dfec;
+  --panel: #edf2f8;
+  --panel-soft: #e0e7f1;
+  --panel-raised: #ffffff;
+  --bg-secondary: var(--panel-soft);
+  --terminal: #f6f9fc;
+  --terminal-bg: var(--terminal);
+  --xterm-canvas: #0f1520;
+  --surface-canvas: #f8fafc;
+  --terminal-top: #e8eef6;
+  --border: rgba(15, 23, 42, .10);
+  --border-strong: rgba(15, 23, 42, .19);
+  --text: #162030;
+  --muted: #506077;
+  --muted-2: #73839b;
+  --accent: #2563eb;
+  --accent-soft: rgba(37, 99, 235, .12);
+  --ok: #15803d;
+  --warn: #b45309;
+  --bad: #dc2626;
+  --error: var(--bad);
+  --danger: var(--bad);
+  --shadow-color: rgba(16, 28, 48, 0.16);
+  --shadow-sm: 0 1px 2px rgba(16, 28, 48, .08), 0 3px 8px rgba(16, 28, 48, .06);
+  --shadow-md: 0 2px 6px rgba(16, 28, 48, .09), 0 10px 22px -4px rgba(16, 28, 48, .12);
+  --shadow-lg: 0 4px 12px rgba(16, 28, 48, .10), 0 20px 40px -8px rgba(16, 28, 48, .18);
+  --accent-contrast: #ffffff;
+  --bg-hover: color-mix(in srgb, var(--accent) 7%, var(--panel-raised));
+  --hover: var(--bg-hover);
+  --input-bg: #ffffff;
+  --scrollbar-thumb: color-mix(in srgb, var(--muted) 40%, transparent);
+  --scrollbar-thumb-strong: color-mix(in srgb, var(--accent) 56%, transparent);
+  --code-bg: #eef2f7;
+  --code-border: rgba(24, 38, 60, .16);
+  --code-keyword: #7c3aed;
+  --code-string: #0f7d3d;
+  --code-number: #b45309;
+  --code-title: #b0378a;
+  --code-variable: #1d4ed8;
+  --code-comment: #647185;
+  --click-sheen-color: color-mix(in srgb, var(--accent) 20%, transparent);
 }

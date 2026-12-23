@@ -14,7 +14,7 @@ const appMocks = vi.hoisted(() => ({
 vi.mock("../../../wailsjs/go/app/App", () => ({
   PingHost: vi.fn(),
   TraceRoute: vi.fn(),
-  UpdateSettings: vi.fn(() => Promise.resolve()),
+  UpdateSidebarLayout: vi.fn(() => Promise.resolve()),
   GetLatestMetrics: vi.fn(() => Promise.resolve(undefined)),
   ListContainers: appMocks.listContainers,
 }));
@@ -177,6 +177,18 @@ describe("Sidebar shell", () => {
     expect(screen.getByText("web-2")).toBeInTheDocument();
   });
 
+  it("re-enters the server list when switching segments", () => {
+    const { container } = renderSidebar();
+    const panel = container.querySelector(".server-list");
+    const initialContent = panel?.querySelector(".server-list-transition");
+
+    fireEvent.click(screen.getByRole("tab", { name: "Favorites" }));
+
+    const nextContent = panel?.querySelector(".server-list-transition");
+    expect(nextContent).not.toBe(initialContent);
+    expect(nextContent).toHaveClass("ui-enter");
+  });
+
   it("filters servers inline across folded groups and highlights the active row", () => {
     const { container } = renderSidebar({
       active: { id: "session-1", profileId: "web-1", title: "web-1", state: "connected", type: "ssh" },
@@ -275,11 +287,54 @@ describe("Sidebar shell", () => {
     expect(container.querySelector(".monitor-compact-bar")).not.toBeNull();
   });
 
+  it("hides the redundant Default group header when all profiles are in the default group", () => {
+    const { container } = renderSidebar({
+      profiles: [
+        profile("srv-a", { group: "Default", color: "red" }),
+        profile("srv-b", { group: "", color: "blue" }),
+      ],
+    });
+    expect(container.querySelectorAll(".srv-group-head")).toHaveLength(0);
+    expect(container.querySelectorAll(".server-row")).toHaveLength(2);
+    expect(container.querySelector(".server-row.env-accent-red")).not.toBeNull();
+    expect(container.querySelector(".server-row.env-accent-blue")).not.toBeNull();
+  });
+
   it("offers an empty state instead of empty sections when there are no profiles", () => {
     const { container } = renderSidebar({ profiles: [] });
 
     expect(container.querySelectorAll(".srv-group")).toHaveLength(0);
     expect(container.querySelector(".empty-state")).not.toBeNull();
+  });
+
+  it("uses the 44% default split once 1–4 profiles load asynchronously and respects saved splits", () => {
+    const { container, rerender, props } = renderSidebar({
+      profiles: [],
+      settings: new types.AppSettings({ language: "en", sidebarSplitPct: 0 }),
+      active: { id: "session-1", profileId: "web-1", title: "web-1", state: "connected", type: "ssh" },
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Expand monitor" }));
+    const content = container.querySelector(".side-content") as HTMLElement;
+    expect(content.style.getPropertyValue("--side-split")).toBe("52%");
+
+    const fourProfiles = [
+      profile("web-1"),
+      profile("web-2"),
+      profile("web-3"),
+      profile("web-4"),
+    ];
+    rerender(<Sidebar {...props} profiles={fourProfiles} />);
+    expect(content.style.getPropertyValue("--side-split")).toBe("44%");
+
+    rerender(
+      <Sidebar
+        {...props}
+        profiles={fourProfiles}
+        settings={new types.AppSettings({ language: "en", sidebarSplitPct: 60 })}
+      />,
+    );
+    expect(content.style.getPropertyValue("--side-split")).toBe("60%");
   });
 
   // The grip is the panel's trailing edge, so it only exists while there is a

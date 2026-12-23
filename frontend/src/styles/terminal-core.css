@@ -1,0 +1,204 @@
+/* Shared terminal host, xterm viewport, and status bar styles used by both
+   the main workbench (TerminalArea) and standalone detached terminal windows
+   (NativeTerminal). */
+
+.terminal-host {
+  box-sizing: border-box;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  background: var(--xterm-canvas, var(--terminal));
+  contain: layout style paint;
+}
+
+.terminal-host:has(.md-viewer) {
+  background: var(--surface-canvas, var(--terminal));
+}
+
+/* FitAddon measures the host and subtracts the xterm element's padding. */
+.terminal-host > .xterm {
+  width: 100%;
+  height: 100%;
+  padding: 6px 10px;
+}
+
+.xterm-viewport {
+  will-change: transform;
+}
+
+.xterm-screen {
+  isolation: isolate;
+}
+
+.app-shell .xterm .xterm-viewport {
+  overflow-y: auto !important;
+  scrollbar-width: thin;
+  /* Let the terminal host paint the gutter, including its split focus ring.
+     The lazy-loaded xterm stylesheet gives this viewport a black background. */
+  background-color: transparent;
+}
+
+/* ── Terminal status bar ──────────────────────────────── */
+
+.terminal-statusbar {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 8px;
+  height: 26px;
+  padding: 0 12px;
+  border-top: 1px solid color-mix(in srgb, var(--border) 82%, transparent);
+  background: var(--panel);
+  color: var(--muted);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  user-select: none;
+  overflow: hidden;
+  white-space: nowrap;
+}
+
+.tsb-seg {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  flex-shrink: 0;
+  padding: 1px 3px;
+  border-radius: 4px;
+}
+
+.tsb-target {
+  min-width: 0;
+  flex-shrink: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-family: var(--font-mono);
+  color: var(--muted);
+}
+
+.tsb-target > span:last-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tsb-env-dot {
+  width: 7px;
+  height: 7px;
+  flex: 0 0 7px;
+  border-radius: 999px;
+}
+
+.env-dot-red { background: #ef4444; box-shadow: 0 0 0 2px rgba(239, 68, 68, 0.22); }
+.env-dot-amber { background: #f59e0b; box-shadow: 0 0 0 2px rgba(245, 158, 11, 0.22); }
+.env-dot-blue { background: #3b82f6; box-shadow: 0 0 0 2px rgba(59, 130, 246, 0.22); }
+.env-dot-green { background: #10b981; box-shadow: 0 0 0 2px rgba(16, 185, 129, 0.22); }
+.env-dot-purple { background: #8b5cf6; box-shadow: 0 0 0 2px rgba(139, 92, 246, 0.22); }
+
+.tsb-latency {
+  font-family: var(--font-mono);
+  font-weight: 560;
+}
+
+.tsb-latency-ok {
+  color: var(--ok);
+}
+
+.tsb-latency-warn {
+  color: var(--warn);
+}
+
+.tsb-latency-bad {
+  color: var(--bad);
+}
+
+.tsb-cwd {
+  max-width: min(34vw, 360px);
+  padding: 1px 4px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--muted-2);
+  font-family: var(--font-mono);
+  cursor: pointer;
+  transition: background var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
+}
+
+.tsb-cwd span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tsb-cwd:disabled {
+  cursor: default;
+  opacity: 1;
+}
+
+.tsb-cwd:not(:disabled):hover {
+  color: var(--text);
+  background: color-mix(in srgb, var(--panel-raised) 70%, transparent);
+}
+
+.tsb-spacer {
+  flex: 1 1 0;
+  min-width: 8px;
+}
+
+.tsb-sep {
+  width: 1px;
+  height: 11px;
+  flex-shrink: 0;
+  background: color-mix(in srgb, var(--border) 80%, transparent);
+}
+
+.tsb-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--muted-2);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--muted-2) 22%, transparent);
+}
+
+.terminal-statusbar[data-state="connected"] .tsb-dot {
+  background: var(--ok, #5ee0a3);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--ok, #5ee0a3) 24%, transparent);
+}
+
+.terminal-statusbar[data-state="connecting"] .tsb-dot,
+.terminal-statusbar[data-state="reconnecting"] .tsb-dot,
+.terminal-statusbar[data-state="restoring"] .tsb-dot {
+  background: var(--warn, #f5c451);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--warn, #f5c451) 24%, transparent);
+}
+
+.terminal-statusbar[data-state="error"] .tsb-dot {
+  background: var(--bad, #f16d6d);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--bad, #f16d6d) 24%, transparent);
+}
+
+.tsb-state {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.tsb-latency-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+.tsb-latency.tsb-ok { color: var(--ok, #5ee0a3); }
+.tsb-latency.tsb-warn { color: var(--warn, #f5c451); }
+.tsb-latency.tsb-bad { color: var(--bad, #f16d6d); }
+
+.tsb-broadcast {
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.tsb-dims,
+.tsb-enc {
+  font-family: var(--font-mono);
+}

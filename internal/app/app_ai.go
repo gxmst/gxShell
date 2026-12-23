@@ -124,6 +124,8 @@ func (a *App) SaveAiConfig(provider, apiKey, endpoint, model string) error {
 		Model:    model,
 	})
 
+	a.settingsMu.Lock()
+	defer a.settingsMu.Unlock()
 	settings, err := a.store.GetSettings()
 	if err != nil {
 		a.log.ErrorFields("SaveAiConfig: failed to read settings", LogFields{"error": err.Error()})
@@ -369,6 +371,7 @@ func serializeAiToolCalls(toolCalls []ai.ToolCall) []map[string]any {
 }
 
 type aiToolExecutionPlan struct {
+	SessionID    string
 	ToolCallID   string
 	ToolName     string
 	Target       string
@@ -438,8 +441,23 @@ func (a *App) AiExecuteTools(sessionID string, toolCallIDs []string) map[string]
 		}
 	}
 	for i := range plans {
+		plans[i].SessionID = sessionID
 		plans[i].Target = targetLabel
 	}
+	// Split local read-only tools (such as search_runbooks) from remote tools
+	// that require user approval and SSH execution.
+	remotePlans := make([]aiToolExecutionPlan, 0, len(plans))
+	for _, plan := range plans {
+		if plan.ToolName == "search_runbooks" {
+			results[plan.ToolCallID] = a.executeLocalRunbookSearch(plan.Detail)
+			continue
+		}
+		remotePlans = append(remotePlans, plan)
+	}
+	if len(remotePlans) == 0 {
+		return results
+	}
+	plans = remotePlans
 	// The panel can accept a subset, so each plan is checked individually
 	// instead of collapsing the whole batch to one verdict.
 	approved := a.confirmAiToolExecutionBatch(plans)
@@ -538,6 +556,19 @@ func (a *App) prepareAiToolExecution(toolCall authorizedAIToolCall) (aiToolExecu
 			EmptyMessage: "(file is empty)",
 		}, "", true
 
+	case "search_runbooks":
+		var args struct {
+			Query string `json:"query"`
+		}
+		if err := json.Unmarshal([]byte(toolCall.Arguments), &args); err != nil {
+			return aiToolExecutionPlan{}, "Error parsing runbook query: " + err.Error(), false
+		}
+		return aiToolExecutionPlan{
+			ToolCallID: toolCall.ToolCallID,
+			ToolName:   toolCall.ToolName,
+			Detail:     strings.TrimSpace(args.Query),
+		}, "", true
+
 	default:
 		return aiToolExecutionPlan{}, "Unknown tool: " + toolCall.ToolName, false
 	}
@@ -588,7 +619,7 @@ func (a *App) executeAiToolPlan(sessionID string, plan aiToolExecutionPlan) stri
 		errorText = result.Error
 	}
 	errorText = a.protectCredentialTexts(errorText)[0]
-	a.finishTerminalAutomation(sessionID, activityID, "ai", plan.ToolName, terminalOutput, errorText, result.ExitCode, result.Duration, result.Truncated)
+	a.finishTerminalAutomation(sessionID, activityID, "ai", plan.ToolName, terminalOutput, errorText, result)
 	a.log.InfoFields("AI tool result", LogFields{
 		"tool":      plan.ToolName,
 		"outputLen": len(output),
@@ -660,7 +691,7 @@ func aiToolAuthorizationKey(sessionID string, toolCallID string) string {
 
 // isAllowedAiTool checks if a tool name is allowed for AI execution.
 func isAllowedAiTool(toolName string) bool {
-	return toolName == "execute_command" || toolName == "read_file"
+	return toolName == "execute_command" || toolName == "read_file" || toolName == "search_runbooks"
 }
 
 // confirmAiToolExecution shows a confirmation before an AI tool runs against
@@ -692,7 +723,15 @@ func (a *App) confirmAiToolExecutionBatch(plans []aiToolExecutionPlan) []bool {
 	for i, plan := range plans {
 		kind := "command"
 		text := logger.RedactKnownSecrets(plan.Command, nil)
-		assessment := classifyCommand(text)
+		cliMode := ""
+		if a.ssh != nil {
+			if info, err := a.ssh.Get(plan.SessionID); err == nil && info.ProfileID != "" {
+				if profile, perr := a.GetProfile(info.ProfileID); perr == nil {
+					cliMode = profile.CliMode
+				}
+			}
+		}
+		assessment := classifyCommandForMode(text, cliMode)
 		addNamedCredentialRisk(&assessment, plan.SecretNames)
 		if plan.ToolName == "read_file" {
 			kind = "read_file"

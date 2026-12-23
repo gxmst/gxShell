@@ -30,8 +30,19 @@ Unicode true
 ####
 ## !define REQUEST_EXECUTION_LEVEL "admin"            # Default "admin"  see also https://nsis.sourceforge.io/Docs/Chapter4.html
 ####
-## Include the wails tools
+## Direct makensis builds should use the executable version too. The generated
+## Wails include has a legacy default when INFO_PRODUCTVERSION is unset.
 ####
+!ifndef INFO_PRODUCTVERSION
+    !ifdef ARG_WAILS_AMD64_BINARY
+        !getdllversion "${ARG_WAILS_AMD64_BINARY}" GXVER_
+    !else ifdef ARG_WAILS_ARM64_BINARY
+        !getdllversion "${ARG_WAILS_ARM64_BINARY}" GXVER_
+    !endif
+    !ifdef GXVER_1
+        !define INFO_PRODUCTVERSION "${GXVER_1}.${GXVER_2}.${GXVER_3}"
+    !endif
+!endif
 !include "wails_tools.nsh"
 
 # The version information for this two must consist of 4 parts

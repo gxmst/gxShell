@@ -5,6 +5,7 @@ import { memoryStorage } from '../../test/memoryStorage';
 import MarkdownViewer from './MarkdownViewer';
 
 const appMocks = vi.hoisted(() => ({
+  restoreRemoteBackup: vi.fn(),
   readLocalFile: vi.fn(),
   readLocalPdf: vi.fn(),
   readLocalResource: vi.fn(),
@@ -26,6 +27,9 @@ const appMocks = vi.hoisted(() => ({
 // in and the mocks keep their plain-string contract; the write mocks still see
 // the version so the assertions can check it is the one that was loaded.
 vi.mock('../../../wailsjs/go/app/App', () => ({
+  ListRemoteBackups: async () => [{ name: 'notes.txt.bak.snap', path: '/notes.txt.bak.snap', size: 19 }],
+  ReadRemoteBackup: async () => ({ content: 'old snapshot', version: 'snapshot-version' }),
+  RestoreRemoteBackup: appMocks.restoreRemoteBackup,
   ReadLocalFile: async (path: string) => ({ content: await appMocks.readLocalFile(path), version: appMocks.documentVersion }),
   ReadLocalPDFBase64: appMocks.readLocalPdf,
   ReadLocalMarkdownResourceDataURL: appMocks.readLocalResource,
@@ -79,6 +83,26 @@ describe('MarkdownViewer saving', () => {
     // A test that exercises the conflict dialog swaps this envelope; reset it
     // so the swap cannot leak into the next test.
     appMocks.saveResult = { saved: true, conflict: false, version: 'v2' };
+  });
+
+  it('preserves unsaved edits and binds restore to both preview versions', async () => {
+    appMocks.readRemoteFile.mockResolvedValue('original');
+    appMocks.restoreRemoteBackup.mockResolvedValue({ conflict: true });
+    const onNotify = vi.fn();
+    render(<MarkdownViewer active source="remote" sessionId="current" remotePath="/notes.txt" onClose={vi.fn()} onNotify={onNotify} />);
+    await screen.findByText('original');
+    fireEvent.click(screen.getByTitle('Edit'));
+    const editor = await screen.findByLabelText('Source editor');
+    fireEvent.change(editor, { target: { value: 'unsaved draft' } });
+    expect(screen.getByRole('button', { name: 'Remote backups' })).toBeDisabled();
+    expect(editor).toHaveValue('unsaved draft');
+    fireEvent.change(editor, { target: { value: 'original' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Remote backups' }));
+    fireEvent.click(await screen.findByRole('menuitem'));
+    fireEvent.click(await screen.findByRole('button', { name: 'Restore this backup' }));
+    await waitFor(() => expect(appMocks.restoreRemoteBackup).toHaveBeenCalledWith('current', '/notes.txt', '/notes.txt.bak.snap', 'v1', 'snapshot-version'));
+    expect(onNotify).toHaveBeenCalledWith(expect.stringContaining('backup has changed'), 'error');
+    expect(editor).toHaveValue('original');
   });
 
   it('keeps the draft and saves through the replacement SSH session', async () => {

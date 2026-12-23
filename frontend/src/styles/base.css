@@ -5,6 +5,81 @@
 html, body, #root {
   height: 100%;
   margin: 0;
+  background: var(--bg);
+  color: var(--text);
+}
+
+.window-boot-surface {
+  width: 100vw;
+  height: 100vh;
+  background: var(--bg);
+}
+
+/* Smooth GPU entrance transition for standalone Wails 3 child windows.
+   The outer .app-shell stays opaque var(--bg) so there is never a blank flash
+   while the inner content glides in on the exact frame the OS reveals it. */
+.window-stage {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  width: 100%;
+  height: 100%;
+}
+
+.app-shell[data-window-entered="false"] > .window-stage {
+  opacity: 0;
+  transform: translateY(8px) scale(0.992);
+  will-change: opacity, transform;
+}
+
+.app-shell[data-window-entered="true"] > .window-stage {
+  opacity: 1;
+  transform: none;
+  transition: opacity 180ms var(--ease-out), transform 200ms var(--ease-out);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .app-shell[data-window-entered="false"] > .window-stage,
+  .app-shell[data-window-entered="true"] > .window-stage {
+    opacity: 1;
+    transform: none;
+    transition: none;
+  }
+}
+
+:root[data-reduced-motion="true"] .app-shell[data-window-entered="false"] > .window-stage,
+:root[data-reduced-motion="true"] .app-shell[data-window-entered="true"] > .window-stage {
+  opacity: 1;
+  transform: none;
+  transition: none;
+}
+
+/* Global reduced-motion override for both OS accessibility preference and the
+   in-app Appearance -> Reduce interface animations toggle. */
+:root[data-reduced-motion="true"] *,
+:root[data-reduced-motion="true"] *::before,
+:root[data-reduced-motion="true"] *::after {
+  animation-duration: 0.01ms !important;
+  animation-delay: 0s !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: 0.01ms !important;
+  transition-delay: 0s !important;
+  scroll-behavior: auto !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-delay: 0s !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    transition-delay: 0s !important;
+    scroll-behavior: auto !important;
+  }
 }
 
 body {
@@ -311,7 +386,110 @@ button:disabled {
   100% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--warn) 0%, transparent); }
 }
 
-/* Shared enter animation for drawer / panel content swaps. */
+.status-dot {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  flex-shrink: 0;
+  border-radius: 999px;
+  box-shadow: none;
+  transition: box-shadow var(--dur) var(--ease);
+}
+
+.status-dot.bg-ok,
+.status-dot.bg-bad {
+  box-shadow: none;
+}
+
+.text-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: auto;
+  color: var(--muted);
+  font-size: 10.5px;
+  text-transform: none;
+  letter-spacing: 0;
+  border-radius: var(--radius-xs);
+  padding: 2px 5px;
+  transition: color var(--dur-fast) var(--ease), background var(--dur-fast) var(--ease);
+}
+
+.text-button:hover {
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.text-button + .text-button {
+  margin-left: 2px;
+}
+
+.panel-empty {
+  display: flex;
+  min-height: 130px;
+  flex: 1;
+  align-items: center;
+  justify-content: center;
+  flex-direction: column;
+  gap: 8px;
+  padding: 20px 16px;
+  border: 1px dashed color-mix(in srgb, var(--border) 86%, transparent);
+  border-radius: var(--radius-md);
+  color: var(--muted);
+  background: color-mix(in srgb, var(--panel-raised) 20%, transparent);
+  font-size: var(--text-sm);
+  text-align: center;
+}
+
+.tab-context-menu {
+  position: fixed;
+  z-index: 70;
+  min-width: 150px;
+  max-width: calc(100vw - 16px);
+  max-height: calc(100vh - 16px);
+  overflow-y: auto;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  background: var(--panel-raised);
+  padding: 4px;
+  box-shadow: var(--shadow-lg);
+  transform-origin: top left;
+  animation: dropdown-in var(--dur) var(--ease-out) both;
+}
+
+.tab-context-menu[data-closing="true"] {
+  pointer-events: none;
+  animation: dropdown-out var(--dur-exit) var(--ease-in) both;
+}
+
+.tab-context-menu button {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  gap: 7px;
+  border-radius: var(--radius-sm);
+  padding: 8px 9px;
+  color: var(--text);
+  font-size: var(--text-sm);
+  text-align: left;
+  transition:
+    background var(--dur-fast) var(--ease),
+    color var(--dur-fast) var(--ease),
+    transform var(--dur-press) var(--ease-snappy);
+}
+
+.tab-context-menu button:hover {
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+}
+
+.tab-context-menu button:active:not(:disabled) {
+  transform: scale(0.985);
+}
+
+.tab-context-menu button:disabled { opacity: 0.4; cursor: default; }
+.tab-context-divider { height: 1px; margin: 4px 2px; background: var(--border); }
+
+/* Shared enter/exit keyframes for panels, popovers, and micro-feedback. */
 .ui-enter {
   animation: ui-enter var(--dur-panel) var(--ease-out) both;
 }
@@ -319,12 +497,65 @@ button:disabled {
 @keyframes ui-enter {
   from {
     opacity: 0;
-    transform: translateY(3px);
+    transform: translateY(4px);
   }
   to {
     opacity: 1;
     transform: translateY(0);
   }
+}
+
+@keyframes dropdown-in {
+  from {
+    opacity: 0;
+    transform: translateY(-4px) scale(0.965);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes dropdown-out {
+  from {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: translateY(-3px) scale(0.97);
+  }
+}
+
+@keyframes action-pop {
+  0% {
+    transform: scale(0.7);
+    opacity: 0.4;
+  }
+  65% {
+    transform: scale(1.12);
+    opacity: 1;
+  }
+  100% {
+    transform: scale(1);
+    opacity: 1;
+  }
+}
+
+.action-feedback-pop {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--ok);
+  animation: action-pop 240ms var(--ease-spring) both;
+}
+
+.sliding-indicator-animated {
+  transition:
+    transform 210ms var(--ease-spring),
+    width 190ms var(--ease-out),
+    height 190ms var(--ease-out),
+    opacity var(--dur-fast) var(--ease);
 }
 
 /* Soft list-row hover used across tool panels when no local class exists. */
@@ -338,15 +569,4 @@ button:disabled {
 
 .list-row-hover:hover {
   background: color-mix(in srgb, var(--panel-raised) 64%, transparent);
-}
-
-@media (prefers-reduced-motion: reduce) {
-  *,
-  *::before,
-  *::after {
-    animation-duration: 0.01ms !important;
-    animation-iteration-count: 1 !important;
-    transition-duration: 0.01ms !important;
-    scroll-behavior: auto !important;
-  }
 }

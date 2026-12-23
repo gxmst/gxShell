@@ -1,0 +1,26 @@
+/* Main workbench stylesheets — loaded only by App.tsx so standalone Wails 3
+   child windows (Quick Connect, Profile editor, Monitor, SFTP, Terminal,
+   Approvals) avoid parsing ~175 kB of unused workbench CSS on cold start. */
+@import "./styles/layout.css";
+@import "./styles/sidebar.css";
+@import "./styles/terminal-core.css";
+@import "./styles/terminal.css";
+@import "./styles/topbar.css";
+@import "./styles/monitor.css";
+@import "./styles/sftp.css";
+@import "./styles/activity-center.css";
+@import "./styles/ergonomics.css";
+@import "./styles/network-card.css";
+@import "./styles/monitor-detail-card.css";
+@import "./styles/tunnel.css";
+@import "./styles/sftp-dual.css";
+@import "./styles/floating-card.css";
+@import "./styles/memory-card.css";
+@import "./styles/ai.css";
+@import "./styles/container.css";
+@import "./styles/services.css";
+@import "./styles/firewall.css";
+@import "./styles/admin.css";
+@import "./styles/settings.css";
+@import "./styles/unified.css";
+@import "./styles/cli-approval.css";

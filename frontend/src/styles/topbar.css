@@ -15,7 +15,7 @@
   height: var(--topbar-height, 40px);
   flex: 0 0 var(--topbar-height, 40px);
   gap: 2px;
-  background: var(--panel);
+  background: var(--bg);
   border-bottom: 1px solid var(--border);
   user-select: none;
 }
@@ -46,7 +46,6 @@
 .topbar .tab-actions button,
 .topbar .tab-action-dropdown,
 .topbar .tab-context-menu,
-.topbar .tab-scroll-button,
 .topbar .window-controls button {
   --wails-draggable: no-drag;
 }
@@ -61,29 +60,12 @@
   user-select: none;
 }
 
-.topbar-brand-meta {
-  display: flex;
-  flex-direction: column;
-  justify-content: center;
-  line-height: 1;
-}
-
 .topbar-brand-title {
   font-size: 11.5px;
   font-weight: 750;
   letter-spacing: -0.02em;
   color: var(--text);
   line-height: 1.15;
-}
-
-.topbar-brand-version {
-  font-family: var(--font-mono);
-  font-size: 8px;
-  font-weight: 600;
-  color: var(--muted);
-  letter-spacing: 0.02em;
-  line-height: 1;
-  margin-top: 1px;
 }
 
 /* Window buttons follow the native caption idiom, not the toolbar one: wide
@@ -145,6 +127,9 @@
    .tab-actions cluster is flex-shrink:0, so the global actions land against
    the window buttons and stay there no matter how many tabs are open. */
 .topbar .tabbar {
+  --tab-width-min: 116px;
+  --tab-width-max: 164px;
+  --tab-gap: 2px;
   background: none;
   border-bottom: 0;
   padding: 0;
@@ -156,58 +141,139 @@
 
 /* Keep positions stable while selecting tabs or updating status badges. */
 .topbar .tabs-scroll {
+  position: relative;
   flex: 1 1 auto;
   align-items: center;
-  container-type: inline-size;
+  gap: var(--tab-gap);
 }
 
 .topbar .tab {
   height: 29px;
   align-self: center;
-  flex: 0 0 min(150px, 100cqi);
-  width: min(150px, 100cqi);
+  flex: 1 1 0;
+  width: auto;
   min-width: 0;
-  max-width: 150px;
+  max-width: var(--tab-width-max);
   border-radius: var(--radius-sm);
   border: 1px solid transparent;
-  padding: 0 4px 0 10px;
+  background: transparent;
+  padding: 0 4px 0 7px;
 }
 
-/* Both states must read as controls in every theme. The active tab steps UP
-   from the bar (raised surface + strong border) instead of dropping into a
-   var(--bg) fill that matches the bar in light themes — combined with the old
-   fixed 180px basis that read as a borderless empty block. */
+.topbar .tab-main { gap: 5px; }
+
+/* Inactive tabs stay borderless and airy; only hover and active lift into pills. */
 .topbar .tab:hover {
-  background: color-mix(in srgb, var(--panel-raised) 52%, transparent);
+  background: color-mix(in srgb, var(--panel-raised) 56%, transparent);
   border-color: var(--border);
+  color: var(--text);
 }
 
 .topbar .tab-active {
   border-color: var(--border-strong);
   background: var(--panel-raised);
   box-shadow: var(--shadow-sm);
+  color: var(--text);
+  font-weight: 600;
   position: relative;
 }
 
-.topbar .tab-active::after {
+.topbar .tab::after {
   content: "";
   position: absolute;
   bottom: 0;
-  left: 8px;
-  right: 8px;
+  left: 10px;
+  right: 10px;
   height: 2px;
   border-radius: 999px;
   background: var(--accent);
+  box-shadow: 0 0 8px color-mix(in srgb, var(--accent) 42%, transparent);
+  opacity: 0;
+  transform: scaleX(0.35);
+  transition:
+    transform 190ms var(--ease-out),
+    opacity var(--dur-fast) var(--ease);
+}
+
+.topbar .tab-active::after {
+  opacity: 1;
+  transform: scaleX(1);
+}
+
+/* Keep the sliding accent inside the strip when its active slot moves. */
+.tab-indicator-track {
+  position: absolute;
+  inset: 0;
+  overflow: clip;
+  pointer-events: none;
+}
+
+.tab-indicator {
+  position: absolute;
+  top: 0;
+  left: 0;
+}
+
+.tab-indicator::after {
+  content: "";
+  position: absolute;
+  inset: auto 11px 1px;
+  height: 2px;
+  border-radius: 999px;
+  background: var(--accent);
+  box-shadow: 0 0 8px color-mix(in srgb, var(--accent) 42%, transparent);
+}
+
+.tabs-scroll[data-indicator-ready="true"] .tab::after {
+  display: none;
+}
+
+/* Subtle semantic distinction between Document tabs and SSH/Local terminals. */
+.tab-kind-doc .tab-doc-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 17px;
+  height: 17px;
+  flex: 0 0 17px;
+  border-radius: 5px;
+  color: var(--code-variable, #7c3aed);
+  background: color-mix(in srgb, var(--code-variable, #7c3aed) 14%, transparent);
+}
+
+.tab-kind-ssh,
+.tab-kind-local {
+  /* Semantic hooks for terminal tabs. */
+  --tab-kind: terminal;
+}
+
+.tab-env-red { --tab-env-color: #ef4444; }
+.tab-env-amber { --tab-env-color: #f59e0b; }
+.tab-env-blue { --tab-env-color: #3b82f6; }
+.tab-env-green { --tab-env-color: #10b981; }
+.tab-env-purple { --tab-env-color: #8b5cf6; }
+
+.topbar .tab[class*="tab-env-"]:not(.tab-drag-over)::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 10px;
+  right: 10px;
+  height: 2px;
+  border-radius: 0 0 999px 999px;
+  background: var(--tab-env-color);
+  opacity: 0.85;
 }
 
 .topbar .tab-actions {
-  padding: 0 2px;
+  padding: 0 4px;
+  gap: 3px;
 }
 
-/* Keep terminal numbers and the close-button slot available when titles
-   truncate, including while switching between active and inactive tabs. */
+/* Let idle tabs use the close-button space for their titles. */
 .tab-number { flex: 0 0 auto; white-space: nowrap; font-variant-numeric: tabular-nums; }
-.topbar .tab .tab-close { display: inline-flex; }
+.topbar .tab .tab-close { display: none; }
+.topbar .tab:is(.tab-active, :hover, :focus-within) .tab-close { display: inline-flex; }
 
 @media (max-width: 960px) {
   .topbar .tab {
@@ -220,28 +286,40 @@
     padding: 0 6px 0 8px;
     gap: 4px;
   }
-  .topbar-brand-version {
-    display: none;
-  }
-  .tab-list-label { display: none; }
 }
 
-.tabs-regions { display: flex; min-width: 0; flex: 1 1 0; align-items: stretch; gap: 3px; }
-.tabs-region { display: flex; min-width: 0; flex: 1 1 0; align-items: center; }
-.tabs-pinned-region { flex: 0 1 auto; max-width: 40%; padding-right: 3px; border-right: 1px solid var(--border); }
-.tabs-pinned-only { flex: 1 1 auto; max-width: 100%; border-right: 0; }
-.tab-scroll-button { display: inline-flex; flex: 0 0 22px; width: 22px; height: 28px; align-items: center; justify-content: center; color: var(--muted); border-radius: var(--radius-sm); }
-.tab-scroll-button:hover:not(:disabled) { color: var(--accent); background: var(--accent-soft); }
-.tab-scroll-button:disabled { opacity: 0.3; }
+.tabs-regions,
+.tabs-lanes { display: flex; min-width: 0; flex: 1 1 0; gap: var(--tab-gap); }
+.tabs-region {
+  display: flex;
+  min-width: 0;
+  flex: var(--tab-slot-count) 1 calc((var(--tab-slot-count) - 1) * var(--tab-gap));
+}
+.tabs-pinned-region:not(.tabs-pinned-only) {
+  position: relative;
+  max-width: calc(var(--tab-slot-count) * (var(--tab-width-max) + var(--tab-gap)) - var(--tab-gap));
+}
+.tabs-pinned-region:not(.tabs-pinned-only)::after {
+  content: "";
+  position: absolute;
+  inset: 9px -1px 9px auto;
+  width: 1px;
+  background: var(--border);
+  pointer-events: none;
+}
 .tab-list-toggle { width: auto; gap: 5px; padding: 0 6px; }
-.tab-list-label { white-space: nowrap; font-size: 10px; }
 .tab-count { font-size: 10px; font-variant-numeric: tabular-nums; color: var(--muted); background: var(--panel-soft); padding: 0 3px; border-radius: 4px; line-height: 18px; }
+.tab-list-toggle .tab-count { display: grid; place-items: center; }
+/* Reserve the same count width across the overflow threshold. */
+.tab-list-toggle .tab-count::before { content: attr(data-max-count); visibility: hidden; }
+.tab-list-toggle .tab-count::before,
+.tab-list-toggle .tab-count > span { grid-area: 1 / 1; }
+.tab-list-overflow .tab-count { color: var(--accent); background: var(--accent-soft); }
 .tab-overflow-group + .tab-overflow-group { margin-top: 8px; }
 .tabs-pinned-compact { display: none; flex: 0 0 auto; align-items: center; border-right: 1px solid var(--border); padding-right: 3px; --wails-draggable: no-drag; }
 .tabs-pinned-compact .tab-action { width: 36px; gap: 2px; }
 .tabs-pinned-compact.active .tab-action { color: var(--accent); background: var(--accent-soft); }
 @media (max-width: 640px) {
-  .tabs-pinned-region:not(.tabs-pinned-only) { display: none; }
   .tabs-pinned-compact { display: flex; }
   .topbar-brand-title { display: none; }
   .topbar .window-controls button { width: 32px; }
@@ -251,3 +329,23 @@
 .tab-overflow-group-heading strong { min-width: 0; flex: 1; overflow-wrap: anywhere; }
 .tab-overflow-group-heading span { flex-shrink: 0; font-variant-numeric: tabular-nums; }
 .tab-kind { display: inline-block; margin-right: 6px; padding: 0 4px; border-radius: 3px; background: var(--panel-soft); font-family: var(--font-ui); }
+
+.tab-shell-submenu {
+  display: flex;
+  flex-direction: column;
+}
+
+.tab-shell-heading {
+  padding: 5px 14px 3px;
+  color: var(--muted-2);
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.tab-shell-item {
+  padding-top: 6px;
+  padding-bottom: 6px;
+  font-size: 11.5px;
+}

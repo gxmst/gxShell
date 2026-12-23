@@ -35,6 +35,34 @@ describe('useToasts', () => {
     expect(result.current.toasts[0].tone).toBe('info');
   });
 
+  it('allows a duplicate during exit and expires only the dismissed toast', () => {
+    const origAnimate = Element.prototype.animate;
+    const origGetAnimations = Element.prototype.getAnimations;
+    Element.prototype.animate = vi.fn() as unknown as typeof Element.prototype.animate;
+    Element.prototype.getAnimations = () => [];
+    try {
+      const { result, unmount } = renderHook(() => useToasts());
+      act(() => result.current.notify('saved'));
+      const id = result.current.toasts[0].id;
+      act(() => {
+        result.current.dismissToast(id);
+        result.current.notify('saved');
+      });
+      expect(result.current.toasts).toHaveLength(2);
+      expect(result.current.toasts[0]).toMatchObject({ id, closing: true });
+      act(() => { vi.advanceTimersByTime(150); });
+      expect(result.current.toasts).toHaveLength(1);
+      expect(result.current.toasts[0].id).not.toBe(id);
+      act(() => { vi.advanceTimersByTime(DISMISS_MS - 150); });
+      expect(result.current.toasts[0].closing).toBe(true);
+      unmount();
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      Element.prototype.animate = origAnimate;
+      Element.prototype.getAnimations = origGetAnimations;
+    }
+  });
+
   // Regression: ids were built as Date.now() * 10000 + counter, which exceeds
   // Number.MAX_SAFE_INTEGER. Float spacing at that magnitude is 4, so the
   // counter's low bits were rounded away and toasts raised in the same

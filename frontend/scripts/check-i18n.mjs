@@ -19,7 +19,8 @@ import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 
 const here = dirname(fileURLToPath(import.meta.url));
-const i18nPath = join(here, '..', 'src', 'i18n.ts');
+const enPath = join(here, '..', 'src', 'locales', 'en.ts');
+const zhPath = join(here, '..', 'src', 'locales', 'zh-CN.ts');
 
 // Keys whose zh-CN value is intentionally identical to en (brand names, acronyms,
 // protocol names). Keep this list tight — every entry is a translation we are
@@ -28,6 +29,7 @@ const ALLOW_IDENTICAL = new Set([
   'cpu', 'mem', 'disk', 'ping', 'ai',
   'presetWeb', 'presetMySQL', 'presetRedis', 'presetSOCKS',
   'tunnelDynamic', 'aiOpenAICompatible',
+  'backupChannel1Password',
 ]);
 
 function extractBlock(source, declName) {
@@ -72,9 +74,10 @@ function placeholders(value) {
 }
 
 function main() {
-  const source = readFileSync(i18nPath, 'utf8');
-  const en = parseEntries(extractBlock(source, 'en'));
-  const zh = parseEntries(extractBlock(source, 'zhCN'));
+  const enSource = readFileSync(enPath, 'utf8');
+  const zhSource = readFileSync(zhPath, 'utf8');
+  const en = parseEntries(extractBlock(enSource, 'en'));
+  const zh = parseEntries(extractBlock(zhSource, 'zhCN'));
 
   const problems = [];
 

@@ -404,6 +404,7 @@ func (a *App) mergeImportedProfiles(candidates []profileImportCandidate) (map[st
 	if err := a.store.SaveProfiles(existing); err != nil {
 		return nil, err
 	}
+	a.refreshSystemTray()
 	for profileID, secret := range secretUpdates {
 		if secret.Password != "" {
 			if err := a.secrets.SavePassword(profileID, secret.Password); err != nil {

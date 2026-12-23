@@ -2,7 +2,7 @@ import { AlertTriangle, Keyboard } from "lucide-react";
 import { useMemo } from "react";
 import type { ActionContext, ActionDefinition } from "../../actions/actionRegistry";
 import { t } from "../../i18n";
-import { DialogHeader, ModalShell } from "./ModalShell";
+import { DialogHeader, ModalShell, ModalDismissButton } from "./ModalShell";
 
 export function ShortcutHelpDialog(props: {
   actions: ActionDefinition<ActionContext>[];
@@ -45,7 +45,7 @@ export function ShortcutHelpDialog(props: {
             </section>
           ))}
         </div>
-        <div className="dialog-footer"><button className="btn-primary" onClick={props.onClose}>{t(lang, "done")}</button></div>
+        <div className="dialog-footer"><ModalDismissButton className="btn-primary">{t(lang, "done")}</ModalDismissButton></div>
       </div>
     </ModalShell>
   );

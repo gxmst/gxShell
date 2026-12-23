@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { ActivityAction, ActivityCategory, ActivityRecord, NotifyInput, NotifyOptions, Toast, ToastTone } from "../types";
+import { EXIT_MS, shouldAnimateExit } from "../utils/motion";
 
 const DEFAULT_TOAST_DURATION_MS = 3600;
 const DEFAULT_MAX_ACTIVITIES = 200;
@@ -137,13 +138,20 @@ export function useToasts(options: UseToastsOptions = {}): UseToastsResult {
   }, [activities, storageKey]);
 
   const dismissToast = useCallback((id: string) => {
-    setToasts((items) => items.filter((item) => item.id !== id));
+    // Release the dedupe key immediately. A repeat during the exit gets its
+    // own ID and its own timer, even when it carries the same message.
+    const entry = Array.from(activeKeys.current).find(([, activeId]) => activeId === id);
+    if (!entry) return;
+    activeKeys.current.delete(entry[0]);
     const timer = timers.current.get(id);
     if (timer) clearTimeout(timer);
-    timers.current.delete(id);
-    for (const [key, activeId] of activeKeys.current) {
-      if (activeId === id) activeKeys.current.delete(key);
-    }
+    const remove = () => {
+      timers.current.delete(id);
+      setToasts((items) => items.filter((item) => item.id !== id));
+    };
+    if (!shouldAnimateExit()) return remove();
+    setToasts((items) => items.map((item) => item.id === id ? { ...item, closing: true } : item));
+    timers.current.set(id, window.setTimeout(remove, EXIT_MS));
   }, []);
 
   const clearToasts = useCallback(() => {
@@ -232,14 +240,10 @@ export function useToasts(options: UseToastsOptions = {}): UseToastsResult {
 
     const durationMs = input.durationMs ?? defaultDuration;
     if (durationMs > 0 && Number.isFinite(durationMs)) {
-      const timer = window.setTimeout(() => {
-        setToasts((items) => items.filter((item) => item.id !== id));
-        timers.current.delete(id);
-        if (activeKeys.current.get(toastKey) === id) activeKeys.current.delete(toastKey);
-      }, durationMs);
+      const timer = window.setTimeout(() => dismissToast(id), durationMs);
       timers.current.set(id, timer);
     }
-  }, [defaultDuration]);
+  }, [defaultDuration, dismissToast]);
 
   const notify = useCallback((input: NotifyInput, legacyTone?: ToastTone, legacyOptions?: LegacyNotifyOptions) => {
     const isLegacyCall = typeof input === "string";

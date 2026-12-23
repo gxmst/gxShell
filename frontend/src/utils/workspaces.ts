@@ -2,7 +2,7 @@ import type { types } from "../../wailsjs/go/models";
 import type { SplitPane, Tab } from "../types";
 import { isWindowsPlatform } from "./clipboard";
 import { clampSplitRatio, splitPaneIds } from "./splitPane";
-import { sameTerminal, terminalKey } from "./sessionIdentity";
+import { isHostTerminal, sameTerminal, terminalKey } from "./sessionIdentity";
 import { t } from "../i18n";
 
 export type WorkspaceItem = { key: string; kind: "profile" | "file"; target: string; instanceId?: string; title: string; pinned?: boolean; customTitle?: boolean };
@@ -16,7 +16,7 @@ export function captureWorkspace(name: string, tabs: Tab[], profiles: types.Prof
   for (const tab of tabs) {
     let item: WorkspaceItem | undefined;
     if (tab.type === "markdown" && tab.markdownSource !== "remote" && tab.filePath) item = { key: `f:${workspacePathKey(tab.filePath)}`, kind: "file", target: tab.filePath, title: tab.title };
-    else if (!tab.local && tab.type !== "markdown" && profiles.some((p) => p.id === tab.profileId)) item = { key: `p:${terminalKey(tab.profileId, tab.instanceId)}`, kind: "profile", target: tab.profileId, instanceId: tab.instanceId, title: tab.title };
+    else if (isHostTerminal(tab) && profiles.some((p) => p.id === tab.profileId)) item = { key: `p:${terminalKey(tab.profileId, tab.instanceId)}`, kind: "profile", target: tab.profileId, instanceId: tab.instanceId, title: tab.title };
     if (!item) continue;
     tabKeys.set(tab.id, item.key);
     if (!items.some((i) => i.key === item.key)) items.push({ ...item, pinned: tab.pinned, customTitle: tab.customTitle });
@@ -59,9 +59,9 @@ export function applyWorkspace(workspace: NamedWorkspace, current: Tab[], connec
   for (const item of workspace.items) {
     if (item.kind === "profile") {
       const id = connected.get(terminalKey(item.target, item.instanceId));
-      let index = tabs.findIndex((tab) => tab.id === id);
+      let index = tabs.findIndex((tab) => tab.id === id && isHostTerminal(tab));
       // Authentication for another server can outlast this server's reconnect.
-      if (id && index < 0) index = tabs.findIndex((tab) => tab.type !== "markdown" && !tab.local && sameTerminal(tab, item.target, item.instanceId) && ["connected", "connecting", "restoring", "reconnecting"].includes(tab.state));
+      if (id && index < 0) index = tabs.findIndex((tab) => sameTerminal(tab, item.target, item.instanceId) && ["connected", "connecting", "restoring", "reconnecting"].includes(tab.state));
       if (id && index >= 0) {
         const tab = tabs[index];
         tabs[index] = { ...tab, pinned: item.pinned, customTitle: item.customTitle, title: item.customTitle || tab.customTitle ? item.title : tab.title };

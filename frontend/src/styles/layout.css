@@ -56,28 +56,85 @@
   width: 7px;
   cursor: col-resize;
   background: transparent;
-  transition: background var(--dur-fast) var(--ease);
 }
 
-.rail-resizer:hover,
-.rail-resizer:focus-visible,
-.app-shell[data-resizing="true"] .rail-resizer {
-  background: linear-gradient(
-    to right,
-    transparent,
-    color-mix(in srgb, var(--accent) 55%, transparent)
-  );
+.rail-resizer:focus-visible {
+  box-shadow: none;
 }
 
-.app-shell[data-collapsed="true"] .side-content {
+.rail-resizer::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: 2px;
+  background: color-mix(in srgb, var(--accent) 68%, var(--border-strong));
+  opacity: 0;
+  transition: opacity 140ms var(--ease) 90ms;
+}
+
+.rail-resizer::after {
+  content: "";
+  position: absolute;
+  top: 50%;
+  right: 1px;
+  width: 3px;
+  height: 28px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--accent) 72%, var(--muted));
+  transform: translateY(-50%) scaleY(0.7);
+  opacity: 0;
+  transition:
+    opacity 140ms var(--ease) 90ms,
+    transform 160ms var(--ease-out) 90ms;
+}
+
+.rail-resizer:hover::before,
+.rail-resizer:focus-visible::before {
+  opacity: 0.9;
+}
+
+.rail-resizer:hover::after,
+.rail-resizer:focus-visible::after {
+  opacity: 0.95;
+  transform: translateY(-50%) scaleY(1);
+}
+
+.app-shell[data-resizing="true"] .rail-resizer::before,
+.app-shell[data-resizing="true"] .rail-resizer::after {
+  opacity: 1;
+  transition-delay: 0ms;
+}
+
+.app-shell[data-resizing="true"] .rail-resizer::after {
+  transform: translateY(-50%) scaleY(1.12);
+}
+
+/* Snap the terminal grid to its final size once. The inert outgoing panel
+   folds over the resized stage until visibility switches off. */
+.app-shell[data-collapsed="true"] .left-rail {
+  overflow: visible;
+}
+
+.app-shell[data-collapsed="true"] .left-rail > .side-content {
+  position: relative;
+  z-index: 3;
   visibility: hidden;
   opacity: 0;
+  translate: -8px 0;
   pointer-events: none;
+  background: var(--panel);
+  transition:
+    opacity var(--dur-exit) var(--ease-in),
+    translate var(--dur-exit) var(--ease-in),
+    visibility 0s var(--dur-exit);
 }
 
 .app-shell[data-collapsed="false"] .left-rail > .side-content {
-  /* Transition only after a collapsed state; initial mount stays fully visible. */
-  transition: opacity 120ms ease-out;
+  transition:
+    opacity var(--dur) var(--ease-out),
+    translate var(--dur-panel) var(--ease-out);
 }
 
 /* Keep hidden content at the shared panel width so collapse does not squash
@@ -171,3 +228,61 @@
 /* The tab bar no longer carries a sidebar affordance and the brand row is gone:
    the activity rail is always visible and its bottom button is the only panel
    toggle. */
+
+.cmd-category-strip {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  overflow-x: auto;
+  padding-bottom: 2px;
+  scrollbar-width: none;
+}
+
+.cmd-category-strip::-webkit-scrollbar {
+  display: none;
+}
+
+.cmd-category-indicator {
+  position: absolute;
+  top: 0;
+  left: 0;
+  z-index: 0;
+  pointer-events: none;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--accent) 44%, var(--border));
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  will-change: transform, width;
+}
+
+.cmd-category-chip {
+  position: relative;
+  z-index: 1;
+  flex: 0 0 auto;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--border) 84%, transparent);
+  background: color-mix(in srgb, var(--panel-soft) 68%, transparent);
+  color: var(--muted);
+  font-size: 10.5px;
+  font-weight: 560;
+  white-space: nowrap;
+  transition: background var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), transform var(--dur-press) var(--ease-snappy);
+}
+
+.cmd-category-chip:hover {
+  color: var(--text);
+  border-color: color-mix(in srgb, var(--accent) 32%, var(--border));
+}
+
+.cmd-category-chip-active {
+  color: var(--accent);
+  font-weight: 660;
+  border-color: color-mix(in srgb, var(--accent) 44%, var(--border));
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+}
+
+.cmd-category-strip[data-indicator-ready="true"] .cmd-category-chip-active {
+  background: transparent;
+  border-color: transparent;
+}

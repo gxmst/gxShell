@@ -1,8 +1,13 @@
-import { ArrowDownToLine, ArrowUpFromLine, CheckCircle2, Columns2, Download, ExternalLink, FolderOpen, Pause, Play, RefreshCw, Upload, X } from "lucide-react";
+import { ArrowDownToLine, ArrowUpFromLine, Columns2, Download, ExternalLink, FolderOpen, Pause, Play, Upload, X } from "lucide-react";
+import { useState } from "react";
 import { useTransfers } from "../../hooks/useTransfers";
 import { t } from "../../i18n";
 import { formatBytes, formatFileSize } from "../../utils/format";
 import { FloatingCard } from "../FloatingCard/FloatingCard";
+import { TransferHistory } from "./TransferHistory";
+import { ConfirmDialog } from "../modals/ConfirmDialog";
+import { inTransferScope } from "../../utils/transferScope";
+import "../../styles/sftp.css";
 
 function formatEta(seconds: number): string {
   const whole = Math.max(0, Math.round(seconds));
@@ -17,6 +22,7 @@ function formatEta(seconds: number): string {
 export function TransferCenter(props: {
   locale: string;
   sessionId?: string;
+  runtimeId?: string;
   initialLeft?: number;
   initialTop?: number;
   onOpenWindow?: () => void;
@@ -26,17 +32,27 @@ export function TransferCenter(props: {
   onUpload?: () => void;
 } & ({ standalone: true } | { standalone?: false; onClose: () => void })) {
   const lang = props.locale;
-  const { transfers, history, activeCount, cancelTransfer, pauseTransfer, resumeTransfer, retryTransfer, clearHistory } = useTransfers();
+  const { transfers, activeCount, speedLimit, setSpeedLimit, cancelTransfer, pauseTransfer, resumeTransfer } = useTransfers();
+  const [busy, setBusy] = useState(false);
+  const [cancelJobs, setCancelJobs] = useState<string[] | null>(null);
 
-  const active = Object.entries(transfers).filter(([, tr]) => !props.sessionId || tr.sessionId === props.sessionId);
-  const recent = history.filter((h) => !props.sessionId || h.sessionId === props.sessionId).slice(0, 20);
+  const active = Object.entries(transfers).filter(([, tr]) => !props.sessionId || inTransferScope(tr, props.sessionId, props.runtimeId));
   const visibleActiveCount = props.sessionId ? active.length : activeCount;
 
   const control = async (operation: Promise<boolean>) => {
     if (!await operation) props.onError?.(t(lang, "transferActionFailed"));
   };
+  const controlAll = async (operation: (id: string) => Promise<boolean>, ids: string[]) => {
+    setBusy(true);
+    try {
+      const results = await Promise.all(ids.map(operation));
+      if (results.some(ok => !ok)) props.onError?.(t(lang, "transferActionFailed"));
+    } finally { setBusy(false); }
+  };
+  const speedOptions = [0, 256 * 1024, 1024 * 1024, 5 * 1024 * 1024, 10 * 1024 * 1024, 25 * 1024 * 1024, 50 * 1024 * 1024];
+  if (!speedOptions.includes(speedLimit)) speedOptions.push(speedLimit);
   const content = (
-      <div className="xfer-center">
+      <div className={props.standalone ? "xfer-center xfer-center-standalone" : "xfer-center"}>
         <div className="xfer-center-header">
           <div>
             <div className="xfer-center-title">{t(lang, "transferManager")}</div>
@@ -59,6 +75,30 @@ export function TransferCenter(props: {
           {props.onOpenFiles && <button className="btn-secondary xfer-action" onClick={props.onOpenFiles}><FolderOpen size={13}/> {t(lang, "remoteFiles")}</button>}
         </div>
 
+        <label className="xfer-speed-limit" title={t(lang, "transferSpeedLimitHint")}>
+          <span>{t(lang, "transferSpeedLimit")}</span>
+          <select value={speedLimit} disabled={busy} onChange={async event => {
+            setBusy(true);
+            try { await control(setSpeedLimit(Number(event.target.value))); }
+            finally { setBusy(false); }
+          }}>
+            {speedOptions.sort((a, b) => a - b).map(value => <option key={value} value={value}>
+              {value === 0 ? t(lang, "transferUnlimited") : value < 1024 * 1024 ? (value / 1024) + " KiB/s" : (value / (1024 * 1024)) + " MiB/s"}
+            </option>)}
+          </select>
+        </label>
+        {active.length > 1 && <div className="xfer-bulk-actions">
+          <button disabled={busy || active.every(([, tr]) => tr.paused)} onClick={() => void controlAll(pauseTransfer, active.filter(([, tr]) => !tr.paused).map(([id]) => id))}>
+            <Pause size={13} />{t(lang, "transferPauseAll")}
+          </button>
+          <button disabled={busy || active.every(([, tr]) => !tr.paused)} onClick={() => void controlAll(resumeTransfer, active.filter(([, tr]) => tr.paused).map(([id]) => id))}>
+            <Play size={13} />{t(lang, "transferResumeAll")}
+          </button>
+          <button disabled={busy} onClick={() => setCancelJobs(active.map(([id]) => id))}>
+            <X size={13} />{t(lang, "transferCancelAll")}
+          </button>
+        </div>}
+
         <div className="xfer-center-section">
           <div className="xfer-center-section-title">{t(lang, "transferProgress")}</div>
           {active.length === 0 ? (
@@ -69,11 +109,11 @@ export function TransferCenter(props: {
           ) : (
             <div className="xfer-center-list">
               {active.map(([key, tr]) => {
-                const pct = tr.total > 0 ? Math.round((tr.done / tr.total) * 100) : 0;
+                const pct = tr.total > 0 ? Math.max(0, Math.min(100, Math.round((tr.done / tr.total) * 100))) : 0;
                 const name = tr.path.split(/[\\/]/).pop() || tr.path;
                 const isUp = tr.direction === "upload";
-                const speed = tr.speed && tr.speed > 0 ? formatBytes(tr.speed) : "—";
-                const eta = tr.eta && tr.eta > 0 ? formatEta(tr.eta) : "—";
+                const speed = !tr.paused && tr.speed && tr.speed > 0 ? formatBytes(tr.speed) : "—";
+                const eta = !tr.paused && tr.eta && tr.eta > 0 ? formatEta(tr.eta) : "—";
                 return (
                   <div key={key} className="xfer-center-item">
                     <div className="xfer-center-item-top">
@@ -81,19 +121,22 @@ export function TransferCenter(props: {
                         ? <ArrowUpFromLine size={13} className="text-warn shrink-0" />
                         : <ArrowDownToLine size={13} className="text-accent shrink-0" />}
                       <span className="xfer-center-item-name" title={tr.path}>{name}</span>
-                      <span className="xfer-center-item-pct">{pct}%</span>
+                      <span className="xfer-center-item-pct">{tr.total > 0 ? pct + "%" : "—"}</span>
                       <button
                         className="mini-btn"
+                        disabled={busy}
                         onClick={() => void control(tr.paused ? resumeTransfer(tr.jobId) : pauseTransfer(tr.jobId))}
                         title={tr.paused ? t(lang, "resume") : t(lang, "pause")}
+                        aria-label={tr.paused ? t(lang, "resume") : t(lang, "pause")}
                       >
                         {tr.paused ? <Play size={11} /> : <Pause size={11} />}
                       </button>
-                      <button className="mini-btn" onClick={() => void control(cancelTransfer(tr.jobId))} title={t(lang, "cancel")}>
+                      <button className="mini-btn" disabled={busy} onClick={() => void control(cancelTransfer(tr.jobId))} title={t(lang, "cancel")} aria-label={t(lang, "cancel")}>
                         <X size={11} />
                       </button>
                     </div>
-                    <div className="xfer-center-track">
+                    <div className="xfer-center-track" role="progressbar" aria-label={name}
+                      aria-valuemin={0} aria-valuemax={100} aria-valuenow={tr.total > 0 ? pct : undefined}>
                       <div
                         className={isUp ? "xfer-center-fill upload" : "xfer-center-fill"}
                         style={{ width: `${pct}%` }}
@@ -112,41 +155,16 @@ export function TransferCenter(props: {
           )}
         </div>
 
-        <div className="xfer-center-section">
-          <div className="xfer-center-section-title">
-            <span>{t(lang, "transferHistory")}</span>
-            {recent.length > 0 && (
-              <button className="text-button" onClick={() => void clearHistory(props.sessionId || "").catch(err => props.onError?.(String(err)))}>{t(lang, "clearHistory")}</button>
-            )}
-          </div>
-          {recent.length === 0 ? (
-            <div className="xfer-center-empty compact">
-              <span>{t(lang, "noTransferHistory")}</span>
-            </div>
-          ) : (
-            <div className="xfer-center-list">
-              {recent.map((h) => (
-                <div key={h.key} className="xfer-center-history">
-                  {h.ok
-                    ? <CheckCircle2 size={12} className="text-ok shrink-0" />
-                    : <X size={12} className="text-bad shrink-0" />}
-                  {h.direction === "upload"
-                    ? <ArrowUpFromLine size={12} className="text-muted shrink-0" />
-                    : <ArrowDownToLine size={12} className="text-muted shrink-0" />}
-                  <span className="xfer-center-item-name" title={h.path}>{h.name}</span>
-                  <span className={h.ok ? "text-ok text-[10px]" : "text-bad text-[10px]"} title={h.error}>
-                    {h.ok ? t(lang, "transferComplete") : h.status === "cancelled" ? t(lang, "transferCancelled") : t(lang, "transferFailed")}
-                  </span>
-                  {!h.ok && h.retryable && h.sourcePath && h.targetPath && (
-                    <button className="mini-btn" onClick={() => void control(retryTransfer(h))} title={t(lang, "retry")}>
-                      <RefreshCw size={11} />
-                    </button>
-                  )}
-                </div>
-              ))}
-            </div>
-          )}
-        </div>
+        <TransferHistory key={props.sessionId} sessionId={props.sessionId || ""} runtimeId={props.runtimeId}
+          lang={lang} allowAll={!props.standalone} />
+        {cancelJobs && <ConfirmDialog locale={lang} title={t(lang, "transferCancelAll")}
+          body={t(lang, "transferCancelAllBody", { count: String(cancelJobs.length) })}
+          confirmText={t(lang, "transferCancelAll")}
+          onClose={() => setCancelJobs(null)} onConfirm={async () => {
+            // Cancel only the jobs shown when the user opened the dialog.
+            await controlAll(cancelTransfer, cancelJobs.filter(id => id in transfers));
+            setCancelJobs(null);
+          }} />}
       </div>
   );
   if (props.standalone) return content;

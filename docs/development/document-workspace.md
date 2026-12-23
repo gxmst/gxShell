@@ -38,10 +38,11 @@ The sorted listing is reused while filtering, using one locale collator. Only
 200 rows render at a time; pagination keeps the full count, filtering searches
 the full listing, and revealing the active document selects its page directly.
 
-Tabs use bounded content widths with extra room for the active title. A resize
-observer keeps the active tab inside the strip without scrolling the workspace.
-The all-tabs menu is clamped to the viewport, wraps complete names and displays
-host/path details, with filtering by title, hostname, path or server group.
+Visible tabs share the width of their pinned or regular lane. A resize observer
+recalculates how many fit and keeps the active tab in its lane by using the last
+visible slot when needed. The all-tabs menu is clamped to the viewport, wraps
+complete names and displays host/path details, with filtering by title, hostname,
+path or server group. The toolbar count shows how many tabs are folded away.
 The picker is a non-modal dialog containing a search field and ordinary buttons.
 Arrows and Home/End move through results; Enter selects, and Escape returns focus.
 Composition events (including the key-code 229 fallback) do not select, navigate

@@ -181,6 +181,70 @@ func TestTransferSnapshotSurvivesWindowCloseAndScopedHistoryClear(t *testing.T) 
 	}
 }
 
+func TestClearTransferHistoryChecksConfirmedRowsAtCapacity(t *testing.T) {
+	m := &Manager{}
+	finish := func(session string) {
+		job := m.beginTransfer(session, "/report.csv", "download")
+		m.finishTransfer(job, nil, 10, 10)
+	}
+	for range 50 {
+		finish("A")
+	}
+	revisions := func(session string) []uint64 {
+		var ids []uint64
+		events := m.TransferSnapshot().Events
+		for i := len(events) - 1; i >= 0; i-- {
+			if events[i]["sessionId"] == session {
+				ids = append(ids, events[i]["revision"].(uint64))
+			}
+		}
+		return ids
+	}
+	confirmed := revisions("A")
+	finish("A")
+	before := m.TransferSnapshot()
+	if len(confirmed) != 50 || len(before.Events) != 50 {
+		t.Fatal("expected a full journal before and after the 51st completion")
+	}
+	if m.ClearTransferHistoryIfCurrent("A", "", confirmed) || m.ClearTransferHistoryIfCurrent("", "", nil) {
+		t.Fatal("accepted a stale or missing confirmation")
+	}
+	if after := m.TransferSnapshot(); after.Revision != before.Revision || len(after.Events) != 50 {
+		t.Fatal("rejected clear changed the journal")
+	}
+	finish("B")
+	confirmed = revisions("B")
+	finish("A")
+	if !m.ClearTransferHistoryIfCurrent("B", "", confirmed) || len(revisions("B")) != 0 || len(revisions("A")) != 49 {
+		t.Fatal("unrelated completion interfered with scoped clear")
+	}
+	if !m.ClearTransferHistoryIfCurrent("", "", revisions("A")) || len(m.TransferSnapshot().Events) != 0 {
+		t.Fatal("current global confirmation did not clear history")
+	}
+}
+
+func TestClearReconnectedTransferHistoryIsolatesSiblingTerminal(t *testing.T) {
+	m := &Manager{}
+	finish := func(session, runtime string) uint64 {
+		job := m.beginTransfer(session, "/report.csv", "download")
+		job.runtimeID = runtime
+		m.finishTransfer(job, nil, 10, 10)
+		return m.TransferSnapshot().Revision
+	}
+	old := finish("old", "profile:one")
+	finish("sibling", "profile:one:terminal:two")
+	current := finish("new", "profile:one")
+	if m.ClearTransferHistoryIfCurrent("new", "profile:one", []uint64{current}) {
+		t.Fatal("accepted an incomplete confirmation after reconnect")
+	}
+	if !m.ClearTransferHistoryIfCurrent("new", "profile:one", []uint64{current, old}) {
+		t.Fatal("failed to clear confirmed history across reconnect")
+	}
+	if events := m.TransferSnapshot().Events; len(events) != 1 || events[0]["sessionId"] != "sibling" {
+		t.Fatal("history from a second terminal must be retained")
+	}
+}
+
 func TestTerminalTransferRejectsLatePausedEvent(t *testing.T) {
 	var events []map[string]any
 	m := &Manager{emit: func(_ string, data any) {

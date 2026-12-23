@@ -33,7 +33,7 @@ jobs:
           cache: npm
           cache-dependency-path: frontend/package-lock.json
 
-      - name: Verify tag version
+      - name: Verify tag version and extract release notes
         shell: pwsh
         run: |
           $source = Get-Content backend/version/version.go -Raw
@@ -44,6 +44,14 @@ jobs:
           if ("v$version" -ne $env:GITHUB_REF_NAME) {
             throw "Tag $env:GITHUB_REF_NAME does not match application version $version"
           }
+          $changelog = Get-Content -LiteralPath CHANGELOG.md -Raw -Encoding utf8
+          $heading = "^## \[$([regex]::Escape($version))\]"
+          $sections = @($changelog -split '(?m)(?=^## \[)' | Where-Object { $_ -match $heading })
+          if ($sections.Count -ne 1) { throw "Expected one CHANGELOG section for $version" }
+          # The release title includes the version. Ignore trailing link definitions.
+          $changes = ($sections[0] -split '\r?\n' | Select-Object -Skip 1 | Where-Object { $_ -notmatch '^\[[0-9]' }) -join "`n"
+          if (-not $changes.Trim()) { throw "Empty CHANGELOG section for $version" }
+          $changes.Trim() | Set-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'gxshell-changes.md') -Encoding utf8
           Write-Output "Releasing gxShell v$version"
 
       - name: Install frontend dependencies
@@ -168,30 +176,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $source = Get-Content backend/version/version.go -Raw
-          $null = $source -match 'const\s+Version\s*=\s*"([^"]+)"'
-          $version = $Matches[1]
-          $lines = @(Get-Content CHANGELOG.md)
-          $start = -1
-          for ($i = 0; $i -lt $lines.Count; $i++) {
-            if ($lines[$i] -match "^## \[$([regex]::Escape($version))\]") {
-              $start = $i
-              break
-            }
-          }
-          if ($start -lt 0) { throw "No CHANGELOG section found for $version" }
-          $end = $lines.Count
-          for ($i = $start + 1; $i -lt $lines.Count; $i++) {
-            if ($lines[$i] -match '^## \[') {
-              $end = $i
-              break
-            }
-          }
-          # Drop the "## [x.y.z] - date" heading (the release title already says
-          # it) and the trailing "[x.y.z]: <url>" link definition (it points at
-          # this very release).
-          $section = @($lines[($start + 1)..($end - 1)] | Where-Object { $_ -notmatch '^\[[0-9]' })
-          $changes = (($section -join "`n").Trim())
+          $version = $env:GITHUB_REF_NAME.Substring(1)
+          $changes = (Get-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'gxshell-changes.md') -Raw -Encoding utf8).Trim()
           $tick = [char]0x60
           # An array joined with newlines rather than a here-string: a here-string
           # terminator cannot be indented, and every line here is indented by the

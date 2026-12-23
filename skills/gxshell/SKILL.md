@@ -79,6 +79,13 @@ after a restart, timeout or expired request record.
 
 ## Respect authorization and protect credentials
 
+Be mindful of irreversible operations (deleting files or data, overwriting
+configurations, firewall/routing changes, or restarting critical services).
+Whenever practical, create a backup or snapshot before making changes (for
+example `cp -a /etc/nginx/nginx.conf /etc/nginx/nginx.conf.bak.$(date +%Y%m%d%H%M%S)`
+or saving current rules/state), and verify the resulting remote state afterwards
+rather than assuming exit code 0 means success.
+
 Current CLI approvals use risk tiers T0–T3, scoped trust and a separate **Full
 trust for 1 hour** option. Inspect `riskTier`, `approval`, `blockedBy`, `reason`
 and `detail`; do not infer approval behavior from an old command-name whitelist.

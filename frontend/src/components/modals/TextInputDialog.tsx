@@ -1,17 +1,18 @@
 import { useState } from "react";
 import { PencilLine } from "lucide-react";
-import { DialogHeader, ModalShell, Label } from "./ModalShell";
+import { DialogHeader, ModalShell, Label, ModalDismissButton } from "./ModalShell";
 import { t } from "../../i18n";
 import { isImeComposing } from "../../utils/ime";
 
-export function TextInputDialog({ title, label, initialValue = "", confirmText, locale = "en", onSubmit, onClose }: { title: string; label: string; initialValue?: string; confirmText?: string; locale?: string; onSubmit: (value: string) => void; onClose: () => void }) {
+export function TextInputDialog({ title, label, initialValue = "", confirmText, locale = "en", busy = false, onSubmit, onClose }: { title: string; label: string; initialValue?: string; confirmText?: string; locale?: string; busy?: boolean; onSubmit: (value: string) => void; onClose: () => void }) {
   const [value, setValue] = useState(initialValue);
   return (
-    <ModalShell onClose={onClose} compact ariaLabel={title}>
+    <ModalShell onClose={() => { if (!busy) onClose(); }} animateClose={!busy} compact ariaLabel={title}>
       <DialogHeader icon={<PencilLine size={15} />} title={title} />
       <Label text={label}>
         <input
           autoFocus
+          disabled={busy}
           className="input"
           value={value}
           onChange={(e) => setValue(e.target.value)}
@@ -24,8 +25,8 @@ export function TextInputDialog({ title, label, initialValue = "", confirmText, 
         />
       </Label>
       <div className="dialog-footer">
-        <button className="btn-secondary" onClick={onClose}>{t(locale, "cancel")}</button>
-        <button className="btn-primary" disabled={!value.trim()} onClick={() => onSubmit(value.trim())}>{confirmText || t(locale, "save")}</button>
+        <ModalDismissButton className="btn-secondary" disabled={busy}>{t(locale, "cancel")}</ModalDismissButton>
+        <button className="btn-primary" disabled={busy || !value.trim()} onClick={() => onSubmit(value.trim())}>{busy ? t(locale, "loading") : (confirmText || t(locale, "save"))}</button>
       </div>
     </ModalShell>
   );

@@ -2,7 +2,7 @@ export type TerminalPasteRisk = {
   characters: number;
   lines: number;
   preview: string;
-  reason: "multiline" | "large";
+  reason: "multiline" | "large" | "prod-exec";
 };
 
 export function terminalPasteTargets(sessionId: string, broadcast?: { enabled: boolean; targets: string[] }): string[] {
@@ -20,7 +20,7 @@ export function sameTerminalPasteTargets(left: readonly string[], right: readonl
 const MAX_PREVIEW_CHARACTERS = 1200;
 const LARGE_PASTE_CHARACTERS = 1000;
 
-export function analyzeTerminalPaste(text: string, alternateScreen = false): TerminalPasteRisk | null {
+export function analyzeTerminalPaste(text: string, alternateScreen = false, isProd = false): TerminalPasteRisk | null {
   if (!text || alternateScreen) return null;
   const normalized = text.replace(/\r\n?/g, "\n");
   // Count the lines that actually carry a command. Selecting one whole line
@@ -30,13 +30,14 @@ export function analyzeTerminalPaste(text: string, alternateScreen = false): Ter
   // common paste there is.
   const commandLines = normalized.split("\n").filter((line) => line.trim().length > 0);
   const hasMultipleCommands = commandLines.length > 1;
-  if (!hasMultipleCommands && normalized.length <= LARGE_PASTE_CHARACTERS) return null;
+  const hasProdNewline = isProd && normalized.includes("\n") && commandLines.length >= 1;
+  if (!hasMultipleCommands && !hasProdNewline && normalized.length <= LARGE_PASTE_CHARACTERS) return null;
 
   const clipped = normalized.slice(0, MAX_PREVIEW_CHARACTERS);
   return {
     characters: normalized.length,
     lines: commandLines.length || 1,
     preview: clipped + (clipped.length < normalized.length ? "\n..." : ""),
-    reason: hasMultipleCommands ? "multiline" : "large",
+    reason: hasMultipleCommands ? "multiline" : hasProdNewline ? "prod-exec" : "large",
   };
 }

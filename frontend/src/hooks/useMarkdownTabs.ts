@@ -13,6 +13,7 @@ import type { Drawer, MarkdownOpenTarget, RecentMarkdownItem, Tab } from "../typ
 import { isWindowsPlatform } from "../utils/clipboard";
 import { usePersistedState } from "./usePersistedState";
 import { t } from "../i18n";
+import { isRemoteSession } from "../utils/sessionIdentity";
 import { documentDirectory } from "../utils/textFiles";
 
 const normalizeLocalPath = (filePath: string) => filePath.replace(/\\/g, "/");
@@ -257,9 +258,7 @@ export function useMarkdownTabs({
       }
 
       const liveSession = tabsRef.current.find((tab) => (
-        tab.type !== "markdown" &&
-        (tab.id === item.sessionId || (!!item.profileId && tab.profileId === item.profileId)) &&
-        tab.state === "connected"
+        isRemoteSession(tab) && (tab.id === item.sessionId || (!!item.profileId && tab.profileId === item.profileId))
       ));
       if (!liveSession) {
         notify(t(language, "connectServerFirstTextFile"), "info");

@@ -150,14 +150,17 @@ function ToolCallBlock({ tc, result, onApprove, onReject, lang, disabled, disabl
 
   const isCommand = tc.function.name === "execute_command";
   const isReadFile = tc.function.name === "read_file";
-  const cmdText = isCommand ? args.command : isReadFile ? `cat ${args.path}` : tc.function.arguments;
+  const isRunbookSearch = tc.function.name === "search_runbooks";
+  const cmdText = isCommand ? args.command : isReadFile ? `cat ${args.path}` : isRunbookSearch ? String(args.query || "") : tc.function.arguments;
 
   return (
     <div className="ai-tool-call">
       <div className="ai-tool-call-header">
         <Play size={10} className="text-accent" />
-        <span className="text-[10px] font-semibold">{isCommand ? t(lang, "aiToolExecute") : isReadFile ? t(lang, "aiToolReadFile") : tc.function.name}</span>
-        <span className="ai-tool-target" title={targetLabel}>@ {targetLabel}</span>
+        <span className="text-[10px] font-semibold">
+          {isCommand ? t(lang, "aiToolExecute") : isReadFile ? t(lang, "aiToolReadFile") : isRunbookSearch ? t(lang, "aiToolSearchRunbooks") : tc.function.name}
+        </span>
+        {!isRunbookSearch && <span className="ai-tool-target" title={targetLabel}>@ {targetLabel}</span>}
       </div>
       <code className="ai-tool-call-cmd">{cmdText}</code>
       {result?.executed && (result.rejected

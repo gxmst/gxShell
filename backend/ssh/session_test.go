@@ -31,6 +31,21 @@ func TestSSHAddress(t *testing.T) {
 	}
 }
 
+func TestIsWindowsOpenSSHVersion(t *testing.T) {
+	for _, tc := range []struct {
+		version string
+		want    bool
+	}{
+		{version: "SSH-2.0-OpenSSH_for_Windows_9.5", want: true},
+		{version: "SSH-2.0-OpenSSH-Windows_8.1", want: true},
+		{version: "SSH-2.0-OpenSSH_9.5", want: false},
+	} {
+		if got := IsWindowsOpenSSHVersion(tc.version); got != tc.want {
+			t.Errorf("IsWindowsOpenSSHVersion(%q) = %v, want %v", tc.version, got, tc.want)
+		}
+	}
+}
+
 func TestLimitedBufferTruncates(t *testing.T) {
 	buf := newLimitedBuffer(5)
 	if n, err := buf.Write([]byte("hello")); err != nil || n != 5 {

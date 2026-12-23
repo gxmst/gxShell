@@ -1,24 +1,33 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { CancelTransfer, ClearTransferHistory, GetTransferSnapshot, DownloadFileWithPolicy, PauseTransfer, ResumeTransfer, UploadFileWithPolicy } from "../../wailsjs/go/app/App";
+import { CancelTransfer, ClearTransferHistoryIfCurrent, GetTransferSnapshot, DownloadFileWithPolicy, PauseTransfer, ResumeTransfer, UploadFileWithPolicy, SetTransferSpeedLimit } from "../../wailsjs/go/app/App";
 import { EventsOn } from "../../wailsjs/runtime/runtime";
-import { TransfersContext, transferName, normalizeEvent, type Transfer, type TransferHistoryItem } from "./useTransfers";
+import { TransfersContext, transferName, normalizeEvent, type RetryItem, type Transfer, type TransferHistoryItem } from "./useTransfers";
+import { inTransferScope, retrySessionId, type TransferSession } from "../utils/transferScope";
 
 type TransfersProviderProps = {
   children: ReactNode;
-  /** Resolve a historical transfer to the currently connected transport. */
-  resolveSessionId?: (item: Pick<TransferHistoryItem, "sessionId" | "runtimeId" | "profileId">) => string | undefined;
+  sessions?: readonly TransferSession[];
 };
 
-export function TransfersProvider({ children, resolveSessionId }: TransfersProviderProps) {
+export function TransfersProvider({ children, sessions }: TransfersProviderProps) {
   const [transfers, setTransfers] = useState<Record<string, Transfer>>({});
   const [history, setHistory] = useState<TransferHistoryItem[]>([]);
+  const [speedLimit, setSpeedLimitState] = useState(0);
   const lastSequences = useRef(new Map<string, number>());
   const terminalJobs = useRef(new Set<string>());
 
   useEffect(() => {
     let live = true;
     let snapshotRevision = 0;
+    let speedRevision = -1;
+    const applySpeed = (limit: number, revision: number) => {
+      if (!live || revision < speedRevision) return;
+      speedRevision = revision;
+      setSpeedLimitState(Math.max(0, limit || 0));
+    };
+    const offSpeed = EventsOn("sftp:speed-limit", (event: { bytesPerSecond: number; revision: number }) => applySpeed(event.bytesPerSecond, event.revision));
     const cleared = new Map<string, number>();
+    const clearedRuntimes = new Map<string, number>();
     const apply = (raw: Partial<Transfer>) => {
       const data = normalizeEvent(raw);
       if (!data) return;
@@ -69,7 +78,9 @@ export function TransfersProvider({ children, resolveSessionId }: TransfersProvi
         delete next[data.jobId];
         return next;
       });
-      if (data.revision && data.revision <= (Math.max(cleared.get("") || 0, cleared.get(data.sessionId) || 0))) return;
+      const clearedThrough = Math.max(cleared.get("") || 0, cleared.get(data.sessionId) || 0,
+        clearedRuntimes.get(data.runtimeId || "") || 0);
+      if (data.revision && data.revision <= clearedThrough) return;
       setHistory((prev) => {
         // Terminal delivery is idempotent. This also protects React dev-mode
         // listener remounts from creating duplicate history rows.
@@ -97,9 +108,10 @@ export function TransfersProvider({ children, resolveSessionId }: TransfersProvi
         return [item, ...prev].sort((a, b) => (b.revision || 0) - (a.revision || 0)).slice(0, 50);
       });
     };
-    const clear = (sessionId: string, revision: number) => {
+    const clear = (sessionId: string, revision: number, runtimeId?: string) => {
       cleared.set(sessionId, Math.max(revision, cleared.get(sessionId) || 0));
-      setHistory(prev => prev.filter(item => (!!sessionId && item.sessionId !== sessionId) || (item.revision || 0) > revision));
+      if (runtimeId) clearedRuntimes.set(runtimeId, Math.max(revision, clearedRuntimes.get(runtimeId) || 0));
+      setHistory(prev => prev.filter(item => !inTransferScope(item, sessionId, runtimeId) || (item.revision || 0) > revision));
     };
     // Subscribe before fetching. Replay only events newer than the snapshot,
     // including history clears that raced a window opening.
@@ -109,12 +121,13 @@ export function TransfersProvider({ children, resolveSessionId }: TransfersProvi
       if (queued && revision) queued.push({revision, apply: action});
       else action();
     };
-    const offClear = EventsOn("sftp:history-cleared", ({ sessionId, revision }: { sessionId: string; revision: number }) =>
-      receive(revision, () => clear(sessionId, revision)));
+    const offClear = EventsOn("sftp:history-cleared", ({ sessionId, runtimeId, revision }: { sessionId: string; runtimeId?: string; revision: number }) =>
+      receive(revision, () => clear(sessionId, revision, runtimeId)));
     const off = EventsOn("sftp:progress", (raw: Partial<Transfer>) => receive(raw.revision || 0, () => apply(raw)));
     void Promise.resolve().then(GetTransferSnapshot).then(snapshot => {
       if (!live) return;
       snapshotRevision = snapshot.revision;
+      applySpeed(snapshot.speedLimit, snapshot.speedLimitRevision || 0);
       snapshot.events.forEach(apply);
     }).catch(() => { /* Live events can still populate the view. */ }).finally(() => {
       if (!live) return;
@@ -123,11 +136,17 @@ export function TransfersProvider({ children, resolveSessionId }: TransfersProvi
       });
       queued = null;
     });
-    return () => { live = false; off(); offClear(); };
+    return () => { live = false; off(); offClear(); offSpeed(); };
 
   }, []);
 
   const activeCount = useMemo(() => Object.keys(transfers).length, [transfers]);
+  const setSpeedLimit = useCallback(async (bytesPerSecond: number) => {
+    try {
+      await SetTransferSpeedLimit(bytesPerSecond);
+      return true;
+    } catch { return false; }
+  }, []);
 
   const cancelTransfer = useCallback(async (jobId: string) => {
     try {
@@ -153,9 +172,9 @@ export function TransfersProvider({ children, resolveSessionId }: TransfersProvi
     }
   }, []);
 
-  const retryTransfer = useCallback(async (item: Pick<TransferHistoryItem, "sessionId" | "runtimeId" | "profileId" | "sourcePath" | "targetPath" | "direction" | "overwrite" | "retryable">) => {
+  const retryTransfer = useCallback(async (item: RetryItem, choice?: string) => {
     if (!item.retryable || !item.sourcePath || !item.targetPath) return false;
-    const sessionId = resolveSessionId ? resolveSessionId(item) : item.sessionId;
+    const sessionId = sessions ? retrySessionId(item, sessions, choice) : item.sessionId;
     if (!sessionId) return false;
     try {
       if (item.direction === "upload") {
@@ -167,12 +186,12 @@ export function TransfersProvider({ children, resolveSessionId }: TransfersProvi
       return false;
     }
     return true;
-  }, [resolveSessionId]);
+  }, [sessions]);
 
-  const clearHistory = ClearTransferHistory;
+  const clearHistory = ClearTransferHistoryIfCurrent;
 
   return (
-    <TransfersContext.Provider value={{ transfers, history, activeCount, cancelTransfer, pauseTransfer, resumeTransfer, retryTransfer, clearHistory }}>
+    <TransfersContext.Provider value={{ sessions, transfers, history, activeCount, speedLimit, setSpeedLimit, cancelTransfer, pauseTransfer, resumeTransfer, retryTransfer, clearHistory }}>
       {children}
     </TransfersContext.Provider>
   );

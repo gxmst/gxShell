@@ -1,4 +1,4 @@
-package app
+package backup
 
 import (
 	"errors"
@@ -11,7 +11,8 @@ import (
 	"golang.org/x/crypto/ssh/knownhosts"
 )
 
-func mergeBackupKnownHosts(existing, incoming string) (string, int, []string, error) {
+// MergeKnownHosts validates the incoming keys and preserves existing trust.
+func MergeKnownHosts(existing, incoming string) (string, int, []string, error) {
 	file, err := os.CreateTemp("", "gxshell-host-keys-*")
 	if err != nil {
 		return "", 0, nil, err

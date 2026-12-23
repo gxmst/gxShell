@@ -4,6 +4,7 @@ import { ConnectLocal } from "../../wailsjs/go/app/App";
 import { types } from "../../wailsjs/go/models";
 import { useMarkdownTabs } from "./useMarkdownTabs";
 import { restoreProfilesInBatches, useSessions } from "./useSessions";
+import { useSessionWindows } from "./useSessionWindows";
 
 const appMocks = vi.hoisted(() => ({
   connect: vi.fn(),
@@ -15,6 +16,7 @@ const appMocks = vi.hoisted(() => ({
   stopMonitor: vi.fn(),
   listSessions: vi.fn(),
   events: new Map<string, (payload: unknown) => void>(),
+  reopenPanels: vi.fn(async () => undefined),
 }));
 
 vi.mock("../../wailsjs/runtime/runtime", () => ({
@@ -35,6 +37,7 @@ vi.mock("../../wailsjs/go/app/App", () => ({
   Disconnect: appMocks.disconnect,
   ListSessions: appMocks.listSessions,
   Reconnect: appMocks.reconnect,
+  ReopenSessionPanels: appMocks.reopenPanels,
   ReconnectWithSecrets: vi.fn(),
   StopMonitor: appMocks.stopMonitor,
   ListRemoteTextFilesInDir: vi.fn().mockResolvedValue([]),
@@ -90,6 +93,37 @@ describe("useSessions workspace restore", () => {
     vi.unstubAllGlobals();
   });
 
+  it("reconnects an expired detached session and retains its instance, window and workbench focus", async () => {
+    const profile = makeProfile("one");
+    const notify = vi.fn();
+    const disposeTerminal = vi.fn();
+    const { result } = renderHook(() => {
+      const windows = useSessionWindows(notify);
+      const sessions = useSessions({
+        profiles: [profile], notify, reload: async () => undefined, disposeTerminal,
+        restoreWorkspace: false, onSessionReplaced: windows.onSessionReplaced,
+      });
+      return { windows, sessions };
+    });
+    const old = { id: "old", title: "db", profileId: profile.id, instanceId: "second", state: "disconnected" };
+    const visible = { id: "work", title: "work", profileId: "work", state: "connected" };
+    act(() => {
+      result.current.sessions.setTabs([old, visible]);
+      result.current.sessions.setActiveTab(visible.id);
+      result.current.windows.detach(old.id);
+    });
+    appMocks.reconnect.mockRejectedValueOnce(new Error("session not found"));
+    appMocks.connectTerminal.mockResolvedValueOnce(new types.SessionInfo({ ...old, id: "new", state: "connected" }));
+    await act(async () => { await result.current.sessions.reconnectTab(old, { preserveActiveTab: true }); });
+    expect(appMocks.connectTerminal).toHaveBeenCalledWith(profile.id, "second", "", "", 120, 36);
+    expect(disposeTerminal).toHaveBeenCalledWith("old");
+    expect(result.current.sessions.tabs.map(tab => tab.id)).toEqual(["new", "work"]);
+    expect(result.current.sessions.activeTab).toBe("work");
+    expect(result.current.windows.floatingTabIds).toEqual(["new"]);
+    expect(localStorage.getItem("gx:floatingTabIds")).toBe('["new"]');
+    expect(appMocks.reopenPanels).toHaveBeenCalledWith("old", "new");
+  });
+
   it("preserves a later tab selection when a manual connection finishes", async () => {
     const profile = makeProfile("one");
     profile.rememberPassword = true;
@@ -126,6 +160,28 @@ describe("useSessions workspace restore", () => {
     act(() => result.current.setActiveTab("initial"));
     act(() => result.current.restoreActiveTab("saved"));
     expect(result.current.activeTab).toBe("initial");
+  });
+
+  it("keeps an attached command out of host restore, reconnect and closed history", async () => {
+    vi.useFakeTimers();
+    const profile = makeProfile("one");
+    profile.autoReconnect = true;
+    appMocks.disconnect.mockResolvedValue(undefined);
+    const { result } = renderHook(() => useSessions({
+      profiles: [profile], notify: vi.fn(), reload: vi.fn(async () => undefined),
+      disposeTerminal: vi.fn(), restoreWorkspace: true,
+    }));
+    const child = new types.SessionInfo({ id: "exec-123", profileId: "one", name: "container", state: "connected" });
+    await act(async () => result.current.attachExternalSession(child));
+    expect(localStorage.getItem("gx:workspaceProfiles")).toBe("[]");
+    act(() => appMocks.events.get("terminal:disconnected")?.({ ...child, state: "disconnected" }));
+    await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
+    expect(result.current.tabs[0].state).toBe("disconnected");
+    await act(async () => result.current.reconnectTab(result.current.tabs[0]));
+    await act(async () => { await result.current.closeTab(child.id); });
+    expect(result.current.closedTabCount).toBe(0);
+    expect(appMocks.connect).not.toHaveBeenCalled();
+    expect(appMocks.reconnect).not.toHaveBeenCalled();
   });
 
   it("keeps a shared replacement alive when manual reconnect supersedes an automatic attempt", async () => {

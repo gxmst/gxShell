@@ -1,13 +1,14 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { EventsOn } from "../../wailsjs/runtime/runtime";
 import { types } from "../../wailsjs/go/models";
-import { CreateProfile, DeleteProfile, DuplicateProfile, GetAppInfo, GetSettings, ListCommands, ListProfiles, UpdateProfile, UpdateSettings } from "../../wailsjs/go/app/App";
+import { CreateProfile, DeleteProfile, DuplicateProfile, GetAppInfo, GetSettings, ListCommands, ListProfiles, UpdateProfile, UpdatePreferences } from "../../wailsjs/go/app/App";
 import { appThemes } from "../constants";
 
 export function useProfiles(notify: (text: string, tone?: "info" | "error" | "success") => void) {
   const [profiles, setProfiles] = useState<types.Profile[]>([]);
   const [commands, setCommands] = useState<types.CommandTemplate[]>([]);
   const [settings, setSettings] = useState<types.AppSettings | null>(null);
+  const settingsRevision = useRef(0);
   const [appInfo, setAppInfo] = useState<Record<string, string>>({});
   const mounted = useRef(false);
 
@@ -23,11 +24,24 @@ export function useProfiles(notify: (text: string, tone?: "info" | "error" | "su
     if (mounted.current && revision === listRevision.current) setProfiles(list || []);
   }, []);
 
+  const normalizeLoadedSettings = useCallback((currentSettings: types.AppSettings) => {
+    const next = new types.AppSettings(currentSettings);
+    if (!appThemes.includes(next.themeName)) next.themeName = "Light";
+    if (!next.terminal?.themeName || next.terminal.themeName === "gx Dark") {
+      next.terminal = new types.TerminalSettings({
+        ...next.terminal,
+        themeName: next.themeName === "Light" ? "Light" : next.themeName,
+      });
+    }
+    return next;
+  }, []);
+
   useEffect(() => EventsOn("profiles:changed", () => {
     void refreshProfiles().catch(err => notify(String(err), "error"));
   }), [refreshProfiles, notify]);
 
   const reload = useCallback(async () => {
+    const revision = ++settingsRevision.current;
     const [, commandList, currentSettings, info] = await Promise.all([
       refreshProfiles(),
       ListCommands(),
@@ -35,14 +49,33 @@ export function useProfiles(notify: (text: string, tone?: "info" | "error" | "su
       GetAppInfo()
     ]);
     if (!mounted.current) return;
-    if (!appThemes.includes(currentSettings.themeName)) currentSettings.themeName = "Light";
-    if (!currentSettings.terminal.themeName || currentSettings.terminal.themeName === "gx Dark") {
-      currentSettings.terminal.themeName = currentSettings.themeName === "Light" ? "Light" : currentSettings.themeName;
-    }
     setCommands(commandList);
-    setSettings(currentSettings);
+    if (revision === settingsRevision.current) setSettings(normalizeLoadedSettings(currentSettings));
     setAppInfo(info);
-  }, [refreshProfiles]);
+  }, [normalizeLoadedSettings, refreshProfiles]);
+
+  useEffect(() => {
+    const offSettings = EventsOn("settings:changed", (updated?: types.AppSettings) => {
+      if (!mounted.current) return;
+      const revision = ++settingsRevision.current;
+      if (updated) {
+        setSettings(normalizeLoadedSettings(updated));
+      } else {
+        void GetSettings()
+          .then((fresh) => {
+            if (mounted.current && revision === settingsRevision.current && fresh) setSettings(normalizeLoadedSettings(fresh));
+          })
+          .catch(() => {});
+      }
+    });
+    const offBackup = EventsOn("backup:applied", () => {
+      if (mounted.current) void reload().catch((err) => notify(String(err), "error"));
+    });
+    return () => {
+      offSettings();
+      offBackup();
+    };
+  }, [normalizeLoadedSettings, notify, reload]);
 
   useEffect(() => {
     reload().catch((err) => notify(String(err), "error"));
@@ -65,8 +98,9 @@ export function useProfiles(notify: (text: string, tone?: "info" | "error" | "su
   }, [reload]);
 
   const saveSettings = useCallback(async (next: types.AppSettings) => {
-    const saved = await UpdateSettings(next);
-    setSettings(saved);
+    const revision = ++settingsRevision.current;
+    const saved = await UpdatePreferences(next);
+    if (mounted.current && revision === settingsRevision.current) setSettings(saved);
     return saved;
   }, []);
 

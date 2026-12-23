@@ -81,6 +81,8 @@ func (a *App) ListCommands() ([]types.CommandTemplate, error) {
 
 // CreateCommand creates a new command template.
 func (a *App) CreateCommand(command types.CommandTemplate) (types.CommandTemplate, error) {
+	a.commandsMu.Lock()
+	defer a.commandsMu.Unlock()
 	commands, err := a.store.ListCommands()
 	if err != nil {
 		return types.CommandTemplate{}, err
@@ -95,6 +97,8 @@ func (a *App) CreateCommand(command types.CommandTemplate) (types.CommandTemplat
 
 // UpdateCommand updates an existing command template.
 func (a *App) UpdateCommand(command types.CommandTemplate) (types.CommandTemplate, error) {
+	a.commandsMu.Lock()
+	defer a.commandsMu.Unlock()
 	commands, err := a.store.ListCommands()
 	if err != nil {
 		return types.CommandTemplate{}, err
@@ -112,6 +116,8 @@ func (a *App) UpdateCommand(command types.CommandTemplate) (types.CommandTemplat
 
 // DeleteCommand deletes a command template.
 func (a *App) DeleteCommand(id string) error {
+	a.commandsMu.Lock()
+	defer a.commandsMu.Unlock()
 	commands, err := a.store.ListCommands()
 	if err != nil {
 		return err
@@ -166,8 +172,48 @@ func (a *App) newSchedulerManager() *scheduler.Manager {
 	return scheduler.NewManager(a.ssh, a.uiLanguage)
 }
 
-// UpdateSettings updates application settings.
+// UpdateSidebarLayout patches the latest settings without reapplying runtime
+// preferences or restarting monitor pollers. Zero means the other divider.
+func (a *App) UpdateSidebarLayout(width, splitPct int) error {
+	if width < 0 || (width > 0 && width < 240) || (splitPct != 0 && (splitPct < 20 || splitPct > 75)) {
+		return errors.New("invalid sidebar layout")
+	}
+	a.settingsMu.Lock()
+	defer a.settingsMu.Unlock()
+	settings, err := a.GetSettings()
+	if err != nil {
+		return err
+	}
+	if (width == 0 || width == settings.SidebarWidth) && (splitPct == 0 || splitPct == settings.SidebarSplitPct) {
+		return nil
+	}
+	if width != 0 {
+		settings.SidebarWidth = width
+	}
+	if splitPct != 0 {
+		settings.SidebarSplitPct = splitPct
+	}
+	if err := a.store.SaveSettings(settings); err != nil {
+		return err
+	}
+	if ctx := a.ctx.Get(); ctx != nil {
+		wailsruntime.EventsEmit(ctx, "settings:changed", settings)
+	}
+	return nil
+}
+
+// UpdatePreferences leaves both dividers under the workbench's control even
+// when a settings window saves before its last layout event has arrived.
+func (a *App) UpdatePreferences(settings types.AppSettings) (types.AppSettings, error) {
+	return a.updateSettings(settings, true)
+}
+
+// UpdateSettings accepts a complete settings snapshot including the layout.
 func (a *App) UpdateSettings(settings types.AppSettings) (types.AppSettings, error) {
+	return a.updateSettings(settings, false)
+}
+
+func (a *App) updateSettings(settings types.AppSettings, keepLayout bool) (types.AppSettings, error) {
 	if err := networkproxy.Validate(settings.Proxy); err != nil {
 		return settings, err
 	}
@@ -177,6 +223,8 @@ func (a *App) UpdateSettings(settings types.AppSettings) (types.AppSettings, err
 	if err := config.ValidateSessionLogRetention(settings.SessionLogRetention); err != nil {
 		return settings, err
 	}
+	a.settingsMu.Lock()
+	defer a.settingsMu.Unlock()
 	previous, previousErr := a.store.GetSettings()
 	settings = config.NormalizeSettings(settings)
 	// Never persist or revive the deprecated permanent trust switch.
@@ -190,6 +238,10 @@ func (a *App) UpdateSettings(settings types.AppSettings) (types.AppSettings, err
 	if previousErr == nil {
 		settings.UpdateSkippedVersion = previous.UpdateSkippedVersion
 		settings.Ai = previous.Ai
+		if keepLayout {
+			settings.SidebarWidth = previous.SidebarWidth
+			settings.SidebarSplitPct = previous.SidebarSplitPct
+		}
 	}
 	if settings.ConnectionTimeout <= 0 {
 		settings.ConnectionTimeout = 15
@@ -214,8 +266,21 @@ func (a *App) UpdateSettings(settings types.AppSettings) (types.AppSettings, err
 			return settings, err
 		}
 	}
+	if a.ssh != nil {
+		a.ssh.SetKeepAliveInterval(settings.KeepAliveIntervalSec)
+	}
+	a.updateWindowRuntimePrefs(settings.ThemeName, settings.Language, settings.UIScale)
 	if previousErr != nil || previous.UIScale != settings.UIScale {
 		a.applyWindowZoom(settings.UIScale)
+	}
+	if previousErr != nil || previous.ThemeName != settings.ThemeName {
+		a.syncOpenWindowThemes(settings.ThemeName)
+	}
+	if previousErr != nil || previous.Language != settings.Language {
+		a.refreshSystemTray()
+	}
+	if ctx := a.ctx.Get(); ctx != nil {
+		wailsruntime.EventsEmit(ctx, "settings:changed", settings)
 	}
 	if a.sessionLogs != nil {
 		if err := a.sessionLogs.UpdateRetention(settings.SessionLogRetention); err != nil {

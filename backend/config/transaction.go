@@ -12,7 +12,7 @@ import (
 )
 
 func migrationFile(name string) bool {
-	if name == "profiles.json" || name == "settings.json" || name == "commands.json" || name == "known_hosts" {
+	if name == "profiles.json" || name == "settings.json" || name == "commands.json" || name == "known_hosts" || name == "secrets.enc" {
 		return true
 	}
 	return strings.HasPrefix(name, "imported-keys/") && strings.HasSuffix(name, ".key") && !strings.ContainsAny(strings.TrimPrefix(name, "imported-keys/"), "/\\:") && !strings.Contains(name, "..")
@@ -153,7 +153,11 @@ func (s *Store) applyMigration(before, after map[string][]byte, replace func(str
 		applied = append(applied, name)
 	}
 	for name, data := range after {
-		s.storeCacheLocked(name, data)
+		// Only JSON configuration is served from the store cache. Keys and
+		// the mobile vault are owned by their respective readers.
+		if strings.HasSuffix(name, ".json") {
+			s.storeCacheLocked(name, data)
+		}
 	}
 	return nil
 }

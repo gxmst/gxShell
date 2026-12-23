@@ -6,6 +6,9 @@ function invoke(method, ...args) {
 }
 
 export function TestProfileConnection(profile) { return invoke("TestProfileConnection", profile); }
+export function AcknowledgeTerminalOutput(sessionID, offset) { return invoke("AcknowledgeTerminalOutput", sessionID, offset); }
+export function ReplayTerminalOutput(sessionID) { return invoke("ReplayTerminalOutput", sessionID); }
+export function SetTransferSpeedLimit(bytesPerSecond) { return invoke("SetTransferSpeedLimit", bytesPerSecond); }
 
 export function ListNamedSecrets() { return invoke("ListNamedSecrets"); }
 export function SaveNamedSecret(alias, value, replace) { return invoke("SaveNamedSecret", alias, value, replace); }
@@ -617,6 +620,14 @@ export function UpdateProfile(arg1) {
   return invoke("UpdateProfile", arg1);
 }
 
+export function UpdateSidebarLayout(width, splitPct) {
+  return invoke("UpdateSidebarLayout", width, splitPct);
+}
+
+export function UpdatePreferences(settings) {
+  return invoke("UpdatePreferences", settings);
+}
+
 export function UpdateSettings(arg1) {
   return invoke("UpdateSettings", arg1);
 }
@@ -694,12 +705,16 @@ export function OpenTerminalWindow(id, title) { return invoke("OpenTerminalWindo
 export function CloseTerminalWindow(id) { return invoke("CloseTerminalWindow", id); }
 
 export function DockTerminalWindow() { return invoke("DockTerminalWindow"); }
+export function ShowWorkbench() { return invoke("ShowWorkbench"); }
+export function ReopenSessionPanels(oldID, newID) { return invoke("ReopenSessionPanels", oldID, newID); }
 
 export function OpenSessionPanel(kind, id, title) { return invoke("OpenSessionPanel", kind, id, title); }
 export function OpenPanelDocument(path) { return invoke("OpenPanelDocument", path); }
 export function OpenConnectionWindow(kind, id, title) { return invoke("OpenConnectionWindow", kind, id, title); }
+export function OpenSettingsWindow(title) { return invoke("OpenSettingsWindow", title); }
 export function RegisterConnectionWindow() { return invoke("RegisterConnectionWindow"); }
 export function CloseConnectionWindow() { return invoke("CloseConnectionWindow"); }
+export function RevealWindow() { return invoke("RevealWindow"); }
 export function SaveConnectionProfile(profile) { return invoke("SaveConnectionProfile", profile); }
 export function SubmitQuickConnection(profile) { return invoke("SubmitQuickConnection", profile); }
 export function TakeQuickConnection(id) { return invoke("TakeQuickConnection", id); }
@@ -709,3 +724,25 @@ export function GetWindowApproval() { return invoke("GetWindowApproval"); }
 export function OpenRemoteDocumentWindow(id, path) { return invoke("OpenRemoteDocumentWindow", id, path); }
 export function GetTransferSnapshot() { return invoke("GetTransferSnapshot"); }
 export function ClearTransferHistory(sessionID) { return invoke("ClearTransferHistory", sessionID); }
+export function SelectRunbookDir() { return invoke("SelectRunbookDir"); }
+export function SearchRunbooks(query) { return invoke("SearchRunbooks", query); }
+export function ReadRunbookSlice(filePath, startLine, endLine) { return invoke("ReadRunbookSlice", filePath, startLine, endLine); }
+export function ClearTransferHistoryIfCurrent(sessionID, runtimeID, revisions) { return invoke("ClearTransferHistoryIfCurrent", sessionID, runtimeID, revisions); }
+export function OpenDockerExecTerminal(sessionID, containerID, containerName, cols, rows) { return invoke("OpenDockerExecTerminal", sessionID, containerID, containerName, cols, rows); }
+export function ListLocalPublicKeys() { return invoke("ListLocalPublicKeys"); }
+export function SelectPublicKey() { return invoke("SelectPublicKey"); }
+export function DeployPublicKey(sessionID, pubKeyPath) { return invoke("DeployPublicKey", sessionID, pubKeyPath); }
+export function ListLocalShells() { return invoke("ListLocalShells"); }
+export function ConnectLocalShell(shellID, cols, rows) { return invoke("ConnectLocalShell", shellID, cols, rows); }
+export function WriteRemoteTextFileWithBackup(sessionID, remotePath, content, expectedVersion, createBackup) { return invoke("WriteRemoteTextFileWithBackup", sessionID, remotePath, content, expectedVersion, createBackup); }
+export function ListRemoteBackups(sessionID, remotePath) { return invoke("ListRemoteBackups", sessionID, remotePath); }
+export function ReadRemoteBackup(sessionID, remotePath, backupPath) { return invoke("ReadRemoteBackup", sessionID, remotePath, backupPath); }
+export function RestoreRemoteBackup(sessionID, remotePath, backupPath, expectedVersion, backupVersion) { return invoke("RestoreRemoteBackup", sessionID, remotePath, backupPath, expectedVersion, backupVersion); }
+export function CompressRemoteEntries(sessionID, baseDir, names, archiveName, overwrite = false) { return invoke("CompressRemoteEntries", sessionID, baseDir, names, archiveName, overwrite); }
+export function ExtractRemoteArchive(sessionID, archivePath, targetDir) { return invoke("ExtractRemoteArchive", sessionID, archivePath, targetDir); }
+export function ListChangeAudit(limit) { return invoke("ListChangeAudit", limit); }
+export function ClearChangeAudit() { return invoke("ClearChangeAudit"); }
+export function GetOnePasswordStatus() { return invoke("GetOnePasswordStatus"); }
+export function ListOnePasswordBackups(vault) { return invoke("ListOnePasswordBackups", vault); }
+export function ExportBackupTo1Password(passphrase, workspaces, includeSecrets, includePrivateKeys, vault, title) { return invoke("ExportBackupTo1Password", passphrase, workspaces, includeSecrets, includePrivateKeys, vault, title); }
+export function PreviewBackupFrom1Password(passphrase, workspaces, policy, restoreSettings, vault, itemID) { return invoke("PreviewBackupFrom1Password", passphrase, workspaces, policy, restoreSettings, vault, itemID); }

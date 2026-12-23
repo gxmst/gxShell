@@ -5,6 +5,8 @@ export type PaletteResultLike = {
   title: string;
   subtitle?: string;
   keywords?: string;
+  /** Search structured metadata separately so fuzzy matches stay within one field. */
+  searchFields?: readonly string[];
   category?: string;
   scope?: string;
   defaultShortcuts?: readonly string[];
@@ -29,6 +31,54 @@ export type ParsedPaletteQuery = {
 const MRU_STORAGE_KEY = "gxshell.command-palette.mru.v1";
 const MAX_MRU_ENTRIES = 32;
 
+export type ParsedQuickConnectTarget = {
+  username: string;
+  host: string;
+  port: number;
+};
+
+/**
+ * Parses direct SSH shorthand typed into the Command Palette (`user@host` or
+ * `user@host:port`, including bracketed IPv6 `user@[::1]:2222`).
+ */
+export function parseQuickConnectTarget(raw: string): ParsedQuickConnectTarget | null {
+  const trimmed = raw.trim();
+  if (!trimmed || /\s/.test(trimmed)) return null;
+  const at = trimmed.indexOf("@");
+  if (at <= 0 || at === trimmed.length - 1) return null;
+  const username = trimmed.slice(0, at);
+  if (!/^[A-Za-z0-9._-]+$/.test(username)) return null;
+  const rest = trimmed.slice(at + 1);
+  let host = "";
+  let port = 22;
+  if (rest.startsWith("[")) {
+    const end = rest.indexOf("]");
+    if (end <= 1) return null;
+    host = rest.slice(1, end);
+    const tail = rest.slice(end + 1);
+    if (tail.startsWith(":")) {
+      const parsedPort = Number(tail.slice(1));
+      if (!Number.isInteger(parsedPort) || parsedPort < 1 || parsedPort > 65535) return null;
+      port = parsedPort;
+    } else if (tail !== "") {
+      return null;
+    }
+  } else {
+    if (rest.indexOf(":") !== rest.lastIndexOf(":")) return null;
+    const colon = rest.lastIndexOf(":");
+    if (colon > 0) {
+      const parsedPort = Number(rest.slice(colon + 1));
+      if (!Number.isInteger(parsedPort) || parsedPort < 1 || parsedPort > 65535) return null;
+      host = rest.slice(0, colon);
+      port = parsedPort;
+    } else {
+      host = rest;
+    }
+  }
+  if (!host || !/^[A-Za-z0-9._:-]+$/.test(host) || !/[A-Za-z0-9]/.test(host)) return null;
+  return { username, host, port };
+}
+
 export function parsePaletteQuery(raw: string): ParsedPaletteQuery {
   const trimmed = raw.trimStart();
   const prefix = trimmed[0];
@@ -36,10 +86,6 @@ export function parsePaletteQuery(raw: string): ParsedPaletteQuery {
   if (prefix === "@") return { mode: "sessions", query: trimmed.slice(1).trimStart() };
   if (prefix === "#") return { mode: "connections", query: trimmed.slice(1).trimStart() };
   return { mode: "all", query: trimmed };
-}
-
-function normalizedChars(value: string): string[] {
-  return Array.from(value.toLocaleLowerCase());
 }
 
 function modeForResult(result: PaletteResultLike): PaletteMode {
@@ -60,45 +106,66 @@ function groupForResult(result: PaletteResultLike): string {
   return result.type || "Other";
 }
 
-function subsequenceScore(label: string, query: string): { score: number; highlights: number[] } | null {
-  const labelChars = normalizedChars(label);
-  const queryChars = normalizedChars(query);
-  if (!queryChars.length) return { score: 0, highlights: [] };
-  const highlights: number[] = [];
-  let cursor = 0;
-  for (const queryChar of queryChars) {
-    let found = -1;
-    for (let index = cursor; index < labelChars.length; index += 1) {
-      if (labelChars[index] === queryChar) {
-        found = index;
-        break;
-      }
-    }
-    if (found < 0) return null;
-    highlights.push(found);
-    cursor = found + 1;
-  }
-  const compactness = queryChars.length / Math.max(labelChars.length, 1);
-  const boundaryBonus = highlights.reduce((sum, index, i) => {
-    if (i === 0 || index === 0) return sum + 0.05;
-    const previous = labelChars[index - 1];
-    return sum + (previous === " " || previous === "-" || previous === "_" || previous === "/" ? 0.05 : 0);
-  }, 0);
-  return { score: 0.35 + compactness * 0.35 + boundaryBonus, highlights };
+// Index UTF-16 strings once per palette, keeping code-point offsets for the
+// renderer (e.g. a server name starting with an emoji).
+function indexResult(result: PaletteResultLike, recent: readonly string[]) {
+  const key = `${result.type}:${result.title}`;
+  const metadata = result.searchFields ?? [result.subtitle, result.keywords];
+  const fields = [result.title, ...metadata, result.category]
+    .map(value => value?.toLocaleLowerCase() || "");
+  return {
+    result, fields, mode: modeForResult(result), group: groupForResult(result),
+    mruRank: recent.indexOf(result.mruKey || key),
+  };
 }
 
-function titleMatch(title: string, query: string): { score: number; highlights: number[] } | null {
-  const titleChars = normalizedChars(title);
-  const queryChars = normalizedChars(query);
-  if (!queryChars.length) return { score: 0, highlights: [] };
-  if (queryChars.length <= titleChars.length) {
-    for (let start = 0; start <= titleChars.length - queryChars.length; start += 1) {
-      if (queryChars.every((char, offset) => titleChars[start + offset] === char)) {
-        return { score: 1.2 + queryChars.length / Math.max(titleChars.length, 1), highlights: queryChars.map((_, offset) => start + offset) };
-      }
+type IndexedResult = ReturnType<typeof indexResult>;
+
+function subsequenceScore(label: string, queryChars: string[], highlights?: number[]): number {
+  if (label.length < queryChars.length) return 0;
+  let cursor = 0;
+  let boundaryBonus = 0;
+  for (const queryChar of queryChars) {
+    const index = label.indexOf(queryChar, cursor);
+    if (index === -1) return 0;
+    if (!cursor || " -_/".includes(label[index - 1])) boundaryBonus += 0.05;
+    highlights?.push(index);
+    cursor = index + queryChar.length;
+  }
+  return 0.35 + (queryChars.length / label.length) * 0.35 + boundaryBonus;
+}
+
+function scoreResult(entry: IndexedResult, query: string, chars: string[]): PaletteMatch | null {
+  const { result, fields, group, mruRank } = entry;
+  const highlights: number[] = [];
+  if (!query) return { result, group, mruRank, score: 0, highlights };
+  const title = fields[0];
+  const start = title.indexOf(query);
+  let substring = start >= 0;
+  const titleFuzzy = subsequenceScore(title, chars, highlights);
+  let best = titleFuzzy;
+  for (let i = 1; i < fields.length; i++) {
+    const field = fields[i];
+    if (!field) continue;
+    if (!substring && field.includes(query)) substring = true;
+    best = Math.max(best, subsequenceScore(field, chars));
+  }
+  if (!best) return null;
+  if (!titleFuzzy || start >= 0) highlights.length = 0;
+  if (start >= 0) {
+    let offset = start;
+    for (const char of chars) {
+      highlights.push(offset);
+      offset += char.length;
     }
   }
-  return subsequenceScore(title, query);
+  if (highlights.length && /[\uD800-\uDBFF]/.test(title)) {
+    for (let i = 0; i < highlights.length; i++) {
+      highlights[i] = Array.from(title.slice(0, highlights[i])).length;
+    }
+  }
+  const titleScore = start >= 0 ? 1.2 + query.length / title.length : titleFuzzy;
+  return { result, group, mruRank, highlights, score: titleScore + (substring ? 0.25 : 0) + best * 0.15 };
 }
 
 export function matchPaletteResult(
@@ -106,52 +173,31 @@ export function matchPaletteResult(
   rawQuery: string,
   mru: readonly string[] = readPaletteMru(),
 ): PaletteMatch | null {
-  const parsed = parsePaletteQuery(rawQuery);
-  const resultMode = modeForResult(result);
-  if (parsed.mode !== "all" && resultMode !== parsed.mode) return null;
-  const query = parsed.query;
-  const mruRank = mru.indexOf(result.mruKey || `${result.type}:${result.title}`);
-  const group = groupForResult(result);
-  if (!query) return { result, score: 0, highlights: [], mruRank, group };
+  const [match] = createPaletteIndex([result], mru)(rawQuery);
+  return match ?? null;
+}
 
-  const fields = [result.title, result.subtitle || "", result.keywords || "", result.category || ""];
-  const title = titleMatch(result.title, query);
-  const lowerQuery = query.toLocaleLowerCase();
-  const substringField = fields.findIndex((field) => field.toLocaleLowerCase().includes(lowerQuery));
-  const fallback = fields
-    .map((field) => subsequenceScore(field, query))
-    .filter((match): match is { score: number; highlights: number[] } => !!match)
-    .sort((a, b) => b.score - a.score)[0];
-  if (!title && substringField < 0 && !fallback) return null;
-  const score = (title?.score || 0) + (substringField >= 0 ? 0.25 : 0) + (fallback?.score || 0) * 0.15;
-  return { result, score, highlights: title?.highlights || [], mruRank, group };
+export function createPaletteIndex(results: readonly PaletteResultLike[], recent: readonly string[] = readPaletteMru()) {
+  const entries = results.map(result => indexResult(result, recent));
+  return (rawQuery: string): PaletteMatch[] => {
+    const parsed = parsePaletteQuery(rawQuery);
+    const query = parsed.query.trim().toLocaleLowerCase();
+    const chars = Array.from(query);
+    const matches: PaletteMatch[] = [];
+    for (const entry of entries) {
+      if (parsed.mode !== "all" && entry.mode !== parsed.mode) continue;
+      const match = scoreResult(entry, query, chars);
+      if (match) matches.push(match);
+    }
+    // Stable sort preserves favourites and curated actions after recent items.
+    return matches.sort(query
+      ? (a, b) => b.score - a.score || a.result.title.localeCompare(b.result.title)
+      : (a, b) => (a.mruRank < 0 ? recent.length : a.mruRank) - (b.mruRank < 0 ? recent.length : b.mruRank));
+  };
 }
 
 export function searchPaletteResults(results: readonly PaletteResultLike[], rawQuery: string): PaletteMatch[] {
-  const parsed = parsePaletteQuery(rawQuery);
-  const mru = readPaletteMru();
-  return results
-    .map((result, index) => {
-      const match = matchPaletteResult(result, rawQuery, mru);
-      return match ? { match, index } : null;
-    })
-    .filter((item): item is { match: PaletteMatch; index: number } => !!item)
-    .sort((left, right) => {
-      if (!parsed.query) {
-        if (left.match.mruRank !== right.match.mruRank) {
-          if (left.match.mruRank < 0) return 1;
-          if (right.match.mruRank < 0) return -1;
-          return left.match.mruRank - right.match.mruRank;
-        }
-        // With no query there is nothing to score, so the caller's order is the
-        // curated suggestion order. Alphabetizing it here would scramble the
-        // "favourites and primary actions first" list the palette opens with.
-        return left.index - right.index;
-      }
-      return right.match.score - left.match.score
-        || left.match.result.title.localeCompare(right.match.result.title);
-    })
-    .map((item) => item.match);
+  return createPaletteIndex(results)(rawQuery);
 }
 
 export function readPaletteMru(storage: Storage | undefined = typeof window === "undefined" ? undefined : window.localStorage): string[] {

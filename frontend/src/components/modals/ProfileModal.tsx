@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import clsx from "clsx";
 import { AlertTriangle, Copy, MoreHorizontal, PlugZap, Plus, Save, Server, Trash2, X } from "lucide-react";
 import { types } from "../../../wailsjs/go/models";
 import { t } from "../../i18n";
 import { ConfirmDialog } from "./ConfirmDialog";
-import { ModalShell, Label } from "./ModalShell";
+import { ModalShell, Label, ModalDismissButton } from "./ModalShell";
 import { TerminalPreferencesFields } from "../SettingsPanel/TerminalPreferencesFields";
 import { SessionLogFields } from "../SettingsPanel/SessionLogFields";
 import { defaultSessionLog } from "../../utils/terminalSettings";
@@ -16,7 +17,7 @@ function splitLines(value: string): string[] {
 }
 
 const connectionFields: (keyof types.Profile)[] = [
-  "host", "port", "username", "authType", "password", "privateKeyPath", "privateKeyPassphrase", "proxyJumpId",
+  "host", "port", "username", "authType", "password", "privateKeyPath", "privateKeyPassphrase", "proxyJumpId", "forwardAgent",
 ];
 
 function endpointError(profile: types.Profile, lang: string) {
@@ -203,24 +204,57 @@ export function ProfileModal(props: ProfileModalProps) {
     return () => window.removeEventListener("keydown", onKey, true);
   }, []);
   return (
-    <ModalShell standalone={props.standalone} onClose={requestClose} ariaLabel={draft.id ? t(lang, "editServer") : t(lang, "newServer")}>
+    <ModalShell standalone={props.standalone} onClose={requestClose} animateClose={!dirty && !busy} ariaLabel={draft.id ? t(lang, "editServer") : t(lang, "newServer")}>
       <div className="profile-modal-header">
         <div className="profile-modal-heading"><span className="dialog-header-icon"><Server size={16} /></span><span><h2 className="profile-modal-title">{draft.id ? t(lang, "editServer") : t(lang, "newServer")}</h2><small>{dirty ? t(lang, "unsavedChangesHint") : t(lang, "profileModalSubtitle")}</small></span></div>
-        <button className="icon-btn compact-icon" disabled={busy} onClick={requestClose} aria-label={t(lang, "close")}><X size={14} /></button>
+        {!props.standalone && <ModalDismissButton className="icon-btn compact-icon" disabled={busy} aria-label={t(lang, "close")}><X size={14} /></ModalDismissButton>}
       </div>
       <div className="profile-modal-grid">
+        <div className="profile-section-label">{t(lang, "profileSectionBasic")}</div>
         <Label text={t(lang, "name")}><input className="input compact-input" value={draft.name} onChange={(e) => update({ name: e.target.value })} /></Label>
         <Label text={t(lang, "group")}><input className="input compact-input" value={draft.group} onChange={(e) => update({ group: e.target.value })} /></Label>
         <Label text={t(lang, "host")}><input className="input compact-input" value={draft.host} onChange={(e) => update({ host: e.target.value })} placeholder="e.g. 192.168.1.1" /></Label>
         <Label text={t(lang, "port")}><input className="input compact-input" type="number" value={draft.port} onChange={(e) => { const v = Number(e.target.value); update({ port: Number.isNaN(v) ? 22 : v }); }} /></Label>
+        <Label text={t(lang, "profileEnvColor")} className="col-span-2">
+          <div className="env-color-picker" role="radiogroup" aria-label={t(lang, "profileEnvColor")}>
+            {([
+              ["", "envColorNone"],
+              ["red", "envColorRed"],
+              ["amber", "envColorAmber"],
+              ["blue", "envColorBlue"],
+              ["green", "envColorGreen"],
+              ["purple", "envColorPurple"],
+            ] as const).map(([value, labelKey]) => {
+              const selected = (draft.color || "") === value;
+              return (
+                <button
+                  key={value || "none"}
+                  type="button"
+                  role="radio"
+                  aria-checked={selected}
+                  className={clsx("env-color-swatch", value ? `env-swatch-${value}` : "env-swatch-none", selected && "env-color-swatch-active")}
+                  title={t(lang, labelKey)}
+                  aria-label={t(lang, labelKey)}
+                  onClick={() => update({ color: value })}
+                />
+              );
+            })}
+          </div>
+        </Label>
+        <div className="profile-section-label">{t(lang, "profileSectionAuth")}</div>
         <Label text={t(lang, "username")}><input className="input compact-input" value={draft.username} onChange={(e) => update({ username: e.target.value })} /></Label>
         <Label text={t(lang, "auth")}><select className="input compact-input" value={draft.authType} onChange={(e) => update({ authType: e.target.value })}><option value="password">{t(lang, "password")}</option><option value="privateKey">{t(lang, "privateKey")}</option><option value="agent">{t(lang, "authAgent")}</option></select></Label>
-        {draft.authType === "password" && <Label text={t(lang, "password")}><input className="input compact-input" type="password" value={draft.password || ""} onChange={(e) => update({ password: e.target.value })} /></Label>}
+        {draft.authType === "password" && <Label text={t(lang, "password")} className="col-span-2"><input className="input compact-input" type="password" value={draft.password || ""} onChange={(e) => update({ password: e.target.value })} /></Label>}
         {draft.authType === "privateKey" && <>
           <Label text={t(lang, "privateKey")}><div className="flex gap-1"><input className="input compact-input" value={draft.privateKeyPath || ""} onChange={(e) => update({ privateKeyPath: e.target.value })} /><button className="icon-btn compact-icon" onClick={async () => { const path = await props.onPickKey(); if (path) update({ privateKeyPath: path }); }}><MoreHorizontal size={13} /></button></div></Label>
           <Label text={t(lang, "passphrase")}><input className="input compact-input" type="password" value={draft.privateKeyPassphrase || ""} onChange={(e) => update({ privateKeyPassphrase: e.target.value })} /></Label>
         </>}
-        {draft.authType === "agent" && <div className="col-span-2 text-[10px] text-muted leading-snug">{t(lang, "authAgentHint")}</div>}
+        {draft.authType === "agent" && <div className="col-span-2 text-[10.5px] text-muted leading-snug">{t(lang, "authAgentHint")}</div>}
+        <label className="col-span-2 profile-checkbox-row">
+          <input type="checkbox" checked={Boolean(draft.forwardAgent)} onChange={(e) => update({ forwardAgent: e.target.checked })} />
+          <span>{t(lang, "profileForwardAgent")}</span>
+          <small>{t(lang, "profileForwardAgentHint")}</small>
+        </label>
         <Label text={t(lang, "proxyJump")}><select
           className="input compact-input"
           value={draft.proxyJumpId || ""}
@@ -261,6 +295,7 @@ export function ProfileModal(props: ProfileModalProps) {
             : testState === "success" ? t(lang, "profileTestSuccess") : testState === "failure" ? testError : ""}</span>
           {testState === "testing" && <button type="button" className="btn-secondary" onClick={resetTest}>{t(lang, "cancel")}</button>}
         </div>}
+        <div className="profile-section-label">{t(lang, "profileSectionOptions")}</div>
         <div className="profile-modal-checks col-span-2">
           <label className="check"><input type="checkbox" checked={draft.favorite} onChange={(e) => update({ favorite: e.target.checked })} /> {t(lang, "favorite")}</label>
           <label className="check"><input type="checkbox" checked={draft.cliEnabled || false} onChange={(e) => update({ cliEnabled: e.target.checked, ...(!e.target.checked ? { cliTrustUntil: undefined, cliTrustMode: undefined } : {}) })} /> {t(lang, "cliServerAccess")}</label>
@@ -283,6 +318,17 @@ export function ProfileModal(props: ProfileModalProps) {
             <div className="profile-cli-trust-hint">{t(lang, draft.cliTrustMode === "full" ? "cliFullTrustHint" : "cliTrustHint")}</div>
           </div>
         )}
+        <Label text={t(lang, "cliModeLabel")}>
+          <select
+            className="input compact-input"
+            aria-label={t(lang, "cliModeLabel")}
+            value={draft.cliMode || "posix"}
+            onChange={(e) => update({ cliMode: e.target.value === "raw-cli" ? "raw-cli" : "" })}
+          >
+            <option value="posix">{t(lang, "cliModePosix")}</option>
+            <option value="raw-cli">{t(lang, "cliModeRawCli")}</option>
+          </select>
+        </Label>
         <Label text={t(lang, "description")} className="col-span-2"><textarea className="input compact-input min-h-[56px]" value={draft.description} onChange={(e) => update({ description: e.target.value })} placeholder={t(lang, "optionalNotes")} /></Label>
       </div>
 
@@ -320,30 +366,30 @@ export function ProfileModal(props: ProfileModalProps) {
         <span className="profile-modal-tunnel-title">{t(lang, "postConnect")}</span>
       </div>
       <div className="profile-modal-grid">
-        <Label text={t(lang, "startDirectory")}>
+        <Label text={t(lang, "startDirectory")} className="col-span-2">
           <input className="input compact-input font-mono" value={draft.startDirectory || ""} placeholder="/srv/app" onChange={(e) => update({ startDirectory: e.target.value })} />
         </Label>
-        <div className="col-span-2 text-[10px] text-muted leading-snug">{t(lang, "postConnectHint")}</div>
-        <Label text={t(lang, "envVars")}>
+        <div className="col-span-2 text-[10.5px] text-muted leading-snug">{t(lang, "postConnectHint")}</div>
+        <Label text={t(lang, "envVars")} className="col-span-2">
           {/* One KEY=VALUE per line. A textarea rather than a row editor because
               these are usually pasted in from an existing shell profile. */}
           <textarea
-            className="input compact-input min-h-[56px] font-mono text-[10px]"
+            className="input compact-input min-h-[56px] font-mono text-[11px]"
             value={envText}
             placeholder="NODE_ENV=production"
             onChange={(e) => { setEnvText(e.target.value); update({ environment: splitLines(e.target.value) }); }}
           />
         </Label>
-        <div className="col-span-2 text-[10px] text-muted leading-snug">{t(lang, "envVarsHint")}</div>
-        <Label text={t(lang, "loginCommands")}>
+        <div className="col-span-2 text-[10.5px] text-muted leading-snug">{t(lang, "envVarsHint")}</div>
+        <Label text={t(lang, "loginCommands")} className="col-span-2">
           <textarea
-            className="input compact-input min-h-[56px] font-mono text-[10px]"
+            className="input compact-input min-h-[56px] font-mono text-[11px]"
             value={loginText}
             placeholder="tmux attach || tmux new"
             onChange={(e) => { setLoginText(e.target.value); update({ loginCommands: splitLines(e.target.value) }); }}
           />
         </Label>
-        <div className="col-span-2 text-[10px] text-muted leading-snug">{t(lang, "loginCommandsHint")}</div>
+        <div className="col-span-2 text-[10.5px] text-muted leading-snug">{t(lang, "loginCommandsHint")}</div>
       </div>
 
       {error && <div className="profile-modal-error" role="alert">{error}</div>}

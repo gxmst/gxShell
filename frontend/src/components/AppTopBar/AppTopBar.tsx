@@ -87,12 +87,9 @@ export function AppTopBar({ tabbar, language, onMaximizedChange }: { tabbar: Rea
 
   return (
     <header className="topbar" onDoubleClick={onDoubleClick}>
-      <div className="topbar-brand" aria-hidden="true">
+      <div className="topbar-brand" title={version ? `gxShell v${version}` : "gxShell"} aria-hidden="true">
         <AppIcon />
-        <div className="topbar-brand-meta">
-          <span className="topbar-brand-title">gxShell</span>
-          {version && <span className="topbar-brand-version">v{version}</span>}
-        </div>
+        <span className="topbar-brand-title">gxShell</span>
       </div>
       {tabbar}
       <div className="window-controls">

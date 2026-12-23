@@ -84,6 +84,7 @@ export type ActivityAction = {
 
 export type Toast = {
   id: string;
+  closing?: boolean;
   tone: ToastTone;
   text: string;
   title?: string;
@@ -149,7 +150,7 @@ export type NotifyOptions = {
 export type NotifyInput = string | NotifyOptions;
 
 export type AutomationActivitySource = "ai" | "cli";
-export type AutomationActivityPhase = "started" | "completed" | "failed";
+export type AutomationActivityPhase = "started" | "completed" | "failed" | "unverified";
 
 export type AutomationActivityEvent = {
   sessionId: string;
@@ -233,6 +234,7 @@ export type SecretRequest = {
   mode: "connect" | "reconnect";
   sessionId?: string;
   instanceId?: string;
+  preserveActiveTab?: boolean;
 };
 
 export type GlobalSearchResult = {

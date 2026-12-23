@@ -48,8 +48,17 @@ try {
     let sessions = profiles.map((p) => ({ id: `session-${p.id}`, profileId: p.id, runtimeId: `profile:${p.id}`, generation: 1, name: p.name, state: 'connected', cols: 80, rows: 24 }));
     const app = {
       GetSettings: () => settings, UpdateSettings: (value) => { settings = value; return value; }, GetVersion: () => '1.8.0', GetStartupFile: () => '',
+      UpdatePreferences: (value) => { settings = { ...settings, ...value }; window.smokeEmit('settings:changed', settings); },
+      OpenConnectionWindow: (kind, id) => { window.smokeWindowRequest = { kind, id }; },
+      OpenSettingsWindow: () => { window.smokeWindowRequest = { kind: 'settings' }; },
+      CloseConnectionWindow: () => { window.smokeWindowClosed = true; },
       ListProfiles: () => profiles, ListCommands: () => [], ListSessions: () => sessions, GetAppInfo: () => ({ dataDir: 'isolated-smoke-data' }),
-      GetLatestMetrics: (sessionId) => ({ sessionId, online: true, cpuPercent: 12, memoryPercent: 62, memoryUsedMb: 1211, memoryTotalMb: 1936, diskPercent: 38, diskUsed: '7.5 GB', diskTotal: '19.5 GB', latencyMs: 382, networkRxPerSec: 21900, networkTxPerSec: 19800, loadAverage: '0.10 0.08 0.04' }),
+      GetLatestMetrics: (sessionId) => ({
+        sessionId, online: true, cpuPercent: 12, memoryPercent: 62, memoryUsedMb: 1211, memoryTotalMb: 1936,
+        diskPercent: 38, diskUsed: '7.5 GB', diskTotal: '19.5 GB', latencyMs: 382,
+        probeHistory: [{ method: 'icmp', state: 'reply', rttMs: 18, at: new Date().toISOString() }],
+        networkRxPerSec: 21900, networkTxPerSec: 19800, loadAverage: '0.10 0.08 0.04',
+      }),
       ListLogFiles: () => [], ListSessionLogFiles: () => [{ name: '2026-09-08-web-01.log', size: 1234, modTime: new Date().toISOString() }], ReadSessionLogFile: () => '[2026-09-08] session log entry',
       ListRemoteDir: (_id, path) => {
         window.smokeRemoteReads = (window.smokeRemoteReads || 0) + 1;
@@ -112,17 +121,95 @@ try {
     await row.hover();
     assert(await row.evaluate((node) => {
       const bounds = node.getBoundingClientRect();
+      const list = node.closest('.server-list').getBoundingClientRect();
       const buttons = [...node.querySelectorAll('.row-actions button')].map((button) => button.getBoundingClientRect());
       const title = node.querySelector('.server-title-line').getBoundingClientRect();
       const address = node.querySelector('.server-subtitle').getBoundingClientRect();
-      return buttons.length === 4 && buttons.every((box, index) =>
+      return bounds.right <= list.right + 1 && buttons.length === 4 && buttons.every((box, index) =>
         box.width >= 24 && box.left >= bounds.left && box.right <= bounds.right &&
         box.bottom <= address.top + 1 && (!index || box.left >= buttons[index - 1].right)) &&
         title.right - parseFloat(window.getComputedStyle(node.querySelector('.server-title-line')).paddingRight) <= buttons[0].left;
     }), `Server controls overlap at sidebar width ${width}`);
     await page.screenshot({ path: join(out, `server-actions-${width}.png`), animations: 'disabled' });
   }
-  if (process.argv.includes('--vault')) {
+  if (process.argv.includes('--tab-readability')) {
+    const longDocument = 'troubleshooting-production-database-pool.md';
+    const shortDocument = 'ops.yml';
+    const fixtures = ['部署备注.md', shortDocument, longDocument];
+    for (const filename of fixtures) {
+      await page.evaluate(name => window.smokeEmit('file:open-external', '/' + name), filename);
+      await page.getByRole('tab', { name: filename, exact: true }).waitFor();
+    }
+
+    const expectedTitles = [
+      '生产环境 / 华东区域 / primary-database-cluster / maintenance-connection-web-01',
+      'api-01', 'db-01', 'backup-01', ...fixtures,
+    ].sort();
+    const readVisibleTitles = () => page.locator('.tabs-scroll .tab').evaluateAll(tabs => tabs.flatMap(tab => {
+      const title = tab.querySelector('.tab-title');
+      const strip = tab.closest('.tabs-scroll').getBoundingClientRect();
+      const button = tab.getBoundingClientRect();
+      const box = title.getBoundingClientRect();
+      if (button.width === 0 || button.right <= strip.left || button.left >= strip.right) return [];
+      return [{
+        text: title.textContent,
+        active: tab.classList.contains('tab-active'),
+        wholeTab: button.left >= strip.left - 1 && button.right <= strip.right + 1,
+        slotWidth: button.width,
+        titleWidth: Math.min(box.right, strip.right) - Math.max(box.left, strip.left),
+        fullTitle: title.scrollWidth <= title.clientWidth + 1,
+      }];
+    }));
+    const viewports = [1280, 1156, 900, 540];
+    const layoutMeasurements = [];
+    for (const width of viewports) {
+      await page.setViewportSize({ width, height: 720 });
+      await page.getByRole('button', { name: '全部标签', exact: true }).click();
+      const picker = page.getByRole('dialog', { name: '全部标签', exact: true });
+      const labels = await picker.locator('.tab-overflow-main').evaluateAll(buttons => buttons.map(button => button.getAttribute('aria-label')).sort());
+      assert.deepEqual(labels, expectedTitles, 'The tab picker must include every complete title');
+      const filter = picker.getByRole('textbox');
+      assert(await filter.evaluate(input => document.activeElement === input), 'Tab picker did not focus search');
+      if (width === 900) await picker.screenshot({ path: join(out, 'tab-picker-900.png'), animations: 'disabled' });
+      await filter.fill(longDocument);
+      await filter.press('Enter');
+      await picker.waitFor({ state: 'hidden' });
+      const active = page.getByRole('tab', { name: longDocument, exact: true, selected: true });
+      await active.waitFor();
+      await page.waitForTimeout(180);
+      assert.equal(await page.locator('.tab-active .tab-title').textContent(), longDocument, 'Enter did not activate the filtered document');
+      const titles = await readVisibleTitles();
+      const selected = titles.find(title => title.active);
+      assert(selected?.wholeTab && selected.titleWidth >= 52, `Active title is clipped at ${width}px: ${JSON.stringify(titles)}`);
+      assert(titles.every(title => title.wholeTab && (title.text.length > 12 ? title.titleWidth >= 52 : title.fullTitle)), `Visible titles lost their readable width at ${width}px: ${JSON.stringify(titles)}`);
+      const hidden = expectedTitles.length - titles.length;
+      if (width === 1280) assert.equal(hidden, 0, 'All seven tabs should fit at 1280px');
+      if (width === 1156) assert(titles.length >= 5, 'Most tabs should fit at the screenshot width');
+      if (width <= 900) assert(hidden > 0, `Expected some tabs to be in the picker at ${width}px`);
+      const widths = titles.map(title => title.slotWidth);
+      assert(Math.max(...widths) - Math.min(...widths) <= 6, `Tab widths diverged at ${width}px: ${widths}`);
+      assert.equal(await page.locator('.tab-list-toggle .tab-count').innerText(), hidden ? `+${hidden}` : String(expectedTitles.length));
+      const topbar = page.locator('.topbar');
+      assert(await topbar.evaluate(bar => bar.scrollWidth <= bar.clientWidth + 1), `Window controls overflow at ${width}px`);
+      assert(await topbar.evaluate(bar => {
+        const draggable = (selector) => window.getComputedStyle(bar.querySelector(selector)).getPropertyValue('--wails-draggable').trim();
+        return draggable('.topbar-brand') === 'drag' && draggable('.tabs-scroll') === 'drag' &&
+          ['.tab-main', '.tab-list-toggle', '.window-controls button'].every(selector => draggable(selector) === 'no-drag');
+      }), 'Tabs and controls must opt out of title bar dragging');
+      await topbar.screenshot({ path: join(out, `tab-readability-${width}.png`), animations: 'disabled' });
+      layoutMeasurements.push({ width, hidden, slotWidth: Math.round(widths[0]), titleWidths: titles.map(title => Math.round(title.titleWidth)) });
+
+      await active.focus();
+      await page.keyboard.press('ArrowLeft');
+      const next = page.getByRole('tab', { name: shortDocument, exact: true, selected: true });
+      await next.waitFor();
+      assert(await next.evaluate(button => document.activeElement === button), 'Arrow navigation moved focus out of the tab strip');
+      const short = (await readVisibleTitles()).find(title => title.active);
+      assert(short?.wholeTab && short.fullTitle, `A short tab title was truncated at ${width}px`);
+    }
+    assert.deepEqual(errors, []);
+    console.log(JSON.stringify({ status: 'passed', mode: production ? 'production' : 'development', screenshots: out, layoutMeasurements, checks: ['seven mixed-length titles', 'equal-width tab slots and readable labels', 'complete tab picker with keyboard selection', 'arrow navigation preserves focus', 'title bar drag and button hit areas'] }));
+  } else if (process.argv.includes('--vault')) {
     await page.getByRole('button', { name: '设置', exact: true }).click();
     const vault = page.locator('.settings-card').filter({ has: page.getByText('凭据库', { exact: true }) });
     await vault.getByRole('button', { name: '添加凭据', exact: true }).waitFor();
@@ -194,14 +281,67 @@ try {
   } else if (process.argv.includes('--ui')) {
     await page.getByRole('button', { name: '展开监控卡片', exact: true }).click();
     await page.screenshot({ path: join(out, 'monitor-expanded.png'), animations: 'disabled' });
-    assert(await page.getByText('采集耗时 382 ms', { exact: true }).isVisible());
-    assert.equal(await page.locator('.tsb-latency.tsb-bad').count(), 0);
+    assert.equal(await page.locator('.probe-values strong').first().innerText(), '18 ms');
+    assert.equal(await page.locator('.tsb-latency-bad').count(), 0);
     assert.equal(errors.length, 0, errors.join('\n'));
-    console.log(JSON.stringify({ status: 'passed', screenshots: out, checks: ['four hover controls at three sidebar widths', 'compact and expanded monitor', 'collection duration labeling'] }));
+    console.log(JSON.stringify({ status: 'passed', screenshots: out, checks: ['four hover controls at three sidebar widths', 'compact and expanded monitor', 'probe latency independent of collection duration'] }));
   } else {
   // Restore the fixture's preferred width before the existing geometry checks.
   await page.evaluate(() => { window.location.reload(); });
   await page.locator('.xterm').first().waitFor();
+  // Selecting another session moves the accent without remounting the host.
+  // Exercise keyboard navigation while the previous transition is running.
+  const tabButtons = page.locator('.tabs-scroll .tab-main');
+  const firstHost = await page.locator('.terminal-host').first().elementHandle();
+  await tabButtons.first().focus();
+  await page.keyboard.press('ArrowRight');
+  await page.keyboard.press('ArrowRight');
+  await page.waitForFunction(() => {
+    const marker = document.querySelector('.tab-indicator');
+    const active = document.querySelector('.tab-active');
+    if (!marker || !active || document.activeElement !== active.querySelector('.tab-main')) return false;
+    const rect = marker.getBoundingClientRect();
+    const target = active.getBoundingClientRect();
+    return Math.abs(rect.left - target.left) < 1 && Math.abs(rect.width - target.width) < 1;
+  });
+  assert(await tabButtons.nth(2).evaluate(button => button === document.activeElement));
+  assert(await firstHost.evaluate(host => host.isConnected && host.classList.contains('terminal-hidden')));
+  await page.keyboard.press('Home');
+
+  const toolNav = page.locator('.activity-rail').getByRole('button', { name: '工具', exact: true });
+  await toolNav.click();
+  const strip = await page.locator('.subnav-strip').elementHandle();
+  const logs = page.locator('.subnav-chip').filter({ hasText: '日志' });
+  await logs.click();
+  assert(await strip.evaluate(node => node.isConnected), 'Switching tools replaced their navigation');
+  assert.equal(await logs.getAttribute('aria-pressed'), 'true');
+  await page.locator('.activity-rail').getByRole('button', { name: '连接', exact: true }).click();
+
+  // A menu in its exit phase must stop accepting input. Reopen before the
+  // exit timer fires to ensure focus returns even when React recycles it.
+  const picker = page.locator('.tab-list-toggle');
+  await picker.click();
+  assert(await picker.evaluate(async button => {
+    const menu = document.querySelector('.tab-overflow-dropdown');
+    const input = menu.querySelector('input');
+    button.click();
+    await Promise.resolve();
+    if (!menu.inert || !menu.isConnected) return false;
+    button.click();
+    await Promise.resolve();
+    return !menu.inert && input === document.activeElement;
+  }), 'A fading tab picker still accepts input or loses focus on rapid reopen');
+  await page.keyboard.press('Escape');
+  await page.locator('.tab-overflow-dropdown').waitFor({ state: 'detached' });
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  await picker.click();
+  assert(await picker.evaluate(async button => {
+    const menu = document.querySelector('.tab-overflow-dropdown');
+    button.click();
+    await Promise.resolve();
+    return !menu.isConnected;
+  }), 'Reduced motion should unmount a menu immediately');
+  await page.emulateMedia({ reducedMotion: 'no-preference' });
   await page.locator('.tab-tools-toggle').click();
   await page.getByRole('menuitem', { name: '四分屏' }).click();
   await page.waitForFunction(() => document.querySelectorAll('.terminal-split-pane .xterm').length === 4, null, { timeout: 30000 });
@@ -305,6 +445,18 @@ try {
     const outer = rail.getBoundingClientRect();
     return { width: outer.width, nav: nav.width, panel: panel.width, gap: outer.right - panel.right };
   });
+  const switchTab = async (name) => {
+    const tab = page.getByRole('tab', { name, exact: true });
+    if (await tab.isVisible()) {
+      await tab.click();
+    } else {
+      await page.getByRole('button', { name: '全部标签', exact: true }).click();
+      const picker = page.getByRole('dialog', { name: '全部标签', exact: true });
+      await picker.getByRole('button', { name, exact: true }).click();
+      await picker.waitFor({ state: 'hidden' });
+    }
+    await page.getByRole('tab', { name, exact: true, selected: true }).waitFor();
+  };
   for (const [width, height] of [[1440, 960], [900, 700], [540, 720]]) {
     await page.setViewportSize({ width, height });
     await page.locator('.document-panel').waitFor();
@@ -322,10 +474,10 @@ try {
     assert.equal(await page.locator('.document-files .text-file-row').count(), 1);
     await page.getByRole('button', { name: '定位当前文档' }).click();
     await page.screenshot({ path: join(out, `document-navigation-${width}.png`), animations: 'disabled' });
-    await page.locator('.tab[data-tab-id="session-db-01"] .tab-main').click();
+    await switchTab('db-01');
     await page.locator('.current-server-block').waitFor();
     assert.deepEqual(await measureSidebar(), documentSidebar, 'Terminal/document sidebar dimensions differ');
-    await page.getByRole('tab', { name: 'notes.md', exact: true }).click();
+    await switchTab('notes.md');
     await page.locator('.document-panel').waitFor();
     assert.equal(await page.locator('.current-server-block').count(), 0, 'Document focus left the server monitor visible');
   }
@@ -334,7 +486,7 @@ try {
   assert.equal((await measureSidebar()).panel, 290, 'Narrowing the window lost the preferred sidebar width');
   for (const [width, height] of [[1440, 960], [540, 720]]) {
     await page.setViewportSize({ width, height });
-    await page.locator('.tab[data-tab-id="session-web-01"] .tab-main').click();
+    await switchTab(/maintenance-connection-web-01$/);
     await page.getByRole('button', { name: '全部标签', exact: true }).click();
     await page.getByRole('textbox', { name: '按名称、主机或路径查找标签…' }).fill('web-01.test');
     const menu = page.locator('.tab-overflow-dropdown');
@@ -345,7 +497,7 @@ try {
     await page.keyboard.press('Escape');
   }
   await page.setViewportSize({ width: 1440, height: 960 });
-  await page.getByRole('tab', { name: 'notes.md', exact: true }).click();
+  await switchTab('notes.md');
   await page.evaluate(() => window.smokeEmit('file:open-external', '/settings.jsonc'));
   const jsonc = page.locator('.markdown-viewer[data-active="true"]');
   await jsonc.locator('.cm-content[aria-readonly="true"]').waitFor();
@@ -373,7 +525,7 @@ try {
   assert.equal(await page.locator('.document-files .text-file-row').count(), 200, 'Reveal rendered all earlier pages');
   await page.screenshot({ path: join(out, 'document-large-folder.png'), animations: 'disabled' });
   await page.evaluate(() => { window.smokeSiblings = null; });
-  await page.getByRole('tab', { name: 'notes.md', exact: true }).click();
+  await switchTab('notes.md');
   await page.getByRole('button', { name: '刷新目录', exact: true }).click();
 
   await page.evaluate(() => {
@@ -445,7 +597,7 @@ try {
   await ndjson.locator('.text-document-virtual .cm-selectionBackground').first().waitFor();
   await ndjson.getByPlaceholder('查找').press('Escape');
   await page.getByRole('button', { name: '关闭 events.ndjson', exact: true }).click();
-  await page.getByRole('tab', { name: 'notes.md', exact: true }).click();
+  await switchTab('notes.md');
   await page.getByRole('button', { name: '工作区', exact: true }).click();
   await page.getByRole('textbox', { name: '工作区名称' }).fill('日常运维');
   await page.getByRole('button', { name: '保存当前' }).click();
@@ -465,15 +617,27 @@ try {
   await page.getByRole('button', { name: '连接', exact: true }).click();
   await page.locator('.panel-head .icon-btn').last().click();
   await page.getByRole('button', { name: '批量修改服务器', exact: true }).click();
+  await page.waitForFunction(() => window.smokeWindowRequest?.kind === 'bulk');
+  const workbenchPage = page;
+  page = await context.newPage();
+  page.on('pageerror', error => errors.push(String(error)));
+  await page.goto(new URL('?connection=bulk', server.resolvedUrls.local[0]).href);
   await page.getByLabel('筛选服务器').fill('web-01');
   await page.getByLabel('选择筛选结果').check();
   await page.getByLabel('修改分组').check();
   await page.getByLabel('group', { exact: true }).fill('New group');
   await page.screenshot({ path: join(out, 'bulk.png') });
   await page.getByRole('button', { name: '保存修改', exact: true }).click();
-  await page.getByRole('dialog', { name: '批量修改服务器' }).waitFor({ state: 'hidden' });
+  await page.waitForFunction(() => window.smokeWindowClosed);
   assert(await page.evaluate(async () => (await window.go.app.App.ListProfiles())[0].group === 'New group'));
+  await page.close();
+  page = workbenchPage;
   await page.getByRole('button', { name: '设置', exact: true }).click();
+  await page.waitForFunction(() => window.smokeWindowRequest?.kind === 'settings');
+  page = await context.newPage();
+  page.on('pageerror', error => errors.push(String(error)));
+  await page.goto(new URL('?settings', server.resolvedUrls.local[0]).href);
+  await page.getByRole('tab', { name: '终端', exact: true }).click();
   await page.getByTitle('添加规则', { exact: true }).click();
   await page.getByLabel('匹配内容').fill('ERROR');
   await page.getByLabel('颜色', { exact: true }).fill('#ef4444');
@@ -486,6 +650,7 @@ try {
     });
   }), 'Highlight controls are clipped by the sidebar');
   await page.screenshot({ path: join(out, 'settings.png') });
+  await page.getByRole('tab', { name: '连接与自动化', exact: true }).click();
   const applicationProxy = page.locator('.settings-card').filter({ has: page.getByText('应用代理', { exact: true }) });
   assert.equal(await applicationProxy.locator('select').inputValue(), 'system', 'Older settings must default to the system proxy');
   assert.equal(await applicationProxy.locator('input[type="checkbox"]').isChecked(), false, 'SSH proxying must require opt-in');
@@ -494,15 +659,16 @@ try {
   await applicationProxy.getByPlaceholder('http://127.0.0.1:7890', { exact: true }).fill('socks5://127.0.0.1:1080');
   await applicationProxy.getByPlaceholder('*.example.com,10.0.0.0/8,<local>', { exact: true }).fill('10.0.0.0/8,<local>');
   await applicationProxy.locator('input[type="checkbox"]').check();
+  await page.setViewportSize({ width: 540, height: 720 });
+  await applicationProxy.scrollIntoViewIfNeeded();
+  assert(await applicationProxy.evaluate((section) => section.scrollWidth <= section.clientWidth + 1), 'Proxy controls overflow on a narrow screen');
+  await page.screenshot({ path: join(out, 'proxy-narrow.png'), animations: 'disabled' });
+  await page.getByRole('tab', { name: '终端', exact: true }).click();
   const retention = page.getByLabel('自动清理历史会话日志（所有服务器）', { exact: true });
   assert.equal(await retention.isChecked(), false, 'Log retention must require an explicit opt-in');
   await retention.check();
   await page.getByLabel('保留天数', { exact: true }).fill('14');
   await page.getByLabel('日志总容量上限 (MB)', { exact: true }).fill('512');
-  await page.setViewportSize({ width: 540, height: 720 });
-  await applicationProxy.scrollIntoViewIfNeeded();
-  assert(await applicationProxy.evaluate((section) => section.scrollWidth <= section.clientWidth + 1), 'Proxy controls overflow on a narrow screen');
-  await page.screenshot({ path: join(out, 'proxy-narrow.png'), animations: 'disabled' });
   await retention.scrollIntoViewIfNeeded();
   assert(await retention.evaluate((input) => {
     const group = input.closest('.workbench-fields');
@@ -512,6 +678,7 @@ try {
   await page.locator('.settings-save').click();
   assert.deepEqual(await page.evaluate(async () => (await window.go.app.App.GetSettings()).sessionLogRetention), { enabled: true, maxAgeDays: 14, maxTotalMb: 512 });
   assert.deepEqual(await page.evaluate(async () => (await window.go.app.App.GetSettings()).proxy), { mode: 'manual', url: 'socks5://127.0.0.1:1080', ssh: true, bypass: '10.0.0.0/8,<local>' });
+  await page.getByRole('tab', { name: '备份与更新', exact: true }).click();
   await page.getByRole('button', { name: '导出加密备份', exact: true }).click();
   let backupDialog = page.getByRole('dialog', { name: '导出加密备份', exact: true });
   await backupDialog.getByLabel('备份口令', { exact: true }).fill('smoke passphrase');
@@ -553,8 +720,8 @@ try {
   assert.equal(await page.evaluate(() => window.smokeBackups.filter((item) => item.action === 'apply').length), 0);
   await backupDialog.getByRole('button', { name: '确认导入', exact: true }).click();
   await page.waitForFunction(() => typeof window.smokeFinishImport === 'function', null, { timeout: 30000 });
-  await page.evaluate(() => window.smokeEmit('app:close-requested'));
-  assert.equal(await page.evaluate(() => window.smokeQuit), false, 'App closed during backup import');
+  await page.evaluate(() => window.smokeEmit('connection:close-requested'));
+  assert.equal(await page.evaluate(() => window.smokeWindowClosed === true), false, 'Settings window closed during backup import');
   await page.evaluate(() => window.smokeFinishImport());
   await backupDialog.waitFor({ state: 'hidden' });
   assert.equal(await page.evaluate(() => window.smokeBackups.filter((item) => item.action === 'apply').length), 1);

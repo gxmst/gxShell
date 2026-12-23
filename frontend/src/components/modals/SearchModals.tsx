@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import clsx from "clsx";
 import {
   ChevronDown,
@@ -12,14 +12,17 @@ import {
   Zap,
 } from "lucide-react";
 import type { GlobalSearchResult } from "../../types";
-import { t } from "../../i18n";
+import { t, type LangKey } from "../../i18n";
 import {
+  createPaletteIndex,
   parsePaletteQuery,
+  parseQuickConnectTarget,
   rememberPaletteResult,
-  searchPaletteResults,
+  type PaletteMode,
   type PaletteResultLike,
 } from "../../utils/paletteSearch";
-import { ModalShell } from "./ModalShell";
+import { ResultPager } from "../ResultPager";
+import { ModalShell, ModalDismissButton } from "./ModalShell";
 import { isImeComposing } from "../../utils/ime";
 
 export type CommandPaletteResult = GlobalSearchResult & Partial<Omit<PaletteResultLike, "type" | "title" | "action">>;
@@ -49,41 +52,88 @@ function HighlightedText({ text, indices }: { text: string; indices: readonly nu
     : char)}</>;
 }
 
+const pageSize = 12;
+const scopes: { mode: PaletteMode; prefix: string; label: LangKey }[] = [
+  { mode: "all", prefix: "", label: "all" },
+  { mode: "connections", prefix: "#", label: "paletteConnections" },
+  { mode: "sessions", prefix: "@", label: "openTabs" },
+  { mode: "commands", prefix: ">", label: "paletteCommands" },
+];
+
+const groupLabels = new Map<string, LangKey>([
+  ["Connections", "paletteConnections"], ["Sessions", "openTabs"], ["Tabs", "openTabs"],
+  ["Commands", "paletteCommands"], ["Terminal", "settingsTerminal"], ["Layout", "paletteLayout"],
+  ["Theme", "theme"], ["Workspace", "workspacesTitle"], ["area", "palettePanel"],
+]);
+
+function resultKey(item: PaletteResultLike) {
+  return item.mruKey || `${item.type}:${item.title}:${item.subtitle || ""}`;
+}
+
 export function GlobalSearchModal({
-  query,
-  onQuery,
+  onQuickConnect,
   results,
   onClose,
   locale = "en",
 }: {
-  query: string;
-  onQuery: (value: string) => void;
+  onQuickConnect?: (target: string) => void;
   results: CommandPaletteResult[];
   onClose: () => void;
   locale?: string;
 }) {
-  const [active, setActive] = useState(0);
+  const [query, setQuery] = useState("");
+  const [selection, setSelection] = useState<string>();
+  const listId = useId();
   const listRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const parsedQuery = parsePaletteQuery(query);
-  // The cap is applied after ranking, never before: slicing the candidate list
-  // first would hide whatever the fuzzy matcher was supposed to surface.
-  const matches = searchPaletteResults(results, query).slice(0, parsedQuery.query.trim() ? 24 : 18);
+  const search = useMemo(() => createPaletteIndex(results), [results]);
+  const matches = useMemo(() => {
+    const ranked = search(query);
+    const { mode, query: text } = parsePaletteQuery(query);
+    const target = text.trim();
+    if (onQuickConnect && (mode === "all" || mode === "connections") && parseQuickConnectTarget(target)) {
+      ranked.unshift({
+        result: {
+          type: "server", title: t(locale, "paletteQuickConnectTarget", { target }),
+          subtitle: t(locale, "quickConnectHint"), mruKey: "quick-target",
+          action: () => onQuickConnect(target),
+        },
+        group: t(locale, "quickConnect"), mruRank: -1, score: 0, highlights: [],
+      });
+    }
+    return ranked;
+  }, [locale, onQuickConnect, query, search]);
+  const indices = useMemo(() => new Map(matches.map(({ result }, index) => [resultKey(result), index])), [matches]);
+  // Pin the first result too. A refreshed list must not redirect Enter to a different target.
+  const active = selection === undefined ? (matches.length ? 0 : -1) : indices.get(selection) ?? -1;
+  const first = Math.floor(Math.max(0, active) / pageSize) * pageSize;
+  useLayoutEffect(() => {
+    if (selection === undefined && matches.length) setSelection(resultKey(matches[0].result));
+  }, [selection, matches]);
 
-  // Reset highlight when the result set changes.
-  useEffect(() => {
-    setActive(0);
-  }, [query, matches.length]);
-
-  useEffect(() => {
+  useLayoutEffect(() => {
     const el = listRef.current?.querySelector<HTMLElement>(`[data-idx="${active}"]`);
-    el?.scrollIntoView({ block: "nearest" });
-  }, [active]);
+    el?.scrollIntoView?.({ block: "nearest" });
+  }, [active, query]);
+
+  const onQuery = (value: string) => {
+    setQuery(value);
+    setSelection(undefined);
+  };
+  const select = (index: number) => {
+    const match = matches[index];
+    if (match) setSelection(resultKey(match.result));
+  };
+  const changePage = (direction: -1 | 1) => {
+    select(Math.max(0, Math.min(matches.length - 1, Math.max(0, active) + direction * pageSize)));
+    inputRef.current?.focus();
+  };
 
   const run = (index: number) => {
     const item = matches[index]?.result;
     if (!item) return;
-    rememberPaletteResult(item);
+    if (item.mruKey !== "quick-target") rememberPaletteResult(item);
     item.action();
     onClose();
   };
@@ -94,18 +144,16 @@ export function GlobalSearchModal({
     // Escape cancels it). Without this, typing a Chinese query and pressing
     // Enter to commit the word would execute whatever was highlighted.
     if (isImeComposing(e)) return;
-    if (e.key === "Escape") {
-      e.preventDefault();
-      onClose();
-      return;
-    }
     if (!matches.length) return;
     if (e.key === "ArrowDown") {
       e.preventDefault();
-      setActive((i) => (i + 1) % matches.length);
+      select((active + 1) % matches.length);
     } else if (e.key === "ArrowUp") {
       e.preventDefault();
-      setActive((i) => (i - 1 + matches.length) % matches.length);
+      select(active <= 0 ? matches.length - 1 : active - 1);
+    } else if (e.key === "PageDown" || e.key === "PageUp") {
+      e.preventDefault();
+      changePage(e.key === "PageDown" ? 1 : -1);
     } else if (e.key === "Enter") {
       e.preventDefault();
       run(active);
@@ -114,17 +162,19 @@ export function GlobalSearchModal({
 
   return (
     <ModalShell onClose={onClose} palette ariaLabel={t(locale, "search")}>
-      <div className="cmdk" onKeyDown={onKeyDown}>
+      <div className="cmdk cmdk-global">
         <div className="cmdk-search">
           <Search size={18} className="cmdk-search-icon" />
-          {parsedQuery.mode !== "all" && (
-            <span className="cmdk-item-kind" aria-label={`Search mode: ${parsedQuery.mode}`}>
-              {parsedQuery.mode === "commands" ? ">" : parsedQuery.mode === "sessions" ? "@" : "#"}
-            </span>
-          )}
           <input
             ref={inputRef}
             autoFocus
+            role="combobox"
+            aria-label={t(locale, "search")}
+            aria-expanded={true}
+            aria-autocomplete="list"
+            aria-controls={listId}
+            aria-activedescendant={active >= 0 ? `${listId}-${active}` : undefined}
+            onKeyDown={onKeyDown}
             className="cmdk-input"
             value={query}
             onChange={(e) => onQuery(e.target.value)}
@@ -141,7 +191,7 @@ export function GlobalSearchModal({
                   onQuery("");
                   inputRef.current?.focus();
                 }}
-                title={t(locale, "close")}
+                title={t(locale, "paletteClear")}
               >
                 <X size={13} />
               </button>
@@ -150,18 +200,34 @@ export function GlobalSearchModal({
           </div>
         </div>
 
+        <div className="cmdk-modes" role="group" aria-label={t(locale, "paletteScope")}>
+          {scopes.map(({ mode, prefix, label }) => (
+            <button key={mode} type="button" aria-pressed={mode === parsedQuery.mode} onClick={() => {
+              onQuery([prefix, parsedQuery.query].filter(Boolean).join(" "));
+              inputRef.current?.focus();
+            }}>
+              {prefix && <kbd aria-hidden>{prefix}</kbd>}{t(locale, label)}
+            </button>
+          ))}
+        </div>
         <div className="cmdk-body" ref={listRef}>
-          {matches.length > 0 ? (
-            <div className="cmdk-list" role="listbox">
-              {matches.map(({ result: item, highlights, group }, index) => (
+          <div className="cmdk-list" role="listbox" id={listId} aria-label={t(locale, "search")}>
+            {matches.slice(first, first + pageSize).map(({ result: item, highlights, group }, offset) => {
+              const index = first + offset;
+              const label = groupLabels.get(group);
+              return (
                 <button
-                  key={`${item.type}-${item.title}-${index}`}
+                  key={resultKey(item)}
+                  id={`${listId}-${index}`}
                   type="button"
                   role="option"
+                  tabIndex={-1}
+                  aria-posinset={index + 1}
+                  aria-setsize={matches.length}
                   data-idx={index}
                   aria-selected={active === index}
                   className={clsx("cmdk-item", active === index && "cmdk-item-active")}
-                  onMouseEnter={() => setActive(index)}
+                  onMouseMove={() => select(index)}
                   onClick={() => run(index)}
                 >
                   <span className={clsx("cmdk-item-icon", `cmdk-tone-${resultTone(item.type)}`)}>
@@ -169,12 +235,12 @@ export function GlobalSearchModal({
                   </span>
                   <span className="cmdk-item-text">
                     <span className="cmdk-item-title"><HighlightedText text={item.title} indices={highlights} /></span>
-                    {item.subtitle && <span className="cmdk-item-sub">{item.subtitle}</span>}
+                    {item.subtitle && <span className="cmdk-item-sub" title={item.subtitle}>{item.subtitle}</span>}
                   </span>
                   <span className="cmdk-item-meta">
-                    <span className="cmdk-item-kind" title={group}>{group}</span>
+                    <span className="cmdk-item-kind">{label ? t(locale, label) : group}</span>
                     {item.defaultShortcuts?.[0] && (
-                      <kbd className="cmdk-item-shortcut" title="Default shortcut">{item.defaultShortcuts[0]}</kbd>
+                      <kbd className="cmdk-item-shortcut">{item.defaultShortcuts[0]}</kbd>
                     )}
                   </span>
                   {active === index && (
@@ -183,16 +249,26 @@ export function GlobalSearchModal({
                     </span>
                   )}
                 </button>
-              ))}
-            </div>
-          ) : (
+              );
+            })}
+          </div>
+          {matches.length === 0 && (
             <div className="cmdk-empty">
               <div className="cmdk-empty-icon">
                 <Search size={22} />
               </div>
-              <div className="cmdk-empty-title">{t(locale, "typeToSearch")}</div>
+              <div className="cmdk-empty-title">{t(locale, "paletteEmpty")}</div>
+              <button type="button" className="text-button" onClick={() => { onQuery(""); inputRef.current?.focus(); }}>
+                {t(locale, "paletteReset")}
+              </button>
             </div>
           )}
+        </div>
+        <div className="cmdk-footer">
+          <span aria-live="polite" data-stale={active < 0 && matches.length > 0}>
+            {t(locale, active < 0 && matches.length ? "paletteReselect" : "paletteKeys")}
+          </span>
+          <ResultPager first={first} pageSize={pageSize} total={matches.length} locale={locale} onPage={changePage} />
         </div>
       </div>
     </ModalShell>
@@ -256,9 +332,9 @@ export function TerminalSearchModal({
           <button className="cmdk-icon-btn" title={t(locale, "findNext")} onClick={onNext} disabled={!query}>
             <ChevronDown size={14} />
           </button>
-          <button className="cmdk-icon-btn" title={t(locale, "close")} onClick={onClose}>
+          <ModalDismissButton className="cmdk-icon-btn" title={t(locale, "close")}>
             <X size={14} />
-          </button>
+          </ModalDismissButton>
         </div>
       </div>
     </ModalShell>

@@ -1,12 +1,17 @@
 import clsx from "clsx";
-import { lazy, memo, Suspense, useCallback, useEffect, useMemo, useRef } from "react";
-import { Plus, Radio, TerminalSquare, X } from "lucide-react";
+import { lazy, memo, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { AlertTriangle, Bell, BellRing, Check, CheckCircle2, Columns2, FileText, Folder, FolderInput, Plus, Radio, Search, SendHorizontal, ShieldAlert, Star, Terminal, TerminalSquare, X, XCircle, Zap } from "lucide-react";
 import type { MarkdownOpenTarget, SplitPane, Tab } from "../../types";
+import type { ExecutionSummary } from "../../utils/batchCommand";
 import { TerminalStatusBar } from "./TerminalStatusBar";
+import { ServerOsIcon } from "../common/ServerOsIcon";
+import { detectServerOs, type ServerOsType } from "../../utils/serverOs";
 import { types } from "../../../wailsjs/go/models";
 import { t } from "../../i18n";
 import { clampSplitRatio, splitPaneIds } from "../../utils/splitPane";
 import type { DocumentOutline } from "../../utils/documentPresentation";
+import { isImeComposing } from "../../utils/ime";
+import { isAttachedExecSession, isHostTerminal } from "../../utils/sessionIdentity";
 
 // Lazy-loaded: MarkdownViewer pulls in marked, DOMPurify, highlight.js and
 // mermaid, which together dominate the bundle. Splitting them out keeps them
@@ -40,11 +45,18 @@ export const TerminalArea = memo(function TerminalArea(props: {
   tabs: Tab[];
   activeTab: string;
   profiles: types.Profile[];
+  detectedOsMap?: Record<string, ServerOsType>;
   terminalHosts: React.MutableRefObject<Record<string, HTMLDivElement | null>>;
   onActive: (id: string) => void;
   onClose: (id: string) => void;
   onReconnect: (tab: Tab) => void;
   onNewConnection: () => void;
+  onQuickConnect?: () => void;
+  onNewLocal?: () => void;
+  onOpenDocument?: () => void;
+  onConnectProfile?: (profile: types.Profile) => void;
+  onOpenSearch?: () => void;
+  onImportOpenSSH?: () => void;
   onOpenMarkdownFile?: (target: MarkdownOpenTarget) => void;
   language: string;
   replay?: string | null;
@@ -59,18 +71,108 @@ export const TerminalArea = memo(function TerminalArea(props: {
   onNotify?: (text: string, tone?: "info" | "error" | "success") => void;
   broadcastInput?: boolean;
   broadcastCount?: number;
+  broadcastExcludedProd?: number;
+  broadcastIncludeProd?: boolean;
+  onToggleBroadcastIncludeProd?: () => void;
   onToggleBroadcast?: () => void;
+  onSendBroadcast?: (command: string) => void;
+  watchedTabIds?: string[];
+  onToggleWatchTab?: (tabId: string) => void;
+  commands?: types.CommandTemplate[];
+  onRunCommand?: (cmd: types.CommandTemplate) => void;
+  snippetBarOpen?: boolean;
+  onToggleSnippetBar?: () => void;
+  executionSummary?: ExecutionSummary | null;
+  onDismissExecutionSummary?: () => void;
   onMarkdownDirtyChange?: (id: string, dirty: boolean, save: () => Promise<boolean>) => void;
   onDocumentOutlineChange?: (id: string, outline: DocumentOutline | null) => void;
   getDimensions?: (id: string) => { cols: number; rows: number } | null;
   getCurrentDirectory?: (id: string) => { path: string; host?: string } | null;
   onOpenCurrentDirectory?: (id: string, path: string) => void;
+  onQuickOpenSftp?: (tab: Tab) => void;
+  onQuickSplit?: (tabId: string) => void;
 }) {
   const lang = props.language;
+  const inputQueue = props.executionSummary?.source === "batch" || props.executionSummary?.source === "broadcast";
   const { onSplitChange, refitTerminal } = props;
   const floatingSet = useMemo(() => new Set(props.floatingTabIds || []), [props.floatingTabIds]);
   const visibleTabs = useMemo(() => props.tabs.filter((tab) => !floatingSet.has(tab.id)), [props.tabs, floatingSet]);
+  const welcomeServers = useMemo(() => {
+    const parseTime = (value?: unknown) => {
+      const ts = Date.parse(String(value || ""));
+      return Number.isFinite(ts) && ts > Date.UTC(1970, 0, 1) ? ts : 0;
+    };
+    return props.profiles
+      .slice()
+      .sort((a, b) => Number(b.favorite) - Number(a.favorite) || parseTime(b.lastConnectedAt) - parseTime(a.lastConnectedAt) || (a.name || a.host).localeCompare(b.name || b.host))
+      .slice(0, 6);
+  }, [props.profiles]);
   const active = props.tabs.find((tab) => tab.id === props.activeTab);
+  const [snippetCategory, setSnippetCategory] = useState("");
+  const [ranSnippetId, setRanSnippetId] = useState("");
+  const ranSnippetTimerRef = useRef<number | null>(null);
+  const snippetCatsRef = useRef<HTMLDivElement | null>(null);
+  const snippetItemsRef = useRef<HTMLDivElement | null>(null);
+  const [broadcastDraft, setBroadcastDraft] = useState("");
+  const [broadcastHistory, setBroadcastHistory] = useState<string[]>([]);
+  const [historyCursor, setHistoryCursor] = useState(-1);
+  useEffect(() => () => {
+    if (ranSnippetTimerRef.current !== null) window.clearTimeout(ranSnippetTimerRef.current);
+  }, []);
+  const snippetCategories = useMemo(() => {
+    const seen = new Set<string>();
+    const list: string[] = [];
+    for (const cmd of props.commands || []) {
+      const cat = String(cmd.category || "").trim();
+      if (cat && !seen.has(cat)) {
+        seen.add(cat);
+        list.push(cat);
+      }
+    }
+    return list;
+  }, [props.commands]);
+  const activeSnippetCat = snippetCategory && snippetCategories.includes(snippetCategory) ? snippetCategory : "";
+  const visibleSnippets = useMemo(() => {
+    const all = props.commands || [];
+    if (!activeSnippetCat) return all;
+    return all.filter((cmd) => String(cmd.category || "").trim() === activeSnippetCat);
+  }, [props.commands, activeSnippetCat]);
+  const showSnippetBar = !!(props.snippetBarOpen && active && active.type !== "markdown" && props.commands && props.commands.length > 0);
+  const showBroadcastBar = !!(props.broadcastInput && ((props.broadcastCount || 0) > 0 || (props.broadcastExcludedProd || 0) > 0) && props.onSendBroadcast && active && active.type !== "markdown");
+  const hasExecutionSummary = !!props.executionSummary;
+  const hasSnippetCategories = snippetCategories.length > 0;
+  useEffect(() => {
+    if (!showSnippetBar) return;
+    const targets = [snippetCatsRef.current, snippetItemsRef.current].filter(Boolean) as HTMLDivElement[];
+    if (targets.length === 0) return;
+    const onWheel = (event: WheelEvent) => {
+      const el = event.currentTarget as HTMLDivElement | null;
+      if (!el) return;
+      if (Math.abs(event.deltaY) > Math.abs(event.deltaX) && el.scrollWidth > el.clientWidth) {
+        event.preventDefault();
+        el.scrollLeft += event.deltaY;
+      }
+    };
+    targets.forEach((el) => el.addEventListener("wheel", onWheel, { passive: false }));
+    return () => {
+      targets.forEach((el) => el.removeEventListener("wheel", onWheel));
+    };
+  }, [showSnippetBar, hasSnippetCategories]);
+  useEffect(() => {
+    if (!active || active.type === "markdown") return;
+    const raf = requestAnimationFrame(() => refitTerminal?.(active.id));
+    return () => cancelAnimationFrame(raf);
+  }, [showSnippetBar, hasSnippetCategories, showBroadcastBar, hasExecutionSummary, active, refitTerminal]);
+
+  const submitBroadcast = () => {
+    const command = broadcastDraft.trim();
+    if (!command || !props.onSendBroadcast) return;
+    props.onSendBroadcast(command);
+    setBroadcastHistory((prev) => (prev[0] === command ? prev : [command, ...prev].slice(0, 30)));
+    setHistoryCursor(-1);
+    setBroadcastDraft("");
+  };
+
   const split = props.splitPane;
   const splitRef = useRef<HTMLDivElement>(null);
   const stageRef = useRef<HTMLDivElement>(null);
@@ -174,10 +276,96 @@ export const TerminalArea = memo(function TerminalArea(props: {
       {active && active.type !== "markdown" && (active.state === "error" || active.state === "disconnected") && (
         <div className={clsx("terminal-state-banner", active.state === "error" && "terminal-state-error")}>
           <span title={active.error}>{active.error || t(lang, "connectionClosed")}</span>
-          {!active.local && <button onClick={() => props.onReconnect(active)}>{t(lang, "reconnect")}</button>}
+          {isHostTerminal(active) && <button onClick={() => props.onReconnect(active)}>{t(lang, "reconnect")}</button>}
         </div>
       )}
-      {props.broadcastInput && (props.broadcastCount || 0) > 1 && (
+      {props.executionSummary && (
+        <div
+          key={props.executionSummary.id}
+          className={clsx("exec-result-banner", `exec-result-${props.executionSummary.status}`)}
+          role="status"
+          aria-live="polite"
+        >
+          <span className="exec-result-icon" aria-hidden="true">
+            {props.executionSummary.status === "succeeded" ? (
+              <CheckCircle2 size={15} />
+            ) : props.executionSummary.status === "queued" ? (
+              <SendHorizontal size={15} />
+            ) : props.executionSummary.status === "partial" || props.executionSummary.status === "cancelled" || props.executionSummary.status === "unverified" ? (
+              <AlertTriangle size={15} />
+            ) : (
+              <XCircle size={15} />
+            )}
+          </span>
+          <div className="exec-result-body">
+            <div className="exec-result-head">
+              <strong className="exec-result-title">
+                {props.executionSummary.status === "queued"
+                  ? t(lang, "inputQueueQueued", {
+                    ok: String(props.executionSummary.targets.filter((item) => item.status === "queued").length),
+                    total: String(props.executionSummary.targets.length),
+                  })
+                  : props.executionSummary.status === "succeeded"
+                  ? t(lang, "execSummaryAllOk", {
+                    ok: String(props.executionSummary.targets.filter((item) => item.status === "succeeded").length),
+                    total: String(props.executionSummary.targets.length),
+                  })
+                  : props.executionSummary.status === "unverified"
+                    ? t(lang, "execSummaryUnverified")
+                  : props.executionSummary.status === "partial"
+                    ? t(lang, inputQueue ? "inputQueuePartial" : "execSummaryPartial", {
+                      ok: String(props.executionSummary.targets.filter((item) => item.status === (inputQueue ? "queued" : "succeeded")).length),
+                      total: String(props.executionSummary.targets.length),
+                      failed: String(props.executionSummary.targets.filter((item) => item.status === "failed").length),
+                    })
+                    : props.executionSummary.status === "cancelled"
+                      ? t(lang, "execSummaryCancelled")
+                      : t(lang, inputQueue ? "inputQueueFailed" : "execSummaryFailed")}
+              </strong>
+              <code className="exec-result-cmd" title={props.executionSummary.command}>{props.executionSummary.command}</code>
+            </div>
+            {props.executionSummary.targets.length > 0 && (
+              <div className="exec-result-targets">
+                {props.executionSummary.targets.map((target) => (
+                  <button
+                    key={target.sessionId}
+                    type="button"
+                    className={clsx(
+                      "exec-target-pill",
+                      target.status === "succeeded"
+                        ? "exec-target-ok"
+                        : target.status === "queued"
+                          ? "exec-target-queued"
+                        : target.status === "cancelled" || target.status === "unverified"
+                          ? "exec-target-cancelled"
+                          : "exec-target-fail",
+                    )}
+                    title={target.error ? `${target.title}: ${target.error}` : target.title}
+                    onClick={() => props.onActive(target.sessionId)}
+                  >
+                    <span className="exec-target-mark">
+                      {target.status === "succeeded" ? "✓" : target.status === "queued" ? "↑" : target.status === "cancelled" ? "–" : target.status === "unverified" ? "?" : "✕"}
+                    </span>
+                    <span>{target.title}</span>
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+          {props.onDismissExecutionSummary && (
+            <button
+              type="button"
+              className="exec-result-close"
+              onClick={props.onDismissExecutionSummary}
+              title={t(lang, "close")}
+              aria-label={t(lang, "close")}
+            >
+              <X size={13} />
+            </button>
+          )}
+        </div>
+      )}
+      {props.broadcastInput && (props.broadcastCount || 0) > 1 && !showBroadcastBar && (
         <div className="broadcast-banner">
           <Radio size={13} className="shrink-0" />
           <span>{t(lang, "broadcastActive").replace("{n}", String(props.broadcastCount || 0))}</span>
@@ -274,19 +462,303 @@ export const TerminalArea = memo(function TerminalArea(props: {
             <pre className="log-viewer-content">{props.logViewer.content}</pre>
           </div>
         )}
+        {active && active.type !== "markdown" && !floatingSet.has(active.id) && !props.logViewer && !props.replay && (
+          (props.onQuickOpenSftp && !active.local && !isAttachedExecSession(active) && active.state === "connected")
+          || (props.onQuickSplit && visibleTabs.filter((tab) => tab.type !== "markdown").length >= 2)
+          || Boolean(props.onToggleWatchTab)
+          || (props.onToggleSnippetBar && (props.commands?.length || 0) > 0)
+        ) && (
+          <div className="terminal-quick-hud" role="toolbar" aria-label={t(lang, "terminalTools")}>
+            {props.onQuickOpenSftp && !active.local && !isAttachedExecSession(active) && active.state === "connected" && (
+              <button
+                type="button"
+                className="terminal-quick-hud-btn"
+                title={t(lang, "quickHudSftp")}
+                aria-label={t(lang, "quickHudSftp")}
+                onClick={() => props.onQuickOpenSftp?.(active)}
+              >
+                <Folder size={12} />
+              </button>
+            )}
+            {props.onQuickSplit && visibleTabs.filter((tab) => tab.type !== "markdown").length >= 2 && (
+              <button
+                type="button"
+                className={clsx("terminal-quick-hud-btn", isSplitVisible && "terminal-quick-hud-btn-active")}
+                title={t(lang, "quickHudSplit")}
+                aria-label={t(lang, "quickHudSplit")}
+                onClick={() => props.onQuickSplit?.(active.id)}
+              >
+                <Columns2 size={12} />
+              </button>
+            )}
+            {props.onToggleWatchTab && (
+              <button
+                type="button"
+                className={clsx("terminal-quick-hud-btn", props.watchedTabIds?.includes(active.id) && "terminal-quick-hud-btn-active")}
+                title={t(lang, props.watchedTabIds?.includes(active.id) ? "watchTabDisable" : "watchTabEnable")}
+                aria-label={t(lang, props.watchedTabIds?.includes(active.id) ? "watchTabDisable" : "watchTabEnable")}
+                onClick={() => props.onToggleWatchTab?.(active.id)}
+              >
+                {props.watchedTabIds?.includes(active.id) ? <BellRing size={12} /> : <Bell size={12} />}
+              </button>
+            )}
+            {props.onToggleSnippetBar && (props.commands?.length || 0) > 0 && (
+              <button
+                type="button"
+                className={clsx("terminal-quick-hud-btn", props.snippetBarOpen && "terminal-quick-hud-btn-active")}
+                title={t(lang, "snippetsToggleHint")}
+                aria-label={t(lang, "snippetsLabel")}
+                onClick={props.onToggleSnippetBar}
+              >
+                <Zap size={12} />
+              </button>
+            )}
+          </div>
+        )}
         {!visibleTabs.length && !props.logViewer && !props.replay && (
           <div className="terminal-empty">
-            <div className="terminal-empty-card">
-              <TerminalSquare className="mx-auto mb-3 h-11 w-11 text-muted" />
-              <div className="text-lg font-semibold">{t(lang, "noActiveTerminal")}</div>
-              <div className="mt-1 text-sm text-muted">{t(lang, "noActiveTerminalHint")}</div>
-              <div className="mt-4 flex justify-center">
-                <button className="btn-primary" onClick={props.onNewConnection}><Plus size={15} /> {t(lang, "newConnection")}</button>
+            <div className="workbench-welcome">
+              <div className="welcome-hero">
+                <span className="welcome-hero-icon"><TerminalSquare size={22} /></span>
+                <div className="welcome-hero-copy">
+                  <h2>{t(lang, "noActiveTerminal")}</h2>
+                  <p>{t(lang, "noActiveTerminalHint")}</p>
+                </div>
+                {props.onOpenSearch && (
+                  <button type="button" className="welcome-palette-btn" onClick={props.onOpenSearch}>
+                    <Search size={13} />
+                    <span>{t(lang, "welcomeShortcutPalette")}</span>
+                    <kbd className="kbd">Ctrl+K</kbd>
+                  </button>
+                )}
+              </div>
+
+              <div className="welcome-section">
+                <div className="welcome-section-title">{t(lang, "welcomeQuickActions")}</div>
+                <div className="welcome-actions">
+                  <button type="button" className="welcome-action-card welcome-action-primary" onClick={props.onNewConnection}>
+                    <span className="welcome-action-icon"><Plus size={16} /></span>
+                    <span className="welcome-action-copy">
+                      <strong>{t(lang, "newConnection")}</strong>
+                      <small>{t(lang, "paletteNewConnection")}</small>
+                    </span>
+                  </button>
+                  {props.onQuickConnect && (
+                    <button type="button" className="welcome-action-card" onClick={props.onQuickConnect}>
+                      <span className="welcome-action-icon"><Zap size={15} /></span>
+                      <span className="welcome-action-copy">
+                        <strong>{t(lang, "quickConnect")}</strong>
+                        <small>{t(lang, "quickConnectHint")}</small>
+                      </span>
+                    </button>
+                  )}
+                  {props.onNewLocal && (
+                    <button type="button" className="welcome-action-card" onClick={props.onNewLocal}>
+                      <span className="welcome-action-icon"><Terminal size={15} /></span>
+                      <span className="welcome-action-copy">
+                        <strong>{t(lang, "localTerminal")}</strong>
+                        <small>{t(lang, "paletteLocalTerminal")}</small>
+                      </span>
+                    </button>
+                  )}
+                  {props.onOpenDocument && (
+                    <button type="button" className="welcome-action-card" onClick={props.onOpenDocument}>
+                      <span className="welcome-action-icon"><FileText size={15} /></span>
+                      <span className="welcome-action-copy">
+                        <strong>{t(lang, "openDocument")}</strong>
+                        <small>{t(lang, "paletteOpenDocument")}</small>
+                      </span>
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {welcomeServers.length > 0 && props.onConnectProfile ? (
+                <div className="welcome-section">
+                  <div className="welcome-section-title">{t(lang, "welcomeServersTitle")}</div>
+                  <div className="welcome-servers">
+                    {welcomeServers.map((profile) => (
+                      <button
+                        key={profile.id}
+                        type="button"
+                        className="welcome-server-card"
+                        onClick={() => props.onConnectProfile?.(profile)}
+                      >
+                        <span className="welcome-server-icon">
+                          <ServerOsIcon os={detectServerOs(profile, props.detectedOsMap?.[profile.id])} size={18} />
+                        </span>
+                        <span className="welcome-server-copy">
+                          <span className="welcome-server-name">
+                            <strong>{profile.name || profile.host}</strong>
+                            {profile.favorite && <Star size={11} className="server-favorite-indicator" />}
+                          </span>
+                          <small>{profile.username}@{profile.host}{profile.port !== 22 ? `:${profile.port}` : ""}</small>
+                        </span>
+                        {profile.group && <span className="welcome-server-group">{profile.group}</span>}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              ) : (
+                <div className="welcome-onboarding">
+                  <span>{t(lang, "welcomeNoServersHint")}</span>
+                  {props.onImportOpenSSH && (
+                    <button type="button" className="btn-secondary" onClick={props.onImportOpenSSH}>
+                      <FolderInput size={13} /> {t(lang, "importOpenSSH")}
+                    </button>
+                  )}
+                </div>
+              )}
+
+              <div className="welcome-shortcuts">
+                <span className="welcome-shortcuts-label">{t(lang, "welcomeShortcutsTitle")}</span>
+                <span className="welcome-shortcut-item"><kbd className="kbd">Ctrl+K</kbd> {t(lang, "welcomeShortcutPalette")}</span>
+                <span className="welcome-shortcut-item"><kbd className="kbd">Ctrl+Shift+T</kbd> {t(lang, "welcomeShortcutReopen")}</span>
+                <span className="welcome-shortcut-item"><kbd className="kbd">Ctrl+Shift+F11</kbd> {t(lang, "welcomeShortcutZen")}</span>
               </div>
             </div>
           </div>
         )}
       </div>
+      {showBroadcastBar && (
+        <div className="broadcast-input-bar" role="region" aria-label={t(lang, "broadcastSend")}>
+          <span className="broadcast-input-badge">
+            <Radio size={12} className="shrink-0" />
+            <span>{props.broadcastCount} SSH</span>
+          </span>
+          <input
+            className="broadcast-input-field"
+            value={broadcastDraft}
+            onChange={(event) => {
+              setBroadcastDraft(event.currentTarget.value);
+              setHistoryCursor(-1);
+            }}
+            onKeyDown={(event) => {
+              if (isImeComposing(event)) return;
+              if (event.key === "Enter") {
+                event.preventDefault();
+                submitBroadcast();
+              } else if (event.key === "ArrowUp" && broadcastHistory.length > 0) {
+                event.preventDefault();
+                const next = Math.min(broadcastHistory.length - 1, historyCursor + 1);
+                setHistoryCursor(next);
+                setBroadcastDraft(broadcastHistory[next]);
+              } else if (event.key === "ArrowDown" && historyCursor >= 0) {
+                event.preventDefault();
+                const next = historyCursor - 1;
+                setHistoryCursor(next);
+                setBroadcastDraft(next >= 0 ? broadcastHistory[next] : "");
+              }
+            }}
+            placeholder={t(lang, "broadcastInputPlaceholder", { n: String(props.broadcastCount || 0) })}
+            spellCheck={false}
+          />
+          <button
+            type="button"
+            className="broadcast-input-send"
+            disabled={!broadcastDraft.trim() || (props.broadcastCount || 0) === 0}
+            onClick={submitBroadcast}
+            title={t(lang, "broadcastSend")}
+          >
+            <SendHorizontal size={12} />
+            <span>{t(lang, "broadcastSend")}</span>
+          </button>
+          {props.onToggleBroadcastIncludeProd && ((props.broadcastExcludedProd || 0) > 0 || props.broadcastIncludeProd) && (
+            <button
+              type="button"
+              className={clsx("broadcast-prod-pill", props.broadcastIncludeProd && "broadcast-prod-pill-active")}
+              onClick={props.onToggleBroadcastIncludeProd}
+              title={t(lang, props.broadcastIncludeProd ? "broadcastExcludeProd" : "broadcastIncludeProd")}
+            >
+              <ShieldAlert size={11} />
+              <span>
+                {props.broadcastIncludeProd
+                  ? t(lang, "broadcastProdIncluded")
+                  : t(lang, "broadcastProdProtected", { count: String(props.broadcastExcludedProd || 0) })}
+              </span>
+            </button>
+          )}
+          <button
+            type="button"
+            className="broadcast-banner-off"
+            onClick={() => props.onToggleBroadcast?.()}
+          >
+            {t(lang, "broadcastStop")}
+          </button>
+        </div>
+      )}
+      {showSnippetBar && (
+        <div className={clsx("snippet-bar", !hasSnippetCategories && "snippet-bar-single")} role="toolbar" aria-label={t(lang, "snippetsLabel")}>
+          {hasSnippetCategories && (
+            <div className="snippet-bar-top">
+              <div className="snippet-bar-cats" ref={snippetCatsRef}>
+                <button
+                  type="button"
+                  className={clsx("snippet-cat-pill", !activeSnippetCat && "snippet-cat-pill-active")}
+                  onClick={() => setSnippetCategory("")}
+                >
+                  {t(lang, "allGroups")}
+                </button>
+                {snippetCategories.map((cat) => (
+                  <button
+                    key={cat}
+                    type="button"
+                    className={clsx("snippet-cat-pill", activeSnippetCat === cat && "snippet-cat-pill-active")}
+                    onClick={() => setSnippetCategory(activeSnippetCat === cat ? "" : cat)}
+                  >
+                    {cat}
+                  </button>
+                ))}
+              </div>
+              {props.onToggleSnippetBar && (
+                <button
+                  type="button"
+                  className="snippet-bar-close"
+                  onClick={props.onToggleSnippetBar}
+                  title={t(lang, "close")}
+                  aria-label={t(lang, "close")}
+                >
+                  <X size={12} />
+                </button>
+              )}
+            </div>
+          )}
+          <div className="snippet-bar-items" ref={snippetItemsRef}>
+            {visibleSnippets.map((cmd) => (
+              <button
+                key={cmd.id}
+                type="button"
+                className="snippet-chip"
+                disabled={active.state !== "connected"}
+                title={cmd.command}
+                onClick={() => {
+                  props.onRunCommand?.(cmd);
+                  setRanSnippetId(cmd.id);
+                  if (ranSnippetTimerRef.current !== null) window.clearTimeout(ranSnippetTimerRef.current);
+                  ranSnippetTimerRef.current = window.setTimeout(() => {
+                    ranSnippetTimerRef.current = null;
+                    setRanSnippetId("");
+                  }, 900);
+                }}
+              >
+                {ranSnippetId === cmd.id ? <span className="action-feedback-pop"><Check size={10} /></span> : <Zap size={10} className="shrink-0" />}
+                <span>{cmd.name}</span>
+              </button>
+            ))}
+          </div>
+          {!hasSnippetCategories && props.onToggleSnippetBar && (
+            <button
+              type="button"
+              className="snippet-bar-close"
+              onClick={props.onToggleSnippetBar}
+              title={t(lang, "close")}
+              aria-label={t(lang, "close")}
+            >
+              <X size={12} />
+            </button>
+          )}
+        </div>
+      )}
       {active && active.type !== "markdown" && (
         <TerminalStatusBar
           tabId={active.id}
@@ -298,6 +770,8 @@ export const TerminalArea = memo(function TerminalArea(props: {
           getDimensions={props.getDimensions}
           getCurrentDirectory={props.getCurrentDirectory}
           onOpenCurrentDirectory={props.onOpenCurrentDirectory}
+          snippetBarOpen={props.snippetBarOpen}
+          onToggleSnippetBar={props.commands && props.commands.length > 0 ? props.onToggleSnippetBar : undefined}
           language={lang}
         />
       )}

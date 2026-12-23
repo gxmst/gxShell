@@ -25,12 +25,15 @@ import (
 	"gxShell/backend/sessionlog"
 	sftpmanager "gxShell/backend/sftp"
 	sshmanager "gxShell/backend/ssh"
+	"gxShell/backend/termio"
 	"gxShell/backend/tunnel"
 	"gxShell/backend/types"
 	"gxShell/backend/websites"
 	"gxShell/backend/workflow"
 
 	runtime "gxShell/internal/desktop"
+
+	"github.com/wailsapp/wails/v3/pkg/application"
 )
 
 // appContext publishes the Wails context to goroutines that may start before
@@ -88,11 +91,15 @@ type App struct {
 	openViewMu sync.Mutex
 
 	windowMu              sync.Mutex
+	activeTheme           string
+	activeLang            string
+	activeScale           int
 	layout                windowLayout
 	viewWindows           map[string]*desktopView
 	restoreMainAfterViews bool
 	quickRequest          *quickWindowRequest
 	forceClose            atomic.Bool
+	terminalDataSeq       atomic.Uint64
 	ssh                   *sshmanager.Manager
 	sessionLogs           *sessionlog.Manager
 	sftp                  *sftpmanager.Manager
@@ -190,16 +197,26 @@ type App struct {
 	cliServer   atomic.Pointer[http.Server]
 	rateLimiter *connectionRateLimiter
 	trayIcon    []byte
+	trayMu      sync.Mutex
+	tray        *application.SystemTray
+	trayHost    *application.App
+	trayShow    func()
+	// Saves and snapshot restores use the same lock through the final rename.
+	documentSaveMu    sync.Mutex
+	remoteFileReadFn  func(string, string, int64) ([]byte, error)
+	remoteFileWriteFn func(string, string, []byte, func() error) error
 	// profilesMu serializes every read-modify-write cycle on profiles.json
 	// (profile CRUD, touchProfile, tunnel rule persistence, imports).
 	// config.Store only locks the individual read and write, so without this a
 	// CLI-triggered touchProfile and a UI profile edit can interleave and one
 	// silently overwrites the other.
-	documentSaveMu      sync.Mutex
 	profilesMu          sync.Mutex
+	commandsMu          sync.Mutex
+	settingsMu          sync.Mutex
 	backupMu            sync.Mutex
 	credentialContextMu sync.Mutex
 	backupPending       *backupPlan
+	onePasswordRunFn    func(ctx context.Context, stdin []byte, args ...string) ([]byte, error)
 	startupFilePath     string
 	startedAt           time.Time
 	// allowedFiles tracks the local file paths the user has genuinely chosen to
@@ -216,6 +233,11 @@ type App struct {
 	// so a first launch that lost the pushed event still opens the file.
 	pendingOpenMu   sync.Mutex
 	pendingOpenFile string
+	auditMu         sync.RWMutex
+	auditFileMu     sync.Mutex
+	auditEntries    []types.ChangeAuditEntry
+	allowedPubKeyMu sync.Mutex
+	allowedPubKeys  map[string]bool
 }
 
 const aiConfigSecretID = "ai-config"
@@ -226,6 +248,9 @@ type terminalSessionBackend interface {
 	Resize(id string, cols int, rows int) error
 	Get(id string) (types.SessionInfo, error)
 	List() []types.SessionInfo
+	AcknowledgeOutput(id string, offset uint64, consumer string)
+	SetOutputConsumer(id, consumer string, active bool)
+	ReplayOutput(id string) []termio.OutputChunk
 }
 
 type authorizedAIToolCall struct {
@@ -295,8 +320,18 @@ func (a *App) startup(ctx context.Context) error {
 
 	emit := func(event string, data any) {
 		if emitCtx := a.ctx.Get(); emitCtx != nil {
-			// The workbench mirrors each detached terminal to its own window.
+			// Stream terminal:data directly to both the workbench and any
+			// detached terminal window for the same session, stamped with a
+			// monotonic seq so initial snapshot handoff drops duplicates cleanly.
 			if event == "terminal:data" {
+				if payload, ok := data.(map[string]any); ok {
+					payload["seq"] = a.terminalDataSeq.Add(1)
+					runtime.EmitToWindow(emitCtx, event, payload)
+					if sid, _ := payload["sessionId"].(string); sid != "" {
+						a.dispatchTerminalDataToChild(sid, payload)
+					}
+					return
+				}
 				runtime.EmitToWindow(emitCtx, event, data)
 				return
 			}
@@ -309,7 +344,9 @@ func (a *App) startup(ctx context.Context) error {
 	}
 
 	a.ssh = sshmanager.NewManager(filepath.Join(a.store.DataDir(), "known_hosts"), emit, confirm)
+	a.ssh.EnableOutputFlowControl()
 	if settings, err := a.store.GetSettings(); err == nil {
+		a.ssh.SetKeepAliveInterval(settings.KeepAliveIntervalSec)
 		if err := a.networkProxy.Apply(settings.Proxy); err != nil {
 			a.log.Error("Invalid saved proxy settings; outbound connections disabled until corrected")
 			a.networkProxy.Block("invalid saved proxy settings; correct the proxy settings before connecting")
@@ -372,6 +409,7 @@ func (a *App) startup(ctx context.Context) error {
 	a.scheduler = a.newSchedulerManager()
 	a.websites = a.newWebsitesManager()
 	a.local = localterm.NewManager(emit)
+	a.local.EnableOutputFlowControl()
 
 	// Cross-subsystem cleanup must follow EVERY disconnect path, not only the
 	// user-initiated App.Disconnect: a server-initiated drop (shell exit,
@@ -416,6 +454,7 @@ func (a *App) startup(ctx context.Context) error {
 	a.migrateCliProfileFlags(preserveSecretIDs)
 	a.store.MigrateSettingsDefaults()
 	a.store.MigrateCommandDefaults()
+	a.loadChangeAudit()
 	a.log.Info("gxShell started")
 
 	// Start the CLI server only after the user has explicitly enabled it. The
@@ -423,10 +462,13 @@ func (a *App) startup(ctx context.Context) error {
 	// surface closed.
 	if settings, err := a.store.GetSettings(); err != nil {
 		a.log.ErrorFields("CLI server disabled because settings could not be read", logger.LogFields{"error": err.Error()})
-	} else if settings.CliServerEnabled {
-		go a.startCliServer()
 	} else {
-		a.log.Info("CLI server disabled by settings")
+		a.ssh.SetKeepAliveInterval(settings.KeepAliveIntervalSec)
+		if settings.CliServerEnabled {
+			go a.startCliServer()
+		} else {
+			a.log.Info("CLI server disabled by settings")
+		}
 	}
 
 	// The update check is the app's only unprompted outbound request. It reads
@@ -440,7 +482,7 @@ func (a *App) prepareWindow(ctx context.Context) {
 	a.ctx.Set(ctx)
 	if win := runtime.MainWindow(ctx); win != nil {
 		win.SetZoom(a.windowZoom())
-		a.trackWindowLayout(win, 900, 620)
+		a.trackWindowLayout(win, 900, 620, nil)
 		a.watchFileDrops(win)
 	}
 
@@ -511,6 +553,7 @@ func (a *App) GetStartupFile() string {
 // shutdown cleans up resources before application exit.
 func (a *App) shutdown(ctx context.Context) {
 	a.flushWindowLayout()
+	a.closeAllViewWindows()
 	if a.inspections != nil {
 		a.inspections.Close()
 	}

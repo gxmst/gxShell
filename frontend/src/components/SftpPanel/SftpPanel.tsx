@@ -1,5 +1,6 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import clsx from "clsx";
+import "../../styles/sftp.css";
 import {
   ArrowUp,
   ChevronDown,
@@ -28,6 +29,7 @@ import {
   DeleteRemoteFile,
   DownloadFileWithPolicy,
   DownloadFolder,
+  ExtractRemoteArchive,
   ListRemoteDir,
   RenameRemoteFile,
   SelectDownloadPath,
@@ -44,6 +46,7 @@ import { joinRemotePath, parentRemotePath, pathSegments } from "../../utils/shel
 import { formatSkippedEntries, remoteEntryTitle, skipReasonLabelKey } from "../../utils/sftpEntries";
 import { isSupportedDocumentPath } from "../../utils/textFiles";
 import { useTransfers } from "../../hooks/useTransfers";
+import { CompressRemoteDialog } from "../modals/CompressRemoteDialog";
 import { ConfirmDialog } from "../modals/ConfirmDialog";
 import { TextInputDialog } from "../modals/TextInputDialog";
 import { TransferModal } from "../modals/TransferModal";
@@ -55,6 +58,8 @@ type DialogState =
   | { type: "mkdir" }
   | { type: "rename"; file: types.RemoteFile }
   | { type: "delete"; file: types.RemoteFile }
+  | { type: "compress"; file: types.RemoteFile }
+  | { type: "extract"; file: types.RemoteFile }
   | { type: "overwrite-upload"; sessionId: string; remoteDir: string; localPath: string; name: string; target: string }
   | null;
 
@@ -151,6 +156,7 @@ const FileRow = memo(function FileRow(props: {
         </span>
         <span className="sftp-file-name" title={remoteEntryTitle(file)}>{file.name}</span>
       </span>
+      <span className="sftp-file-perms">{file.permissions || file.mode || "—"}</span>
       <span className="sftp-file-size">{file.isDir ? "—" : formatFileSize(file.size)}</span>
       <span className="sftp-file-modified">{formatModified(file.modTime, props.formatter)}</span>
       <div className="sftp-file-actions">
@@ -187,6 +193,7 @@ export function SftpPanel(props: {
   files: types.RemoteFile[];
   busy: boolean;
   locale?: string;
+  standalone?: boolean;
   onRefresh: (path?: string) => void;
   onNotify: (text: string, tone?: Toast["tone"]) => void;
   setCtxMenu?: (menu: AppContextMenu | null) => void;
@@ -274,7 +281,10 @@ export function SftpPanel(props: {
   const setDraftPath = useCallback((value: string) => setDraftPathState({ sessionId: activeSessionId, value }), [activeSessionId]);
   const setSelectedPath = useCallback((value: string) => setSelectedPathState({ sessionId: activeSessionId, value }), [activeSessionId]);
 
-  useEffect(() => setDraftPath(path), [setDraftPath, path]);
+  useEffect(() => {
+    setDraftPath(path);
+    setDialog(null);
+  }, [setDraftPath, path]);
 
   // Close suggestions when clicking outside.
   useEffect(() => {
@@ -500,6 +510,10 @@ export function SftpPanel(props: {
             .catch(() => onNotify(t(lang, "copyFailed"), "error"));
         },
       },
+      { label: t(lang, "sftpCompressAction"), action: () => setDialog({ type: "compress", file }) },
+      ...(!file.isDir && /\.(tar\.gz|tgz|tar\.bz2|tbz2|tar\.xz|txz|tar|zip)$/i.test(file.name)
+        ? [{ label: t(lang, "sftpExtractAction"), action: () => setDialog({ type: "extract", file }) }]
+        : []),
       { label: t(lang, "renameFile"), action: () => setDialog({ type: "rename", file }) },
       { label: t(lang, "delete"), action: () => setDialog({ type: "delete", file }), danger: true },
     ];
@@ -562,7 +576,7 @@ export function SftpPanel(props: {
   const bottomPad = Math.max(0, (totalRows - endRow) * rowHeight);
 
   return (
-    <div className="sftp-panel" data-file-drop-target="" data-gx-drop="sftp"
+    <div className={clsx("sftp-panel", props.standalone && "sftp-panel-standalone")} data-file-drop-target="" data-gx-drop="sftp"
       data-session={active.state === "connected" && !active.local ? active.id : ""} data-directory={path}>
       <header className="sftp-browser-header" ref={pathWrapRef}>
         <div className="sftp-browser-topline">
@@ -570,7 +584,7 @@ export function SftpPanel(props: {
             <span className="sftp-browser-icon"><FolderOpen size={14} /></span>
             <span>
               <strong>{t(lang, "remoteFiles")}</strong>
-              <small>{active.title || t(lang, "currentConnection")}</small>
+              {!props.standalone && <small>{active.title || t(lang, "currentConnection")}</small>}
             </span>
           </div>
           <div className="sftp-quick-actions">
@@ -580,7 +594,7 @@ export function SftpPanel(props: {
               <ArrowUpDown size={12} />
               {activeCount > 0 && <span className="sftp-action-badge">{activeCount}</span>}
             </button>
-            <button onClick={() => setPanel("explorer")} title={t(lang, "dualPaneTransfer")}><Columns2 size={12} /></button>
+            {!props.standalone && <button onClick={() => setPanel("explorer")} title={t(lang, "dualPaneTransfer")}><Columns2 size={12} /></button>}
           </div>
         </div>
 
@@ -676,6 +690,7 @@ export function SftpPanel(props: {
       <div className="sftp-file-table">
         <div className="sftp-file-head">
           <button className="sftp-col-name" onClick={() => changeSort("name")}>{t(lang, "name")}{sortIndicator("name")}</button>
+          <span className="sftp-col-perms">{t(lang, "sftpColPerms")}</span>
           <button className="sftp-col-size" onClick={() => changeSort("size")}>{t(lang, "fileSizeCol")}{sortIndicator("size")}</button>
           <button className="sftp-col-modified" onClick={() => changeSort("modified")}>{t(lang, "fileModifiedCol")}{sortIndicator("modified")}</button>
           <span className="sftp-col-actions" />
@@ -712,10 +727,12 @@ export function SftpPanel(props: {
             ? selectedPath.split("/").pop()
             : t(lang, files.length === 1 ? "sftpItemCountOne" : "sftpItemCountMany", { count: String(files.length) })}
         </span>
-        <button className="sftp-terminal-btn" onClick={openTerminalHere} title={t(lang, "openTerminalInDir")}>
-          <Terminal size={12} />
-          <span>{t(lang, "openTerminalInDir")}</span>
-        </button>
+        {props.onOpenTerminalInDir && (
+          <button className="sftp-terminal-btn" onClick={openTerminalHere} title={t(lang, "openTerminalInDir")}>
+            <Terminal size={12} />
+            <span>{t(lang, "openTerminalInDir")}</span>
+          </button>
+        )}
       </div>
 
       {dialog?.type === "mkdir" && (
@@ -771,6 +788,36 @@ export function SftpPanel(props: {
           }}
         />
       )}
+      {dialog?.type === "compress" && (
+        <CompressRemoteDialog
+          locale={lang}
+          sessionId={active.id}
+          directory={parentRemotePath(dialog.file.path)}
+          names={[dialog.file.name]}
+          onNotify={onNotify}
+          onRefresh={() => onRefresh(path)}
+          onClose={() => setDialog(null)}
+        />
+      )}
+      {dialog?.type === "extract" && (
+        <ConfirmDialog
+          locale={locale}
+          title={t(lang, "sftpExtractAction")}
+          body={t(lang, "sftpExtractConfirm", { name: dialog.file.name, dir: parentRemotePath(dialog.file.path) })}
+          confirmText={t(lang, "sftpExtractAction")}
+          onClose={() => setDialog(null)}
+          onConfirm={async () => {
+            try {
+              await ExtractRemoteArchive(active.id, dialog.file.path, parentRemotePath(dialog.file.path));
+              setDialog(null);
+              onNotify(t(lang, "sftpExtracted", { name: dialog.file.name }), "success");
+              onRefresh(path);
+            } catch (err) {
+              onNotify(String(err), "error");
+            }
+          }}
+        />
+      )}
       {dialog?.type === "overwrite-upload" && (
         <ConfirmDialog
           locale={locale}
@@ -800,6 +847,7 @@ export function SftpPanel(props: {
         <TransferCenter
           locale={lang}
           sessionId={active.id}
+          runtimeId={active.runtimeId}
           onClose={() => setPanel(null)}
           onOpenWindow={openTransferWindow}
           onError={message => onNotify(message, "error")}

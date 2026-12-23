@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import clsx from "clsx";
 import { AlertTriangle, ArrowDown, ArrowUp, File, Folder, Pause, Play, RefreshCw, X } from "lucide-react";
+import { TransferHistory } from "../SftpPanel/TransferHistory";
 import { types } from "../../../wailsjs/go/models";
 import { DownloadFileWithPolicy, ListLocalDir, LocalHomeDir, ListRemoteDir, UploadFileWithPolicy } from "../../../wailsjs/go/app/App";
 import { useTransfers } from "../../hooks/useTransfers";
@@ -59,7 +60,7 @@ const transferNameKey = (name: string, caseInsensitive: boolean) => (
   caseInsensitive ? name.toLowerCase() : name
 );
 
-export function TransferModal({ active, locale, initialLeft, initialTop, onClose }: { active?: { id: string }; locale: string; initialLeft?: number; initialTop?: number; onClose: () => void }) {
+export function TransferModal({ active, locale, initialLeft, initialTop, onClose }: { active?: { id: string; runtimeId?: string }; locale: string; initialLeft?: number; initialTop?: number; onClose: () => void }) {
   const lang = locale;
   const activeSessionId = active?.id || "";
   const [localPath, setLocalPath] = useState("");
@@ -71,7 +72,7 @@ export function TransferModal({ active, locale, initialLeft, initialTop, onClose
   const [lastLocalIdx, setLastLocalIdx] = useState(-1);
   const [lastRemoteIdx, setLastRemoteIdx] = useState(-1);
   const [conflict, setConflict] = useState<PendingConflict | null>(null);
-  const { transfers, history, cancelTransfer, pauseTransfer, resumeTransfer, retryTransfer } = useTransfers();
+  const { transfers, cancelTransfer, pauseTransfer, resumeTransfer } = useTransfers();
   const remoteSeq = useRef(0);
   const localSeq = useRef(0);
   const remoteSessionRef = useRef(activeSessionId);
@@ -337,7 +338,6 @@ export function TransferModal({ active, locale, initialLeft, initialTop, onClose
   );
 
   const activeTransfers = Object.entries(transfers).filter(([, transfer]) => transfer.sessionId === activeSessionId);
-  const recentHistory = history.filter((item) => item.sessionId === activeSessionId).slice(0, 20);
 
   return (
     <FloatingCard center={initialLeft == null || initialTop == null} initialLeft={initialLeft} initialTop={initialTop} width={Math.min(860, typeof window !== "undefined" ? window.innerWidth - 32 : 860)} onClose={onClose}>
@@ -425,7 +425,7 @@ export function TransferModal({ active, locale, initialLeft, initialTop, onClose
         </div>
       </div>
 
-      {(activeTransfers.length > 0 || recentHistory.length > 0) && (
+      {activeTransfers.length > 0 && (
         <div className="transfer-progress-section">
           <div className="transfer-progress-header">
             <span className="text-[10px] font-semibold" style={{ color: "var(--muted)" }}>{t(lang, "transferProgress")}</span>
@@ -454,18 +454,10 @@ export function TransferModal({ active, locale, initialLeft, initialTop, onClose
               </div>
             );
           })}
-          {recentHistory.map((h) => (
-            <div key={h.key} className="transfer-progress-item" style={{ opacity: 0.5 }}>
-              {h.direction === "upload" ? <ArrowUp size={11} className={h.ok ? "text-ok shrink-0" : "text-bad shrink-0"} /> : <ArrowDown size={11} className={h.ok ? "text-ok shrink-0" : "text-bad shrink-0"} />}
-              <span className="min-w-0 flex-1 truncate text-[10px]">{h.name}</span>
-              <span className={h.ok ? "text-[9px] text-ok shrink-0" : "text-[9px] text-bad shrink-0"} title={h.error}>
-                {h.ok ? t(lang, "transferComplete") : h.status === "cancelled" ? t(lang, "transferCancelled") : t(lang, "transferFailed")}
-              </span>
-              {!h.ok && h.retryable && h.sourcePath && h.targetPath && <button className="mini-btn" onClick={() => void retryTransfer(h)} title={t(lang, "retry")}><RefreshCw size={10} /></button>}
-            </div>
-          ))}
         </div>
       )}
+      {activeSessionId && <TransferHistory key={activeSessionId} sessionId={activeSessionId}
+        runtimeId={active?.runtimeId} lang={lang} compact />}
       {conflictDialog}
     </FloatingCard>
   );

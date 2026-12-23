@@ -9,6 +9,12 @@ describe("sessionIdentity", () => {
     expect(sameTerminal({ profileId: "one" }, "one", "inst")).toBe(false);
   });
 
+  it("does not match attached exec tabs by the parent profile", () => {
+    const child = { id: "exec-child", profileId: "one", state: "connected" };
+    expect(sameTerminal(child, "one")).toBe(false);
+    expect(isRemoteSession(child)).toBe(false);
+  });
+
   it("accepts only a live remote SSH session", () => {
     expect(isRemoteSession({ state: "connected", profileId: "one" })).toBe(true);
     // The panels gate polling on this: a local terminal and a Markdown document

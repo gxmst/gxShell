@@ -1,14 +1,18 @@
 import clsx from "clsx";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { ChevronDown, Circle, Columns2, CopyPlus, FileText, List, Pin, PinOff, Plus, Radio, RefreshCw, Rows2, Search, Server, Terminal, X } from "lucide-react";
+import { ChevronDown, Circle, Columns2, CopyPlus, FileText, GitCompareArrows, KeyRound, List, Pin, PinOff, Plus, Radio, RefreshCw, Rows2, Search, Server, SlidersHorizontal, Terminal, X } from "lucide-react";
 import type { AutomationIndicator, SplitDirection, Tab } from "../../types";
 import { Grid2X2, PanelsTopLeft } from "lucide-react";
 import { stateClass } from "../../utils/format";
+import { ServerOsIcon } from "../common/ServerOsIcon";
+import { detectServerOs, type ServerOsType } from "../../utils/serverOs";
 import { types } from "../../../wailsjs/go/models";
 import { t } from "../../i18n";
 import { isImeComposing } from "../../utils/ime";
+import { useAnimatedPresence } from "../../hooks/useAnimatedPresence";
+import { isAttachedExecSession, isHostTerminal } from "../../utils/sessionIdentity";
 import { TabStrip } from "./TabStrip";
-import { closeTabTargets, orderTabs, TerminalLabels } from "./tabLayout";
+import { closeTabTargets, orderTabs, selectStripTabs, TerminalLabels } from "./tabLayout";
 
 function tabContext(tab: Tab, profile?: types.Profile) {
   if (tab.type === "markdown") return [tab.markdownSource === "remote" && profile?.host ? `${profile.username || ""}@${profile.host}:${profile.port || 22}` : "", tab.remotePath || tab.filePath].filter(Boolean).join(" · ");
@@ -18,7 +22,7 @@ function tabContext(tab: Tab, profile?: types.Profile) {
 // The tab strip. It is mounted inside AppTopBar, so it owns no window chrome
 // and no sidebar affordance: the activity rail is always visible and carries
 // the only panel toggle.
-export function TabBar({ tabs, activeTab, profiles, onActive, onClose, onCloseMany, closingTabs, onReconnect, onTearOff, onOpenPanel, onReorder, onSplitToggle, onNewConnection, onNewLocal, onNewTerminal, onOpenMarkdown, onRename, onTogglePin, rightAccessory, broadcastInput, broadcastAvailable, onToggleBroadcast, recording, onToggleRecording, automationActivity, dirtyTabIds, language }: { tabs: Tab[]; activeTab: string; profiles: types.Profile[]; onActive: (id: string, options?: { keepFocus?: boolean }) => void; onClose: (id: string) => void; onCloseMany?: (ids: string[]) => void | Promise<unknown>; closingTabs?: boolean; onReconnect: (tab: Tab) => void; onTearOff?: (tab: Tab) => void; onOpenPanel?: (kind: "sftp" | "monitor", tab: Tab) => void; onReorder?: (draggedId: string, targetId: string) => void; onSplitToggle?: (tabId: string, direction: SplitDirection) => void; onNewConnection?: () => void; onNewLocal?: () => void; onNewTerminal?: (tab: Tab) => void; onOpenMarkdown?: () => void; onRename?: (tab: Tab) => void; onTogglePin?: (tab: Tab) => void; rightAccessory?: ReactNode; broadcastInput?: boolean; broadcastAvailable?: boolean; onToggleBroadcast?: () => void; recording?: boolean; onToggleRecording?: (id: string) => void; automationActivity?: Record<string, AutomationIndicator>; dirtyTabIds?: string[]; language?: string }) {
+export function TabBar({ tabs, activeTab, profiles, detectedOsMap, onActive, onClose, onCloseMany, closingTabs, onReconnect, onTearOff, onOpenPanel, onReorder, onSplitToggle, onNewConnection, onNewLocal, localShells, onRequestLocalShells, onNewLocalShell, onDeployKey, onCompareDocuments, onNewTerminal, onOpenMarkdown, onRename, onTogglePin, rightAccessory, broadcastInput, broadcastAvailable, onToggleBroadcast, recording, onToggleRecording, automationActivity, dirtyTabIds, language }: { tabs: Tab[]; activeTab: string; profiles: types.Profile[]; detectedOsMap?: Record<string, ServerOsType>; onActive: (id: string, options?: { keepFocus?: boolean }) => void; onClose: (id: string) => void; onCloseMany?: (ids: string[]) => void | Promise<unknown>; closingTabs?: boolean; onReconnect: (tab: Tab) => void; onTearOff?: (tab: Tab) => void; onOpenPanel?: (kind: "sftp" | "monitor", tab: Tab) => void; onReorder?: (draggedId: string, targetId: string) => void; onSplitToggle?: (tabId: string, direction: SplitDirection) => void; onNewConnection?: () => void; onNewLocal?: () => void; localShells?: types.LocalShellOption[]; onRequestLocalShells?: () => void; onNewLocalShell?: (shellId: string) => void; onDeployKey?: (tab: Tab) => void; onCompareDocuments?: (leftTab: Tab, rightTab: Tab) => void; onNewTerminal?: (tab: Tab) => void; onOpenMarkdown?: () => void; onRename?: (tab: Tab) => void; onTogglePin?: (tab: Tab) => void; rightAccessory?: ReactNode; broadcastInput?: boolean; broadcastAvailable?: boolean; onToggleBroadcast?: () => void; recording?: boolean; onToggleRecording?: (id: string) => void; automationActivity?: Record<string, AutomationIndicator>; dirtyTabIds?: string[]; language?: string }) {
   const orderedTabs = useMemo(() => orderTabs(tabs), [tabs]);
   const active = orderedTabs.find((tab) => tab.id === activeTab);
   const labelsRef = useRef(new TerminalLabels());
@@ -49,8 +53,50 @@ export function TabBar({ tabs, activeTab, profiles, onActive, onClose, onCloseMa
   const actionsRef = useRef<HTMLDivElement>(null);
   const newMenuButtonRef = useRef<HTMLButtonElement>(null);
   const tabsMenuButtonRef = useRef<HTMLButtonElement>(null);
+  const pinnedMenuButtonRef = useRef<HTMLButtonElement>(null);
+  const tabsFilterRef = useRef<HTMLInputElement>(null);
   const toolsMenuButtonRef = useRef<HTMLButtonElement>(null);
-  const tabsListRef = useRef<HTMLDivElement>(null);
+  const tabsLanesRef = useRef<HTMLDivElement>(null);
+  const pendingTabFocus = useRef("");
+  const [stripLayout, setStripLayout] = useState({ capacity: Infinity, compactPinned: false });
+  const hasTabs = tabs.length > 0;
+  const hasPinnedPicker = pinnedTabs.length > 0 && regularTabs.length > 0;
+  const shownTabs = selectStripTabs(pinnedTabs, regularTabs, activeTab, stripLayout.capacity, hasPinnedPicker && stripLayout.compactPinned);
+  const hiddenCount = tabs.length - shownTabs.pinned.length - shownTabs.regular.length;
+  const tabStopId = active?.id ?? (shownTabs.pinned[0] || shownTabs.regular[0])?.id;
+  const tabsMenuTitle = hiddenCount ? t(lang, "tabsOverflowCount", { count: String(hiddenCount) }) : t(lang, "allTabs");
+
+  useLayoutEffect(() => {
+    const lanes = tabsLanesRef.current;
+    if (!hasTabs || !lanes) return;
+    const measure = () => {
+      const style = getComputedStyle(lanes);
+      const tabWidth = Number.parseFloat(style.getPropertyValue("--tab-width-min"));
+      const gap = Number.parseFloat(style.columnGap) || 0;
+      if (!tabWidth || !lanes.clientWidth) return;
+      const capacity = Math.max(1, Math.floor((lanes.clientWidth + gap) / (tabWidth + gap)));
+      const compactPinned = Boolean(pinnedMenuButtonRef.current?.offsetWidth);
+      setStripLayout((previous) => previous.capacity === capacity && previous.compactPinned === compactPinned ? previous : { capacity, compactPinned });
+    };
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(lanes);
+    return () => observer.disconnect();
+  }, [hasTabs, hasPinnedPicker]);
+
+  const focusStripTab = useCallback((id: string) => {
+    const buttons = tabsLanesRef.current?.querySelectorAll<HTMLButtonElement>(".tab-main");
+    const button = Array.from(buttons ?? []).find((item) => item.closest<HTMLElement>(".tab")?.dataset.tabId === id);
+    if (!button) return false;
+    button.focus({ preventScroll: true });
+    return true;
+  }, []);
+
+  // A keyboard selection can bring a previously hidden tab into the strip.
+  useLayoutEffect(() => {
+    if (activeTab && pendingTabFocus.current === activeTab && focusStripTab(activeTab)) pendingTabFocus.current = "";
+  }, [activeTab, focusStripTab, stripLayout]);
+
   const profileByID = useMemo(() => new Map(profiles.map((profile) => [profile.id, profile])), [profiles]);
   const dirtySet = useMemo(() => new Set(dirtyTabIds || []), [dirtyTabIds]);
   const filteredTabs = useMemo(() => {
@@ -73,6 +119,17 @@ export function TabBar({ tabs, activeTab, profiles, onActive, onClose, onCloseMa
   }, [filteredTabs, profileByID, lang]);
   const menuTabs = tabGroups.flatMap((group) => group.tabs);
   const contextTab = orderedTabs.find((tab) => tab.id === contextTabId);
+  const tabsMenuPresence = useAnimatedPresence(tabsMenuOpen);
+  const newMenuPresence = useAnimatedPresence(newMenuOpen);
+  const toolsMenuPresence = useAnimatedPresence(toolsMenuOpen);
+  const contextMenuPresence = useAnimatedPresence(contextTab);
+  const visibleContextTab = contextMenuPresence.rendered;
+
+  // Reopening during the exit reuses the same input, so autoFocus alone
+  // would leave the keyboard on the toolbar after the first dismissal.
+  useLayoutEffect(() => {
+    if (tabsMenuOpen) tabsFilterRef.current?.focus();
+  }, [tabsMenuOpen, pinnedMenuOnly]);
 
   const toggleTabsMenu = (event: React.MouseEvent<HTMLButtonElement>, pinnedOnly = false) => {
     event.stopPropagation();
@@ -87,7 +144,7 @@ export function TabBar({ tabs, activeTab, profiles, onActive, onClose, onCloseMa
 
   useLayoutEffect(() => {
     const menu = contextMenuRef.current;
-    if (!menu) return;
+    if (!contextTabId || !menu) return;
     const rect = menu.getBoundingClientRect();
     setContextPosition((position) => {
       const next = { left: Math.max(8, Math.min(position.left, window.innerWidth - rect.width - 8)), top: Math.max(8, Math.min(position.top, window.innerHeight - rect.height - 8)) };
@@ -108,12 +165,13 @@ export function TabBar({ tabs, activeTab, profiles, onActive, onClose, onCloseMa
     const closeOnEscape = (event: KeyboardEvent) => {
       if (event.key !== "Escape" || isImeComposing(event) || event.defaultPrevented) return;
       event.preventDefault();
-      const returnFocus = toolsMenuOpen ? toolsMenuButtonRef.current : tabsMenuOpen ? tabsMenuButtonRef.current : newMenuButtonRef.current;
+      const tabsTrigger = pinnedMenuOnly ? pinnedMenuButtonRef.current : tabsMenuButtonRef.current;
+      const returnFocus = toolsMenuOpen ? toolsMenuButtonRef.current : tabsMenuOpen ? tabsTrigger : newMenuButtonRef.current;
       setNewMenuOpen(false);
       setTabsMenuOpen(false);
       setToolsMenuOpen(false);
       setContextTabId("");
-      window.requestAnimationFrame(() => returnFocus?.focus());
+      returnFocus?.focus();
     };
     window.addEventListener("click", close);
     window.addEventListener("keydown", closeOnEscape);
@@ -121,7 +179,7 @@ export function TabBar({ tabs, activeTab, profiles, onActive, onClose, onCloseMa
       window.removeEventListener("click", close);
       window.removeEventListener("keydown", closeOnEscape);
     };
-  }, [contextTabId, newMenuOpen, tabsMenuOpen, toolsMenuOpen]);
+  }, [contextTabId, newMenuOpen, tabsMenuOpen, toolsMenuOpen, pinnedMenuOnly]);
 
   const onTabsMenuKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
     if (isImeComposing(event)) return;
@@ -157,17 +215,10 @@ export function TabBar({ tabs, activeTab, profiles, onActive, onClose, onCloseMa
   const activateTabByIndex = useCallback((index: number) => {
     const tab = orderedTabs[index];
     if (!tab) return;
-    // The strip keeps the focus it is navigating with, so the caller must not
-    // move it into the terminal. The focus move is synchronous: the button for
-    // every tab is already rendered, and deferring it to an animation frame is
-    // what let the terminal's own focus timer win the race.
+    // Keep successive arrow keys on the strip as the active terminal changes.
+    pendingTabFocus.current = focusStripTab(tab.id) ? "" : tab.id;
     onActive(tab.id, { keepFocus: true });
-    const host = tabsListRef.current;
-    const target = Array.from(host?.querySelectorAll<HTMLButtonElement>(".tab-main") || [])
-      .find((element) => element.closest<HTMLElement>(".tab")?.dataset.tabId === tab.id);
-    if (target?.offsetParent === null && tab.pinned) host?.querySelector<HTMLButtonElement>(".tabs-pinned-compact button")?.focus();
-    else target?.focus();
-  }, [onActive, orderedTabs]);
+  }, [focusStripTab, onActive, orderedTabs]);
 
   const onTabKeyDown = useCallback((event: React.KeyboardEvent, index: number) => {
     if (isImeComposing(event)) return;
@@ -246,6 +297,7 @@ export function TabBar({ tabs, activeTab, profiles, onActive, onClose, onCloseMa
   const renderTab = (tab: Tab) => {
     const index = orderedTabs.findIndex((item) => item.id === tab.id);
     const profile = profileByID.get(tab.profileId);
+    const serverOs = profile ? detectServerOs(profile, detectedOsMap?.[profile.id]) : "server";
     const automation = automationActivity?.[tab.id];
     const hostInfo = tabContext(tab, profile);
     const label = labels.get(tab.id) || tab.title;
@@ -254,12 +306,23 @@ export function TabBar({ tabs, activeTab, profiles, onActive, onClose, onCloseMa
     const tooltip = tab.error ? `${full}\n${tab.error}` : full;
     const isDragging = dragState?.draggedId === tab.id;
     const isDragOver = dragState?.overId === tab.id;
+    const envColor = tab.type !== "markdown" && !tab.local ? (profile?.color || "") : "";
     return (
       <div
         key={tab.id}
         data-tab-id={tab.id}
         title={tooltip}
-        className={clsx("tab", activeTab === tab.id && "tab-active", tab.unread && activeTab !== tab.id && "tab-unread", tab.pinned && "tab-pinned", automation && "tab-automation", isDragging && "tab-dragging", isDragOver && "tab-drag-over")}
+        className={clsx(
+          "tab",
+          tab.type === "markdown" ? "tab-kind-doc" : tab.local ? "tab-kind-local" : "tab-kind-ssh",
+          envColor && `tab-env-${envColor}`,
+          activeTab === tab.id && "tab-active",
+          tab.unread && activeTab !== tab.id && "tab-unread",
+          tab.pinned && "tab-pinned",
+          automation && "tab-automation",
+          isDragging && "tab-dragging",
+          isDragOver && "tab-drag-over",
+        )}
         onMouseDown={(e) => {
           if (e.button === 1) {
             e.preventDefault();
@@ -278,8 +341,8 @@ export function TabBar({ tabs, activeTab, profiles, onActive, onClose, onCloseMa
           setContextTabId(tab.id);
         }}
       >
-        <button className="tab-main" role="tab" aria-selected={activeTab === tab.id} aria-label={label} tabIndex={activeTab === tab.id ? 0 : -1} onClick={() => onActive(tab.id)} onKeyDown={(event) => onTabKeyDown(event, index)}>
-          {tab.type === "markdown" ? <FileText size={13} className="text-accent shrink-0" /> : tab.local ? <Terminal size={13} className="text-accent shrink-0" /> : <span className="tab-server-icon" title={t(lang, tab.state === "connected" ? "serverStatusConnected" : tab.state === "error" ? "serverStatusError" : tab.state === "disconnected" ? "serverStatusDisconnected" : "terminalStateConnecting")}><Server size={13} /><span className={clsx("status-dot", stateClass(tab.state))} /></span>}
+        <button className="tab-main" role="tab" aria-selected={activeTab === tab.id} aria-label={label} tabIndex={tabStopId === tab.id ? 0 : -1} onClick={() => onActive(tab.id)} onKeyDown={(event) => onTabKeyDown(event, index)}>
+          {tab.type === "markdown" ? <span className="tab-doc-icon"><FileText size={12} /></span> : tab.local ? <Terminal size={13} className="text-accent shrink-0" /> : <span className="tab-server-icon" title={t(lang, tab.state === "connected" ? "serverStatusConnected" : tab.state === "error" ? "serverStatusError" : tab.state === "disconnected" ? "serverStatusDisconnected" : "terminalStateConnecting")}><ServerOsIcon os={serverOs} size={13} /><span className={clsx("status-dot", stateClass(tab.state))} /></span>}
           <span className="tab-title">{tab.title}</span>
           {numberSuffix && <span className="tab-number">{numberSuffix}</span>}
           {tab.pinned && <Pin size={10} className="tab-pin-mark" aria-label={t(lang, "tabPinned")} />}
@@ -295,21 +358,23 @@ export function TabBar({ tabs, activeTab, profiles, onActive, onClose, onCloseMa
 
   return (
     <div className="tabbar" data-dragging={dragState ? "true" : "false"}>
-      <div className="tabs-regions" ref={tabsListRef} role="tablist" aria-label={t(lang, "openTabs")}>
-        {pinnedTabs.length > 0 && regularTabs.length > 0 && <div className={clsx("tabs-pinned-compact", active?.pinned && "active")}>
-          <button className="tab-action" aria-label={t(lang, "pinnedTabs")} title={active?.pinned ? labels.get(active.id) : t(lang, "pinnedTabs")} aria-haspopup="dialog" aria-expanded={tabsMenuOpen && pinnedMenuOnly} onClick={(event) => toggleTabsMenu(event, true)} onKeyDown={(event) => onTabKeyDown(event, orderedTabs.findIndex((tab) => tab.id === activeTab))}><Pin size={13} /><span className="tab-count">{pinnedTabs.length}</span></button>
+      <div className="tabs-regions" role="tablist" aria-label={t(lang, "openTabs")}>
+        {hasPinnedPicker && <div className={clsx("tabs-pinned-compact", active?.pinned && "active")}>
+          <button ref={pinnedMenuButtonRef} className="tab-action" aria-label={t(lang, "pinnedTabs")} title={t(lang, "pinnedTabs")} aria-haspopup="dialog" aria-expanded={tabsMenuOpen && pinnedMenuOnly} onClick={(event) => toggleTabsMenu(event, true)} onKeyDown={(event) => onTabKeyDown(event, orderedTabs.findIndex((tab) => tab.id === activeTab))}><Pin size={13} /><span className="tab-count">{pinnedTabs.length}</span></button>
         </div>}
-        {pinnedTabs.length > 0 && <TabStrip pinned onlyPinned={!regularTabs.length} activeTab={activeTab} orderKey={pinnedTabs.map((tab) => tab.id).join("|")} leftLabel={t(lang, "scrollPinnedTabsLeft")} rightLabel={t(lang, "scrollPinnedTabsRight")}>{pinnedTabs.map(renderTab)}</TabStrip>}
-        {regularTabs.length > 0 && <TabStrip activeTab={activeTab} orderKey={regularTabs.map((tab) => tab.id).join("|")} leftLabel={t(lang, "scrollTabsLeft")} rightLabel={t(lang, "scrollTabsRight")}>{regularTabs.map(renderTab)}</TabStrip>}
+        <div className="tabs-lanes" ref={tabsLanesRef}>
+          {shownTabs.pinned.length > 0 && <TabStrip pinned onlyPinned={!shownTabs.regular.length} activeTab={activeTab} orderKey={shownTabs.pinned.map((tab) => tab.id).join("|")}>{shownTabs.pinned.map(renderTab)}</TabStrip>}
+          {shownTabs.regular.length > 0 && <TabStrip activeTab={activeTab} orderKey={shownTabs.regular.map((tab) => tab.id).join("|")}>{shownTabs.regular.map(renderTab)}</TabStrip>}
+        </div>
       </div>
       <div className="tab-actions" ref={actionsRef}>
-        {tabs.length > 0 && <div className="relative">
-          <button ref={tabsMenuButtonRef} className="tab-action tab-list-toggle" aria-label={t(lang, "allTabs")} aria-haspopup="dialog" aria-expanded={tabsMenuOpen} onClick={(event) => toggleTabsMenu(event)} title={t(lang, "allTabs")}>
-            <List size={14} /><span className="tab-list-label">{t(lang, "allTabs")}</span><span className="tab-count">{tabs.length}</span>
+        {hasTabs && <div className="relative">
+          <button ref={tabsMenuButtonRef} className={clsx("tab-action tab-list-toggle", hiddenCount > 0 && "tab-list-overflow")} aria-label={t(lang, "allTabs")} aria-description={hiddenCount ? tabsMenuTitle : undefined} aria-haspopup="dialog" aria-expanded={tabsMenuOpen && !pinnedMenuOnly} onClick={(event) => toggleTabsMenu(event)} title={tabsMenuTitle}>
+            <List size={14} /><span className="tab-count" data-max-count={`+${tabs.length}`}><span>{hiddenCount ? `+${hiddenCount}` : tabs.length}</span></span>
           </button>
-          {tabsMenuOpen && <div className="tab-action-dropdown tab-overflow-dropdown" role="dialog" aria-label={t(lang, "allTabs")} style={tabsMenuPosition} onClick={(event) => event.stopPropagation()} onKeyDown={onTabsMenuKeyDown}>
+          {tabsMenuPresence.present && <div className="tab-action-dropdown tab-overflow-dropdown" {...tabsMenuPresence.exitProps} role="dialog" aria-label={t(lang, "allTabs")} style={tabsMenuPosition} onClick={(event) => event.stopPropagation()} onKeyDown={onTabsMenuKeyDown}>
             <div className="tab-overflow-heading">{pinnedMenuOnly ? `${t(lang, "pinnedTabs")} · ${pinnedTabs.length}` : t(lang, "tabsCount", { count: String(tabs.length) })}</div>
-            <label className="tab-overflow-filter"><Search size={13} /><input autoFocus value={tabsQuery} onChange={(event) => setTabsQuery(event.target.value)} aria-label={t(lang, "filterTabs")} placeholder={t(lang, "filterTabs")} /></label>
+            <label className="tab-overflow-filter"><Search size={13} /><input ref={tabsFilterRef} value={tabsQuery} onChange={(event) => setTabsQuery(event.target.value)} aria-label={t(lang, "filterTabs")} placeholder={t(lang, "filterTabs")} /></label>
             <div className="tab-overflow-list">
               {tabGroups.map((group, index) => <div className="tab-overflow-group" key={index}>
                 <div className="tab-overflow-group-heading"><strong>{group.title}</strong><span>{group.tabs.length}</span></div>
@@ -331,12 +396,12 @@ export function TabBar({ tabs, activeTab, profiles, onActive, onClose, onCloseMa
           </div>}
         </div>}
         <div className="relative">
-          <button ref={newMenuButtonRef} className="tab-action" aria-label={t(lang, "new")} aria-haspopup="menu" aria-expanded={newMenuOpen} onClick={(e) => { e.stopPropagation(); setTabsMenuOpen(false); setToolsMenuOpen(false); setNewMenuOpen((v) => !v); }} title={t(lang, "new")}>
+          <button ref={newMenuButtonRef} className="tab-action" aria-label={t(lang, "new")} aria-haspopup="menu" aria-expanded={newMenuOpen} onClick={(e) => { e.stopPropagation(); setTabsMenuOpen(false); setToolsMenuOpen(false); setNewMenuOpen((v) => { const next = !v; if (next) onRequestLocalShells?.(); return next; }); }} title={t(lang, "new")}>
             <Plus size={14} />
             <ChevronDown size={10} className="opacity-50 ml-px" />
           </button>
-          {newMenuOpen && (
-            <div className="tab-action-dropdown" role="menu" onClick={(e) => e.stopPropagation()}>
+          {newMenuPresence.present && (
+            <div className="tab-action-dropdown" {...newMenuPresence.exitProps} role="menu" onClick={(e) => e.stopPropagation()}>
               {active && active.type !== "markdown" && profileByID.has(active.profileId) && onNewTerminal && <button className="tab-action-item" role="menuitem" onClick={() => { setNewMenuOpen(false); onNewTerminal(active); }}><CopyPlus size={12} />{t(lang, "openInNewTerminal")}</button>}
               <button className="tab-action-item" role="menuitem" onClick={() => { setNewMenuOpen(false); onNewConnection?.(); }}>
                 <Server size={12} />
@@ -346,6 +411,24 @@ export function TabBar({ tabs, activeTab, profiles, onActive, onClose, onCloseMa
                 <Terminal size={12} />
                 {t(lang, "localTerminal")}
               </button>
+              {onNewLocalShell && localShells && localShells.length > 0 && (
+                <div className="tab-shell-submenu">
+                  <div className="tab-context-divider" />
+                  <div className="tab-shell-heading">{t(lang, "localShellsLabel")}</div>
+                  {localShells.map((shell) => (
+                    <button
+                      key={shell.id}
+                      type="button"
+                      className="tab-action-item tab-shell-item"
+                      role="menuitem"
+                      onClick={() => { setNewMenuOpen(false); onNewLocalShell(shell.id); }}
+                    >
+                      <Terminal size={11} />
+                      <span className="truncate">{shell.label}</span>
+                    </button>
+                  ))}
+                </div>
+              )}
               <button className="tab-action-item" role="menuitem" onClick={() => { setNewMenuOpen(false); onOpenMarkdown?.(); }}>
                 <FileText size={12} />
                 {t(lang, "openDocument")}
@@ -368,11 +451,11 @@ export function TabBar({ tabs, activeTab, profiles, onActive, onClose, onCloseMa
             }}
             title={t(lang, "terminalTools")}
           >
-            <ChevronDown size={12} className={clsx("tab-tools-arrow", toolsMenuOpen && "tab-tools-arrow-open")} />
+            <SlidersHorizontal size={13} />
             {(broadcastInput || recording) && <span className="tab-tools-active-dot" />}
           </button>
-          {toolsMenuOpen && (
-            <div className="tab-action-dropdown tab-tools-popup" role="menu" onClick={(e) => e.stopPropagation()}>
+          {toolsMenuPresence.present && (
+            <div className="tab-action-dropdown tab-tools-popup" {...toolsMenuPresence.exitProps} role="menu" onClick={(e) => e.stopPropagation()}>
               <button
                 className="tab-action-item"
                 role="menuitem"
@@ -421,10 +504,22 @@ export function TabBar({ tabs, activeTab, profiles, onActive, onClose, onCloseMa
                 <span>{t(lang, recording ? "stopRecording" : "startRecording")}</span>
                 {recording && <span className="tab-tools-state-rec">{t(lang, "tabToolsRecording")}</span>}
               </button>
+              {onDeployKey && (
+                <button
+                  className="tab-action-item"
+                  role="menuitem"
+                  disabled={!active || active.local || active.type === "markdown" || isAttachedExecSession(active) || active.state !== "connected"}
+                  onClick={() => { setToolsMenuOpen(false); if (active) onDeployKey(active); }}
+                  title={t(lang, "deployKeyMenuItem")}
+                >
+                  <KeyRound size={13} />
+                  <span>{t(lang, "deployKeyMenuItem")}</span>
+                </button>
+              )}
               <button
                 className="tab-action-item"
                 role="menuitem"
-                disabled={!active || active.local || active.type === "markdown"}
+                disabled={!active || active.local || active.type === "markdown" || isAttachedExecSession(active)}
                 onClick={() => { setToolsMenuOpen(false); if (active) onReconnect(active); }}
                 title={t(lang, "reconnect")}
               >
@@ -436,18 +531,38 @@ export function TabBar({ tabs, activeTab, profiles, onActive, onClose, onCloseMa
         </div>
         {rightAccessory}
       </div>
-      {contextTab && <div className="tab-context-menu" ref={contextMenuRef} role="menu" style={contextPosition} onClick={(event) => event.stopPropagation()}>
-        {onTearOff && contextTab.type !== "markdown" && <button role="menuitem" onClick={() => { setContextTabId(""); onTearOff(contextTab); }}><PanelsTopLeft size={12} />{t(lang, "detachTerminal")}</button>}
-        {onOpenPanel && !contextTab.local && contextTab.type !== "markdown" && contextTab.state === "connected" && (["sftp", "monitor"] as const).map(kind =>
-          <button key={kind} role="menuitem" onClick={() => { setContextTabId(""); onOpenPanel(kind, contextTab); }}><PanelsTopLeft size={12}/>{t(lang, kind === "sftp" ? "detachSftp" : "detachMonitor")}</button>)}
-        {onNewTerminal && contextTab.type !== "markdown" && profileByID.has(contextTab.profileId) && <button role="menuitem" onClick={() => { setContextTabId(""); onNewTerminal(contextTab); }}><CopyPlus size={12} />{t(lang, "openInNewTerminal")}</button>}
-        {onRename && <button role="menuitem" onClick={() => { setContextTabId(""); onRename(contextTab); }}>{t(lang, "renameTab")}</button>}
-        {onTogglePin && <button role="menuitem" onClick={() => { setContextTabId(""); onTogglePin(contextTab); }}>{contextTab.pinned ? <PinOff size={12} /> : <Pin size={12} />}{t(lang, contextTab.pinned ? "unpinTab" : "pinTab")}</button>}
-        <button role="menuitem" onClick={() => { setContextTabId(""); onClose(contextTab.id); }}><X size={12} />{t(lang, "close")}</button>
+      {contextMenuPresence.present && visibleContextTab && <div className="tab-context-menu" {...contextMenuPresence.exitProps} ref={contextMenuRef} role="menu" style={contextPosition} onClick={(event) => event.stopPropagation()}>
+        {onTearOff && visibleContextTab.type !== "markdown" && <button role="menuitem" onClick={() => { setContextTabId(""); onTearOff(visibleContextTab); }}><PanelsTopLeft size={12} />{t(lang, "detachTerminal")}</button>}
+        {onOpenPanel && !visibleContextTab.local && visibleContextTab.type !== "markdown" && !isAttachedExecSession(visibleContextTab) && visibleContextTab.state === "connected" && (["sftp", "monitor"] as const).map(kind =>
+          <button key={kind} role="menuitem" onClick={() => { setContextTabId(""); onOpenPanel(kind, visibleContextTab); }}><PanelsTopLeft size={12}/>{t(lang, kind === "sftp" ? "detachSftp" : "detachMonitor")}</button>)}
+        {onNewTerminal && isHostTerminal(visibleContextTab) && profileByID.has(visibleContextTab.profileId) && <button role="menuitem" onClick={() => { setContextTabId(""); onNewTerminal(visibleContextTab); }}><CopyPlus size={12} />{t(lang, "openInNewTerminal")}</button>}
+        {onCompareDocuments && visibleContextTab.type === "markdown" && (() => {
+          const candidates = orderedTabs.filter((tab) => tab.type === "markdown" && tab.id !== visibleContextTab.id && (tab.filePath || tab.remotePath) && !(tab.filePath || tab.remotePath || "").toLowerCase().endsWith(".pdf"));
+          if (candidates.length === 0) return null;
+          return (
+            <>
+              <div className="tab-context-divider" />
+              <div className="tab-shell-heading">{t(lang, "diffCompareWith")}</div>
+              {candidates.slice(0, 6).map((other) => (
+                <button
+                  key={other.id}
+                  role="menuitem"
+                  onClick={() => { setContextTabId(""); onCompareDocuments(visibleContextTab, other); }}
+                >
+                  <GitCompareArrows size={12} />
+                  <span className="truncate">{other.title}</span>
+                </button>
+              ))}
+            </>
+          );
+        })()}
+        {onRename && <button role="menuitem" onClick={() => { setContextTabId(""); onRename(visibleContextTab); }}>{t(lang, "renameTab")}</button>}
+        {onTogglePin && <button role="menuitem" onClick={() => { setContextTabId(""); onTogglePin(visibleContextTab); }}>{visibleContextTab.pinned ? <PinOff size={12} /> : <Pin size={12} />}{t(lang, visibleContextTab.pinned ? "unpinTab" : "pinTab")}</button>}
+        <button role="menuitem" onClick={() => { setContextTabId(""); onClose(visibleContextTab.id); }}><X size={12} />{t(lang, "close")}</button>
         {onCloseMany && <>
           <div className="tab-context-divider" />
-          <button role="menuitem" disabled={closingTabs || !closeTabTargets(orderedTabs, contextTab.id, "others").length} onClick={() => { setContextTabId(""); void onCloseMany(closeTabTargets(orderedTabs, contextTab.id, "others")); }}>{t(lang, "closeOtherTabs")}</button>
-          <button role="menuitem" disabled={closingTabs || !closeTabTargets(orderedTabs, contextTab.id, "right").length} onClick={() => { setContextTabId(""); void onCloseMany(closeTabTargets(orderedTabs, contextTab.id, "right")); }}>{t(lang, "closeTabsToRight")}</button>
+          <button role="menuitem" disabled={closingTabs || !closeTabTargets(orderedTabs, visibleContextTab.id, "others").length} onClick={() => { setContextTabId(""); void onCloseMany(closeTabTargets(orderedTabs, visibleContextTab.id, "others")); }}>{t(lang, "closeOtherTabs")}</button>
+          <button role="menuitem" disabled={closingTabs || !closeTabTargets(orderedTabs, visibleContextTab.id, "right").length} onClick={() => { setContextTabId(""); void onCloseMany(closeTabTargets(orderedTabs, visibleContextTab.id, "right")); }}>{t(lang, "closeTabsToRight")}</button>
         </>}
       </div>}
     </div>

@@ -263,6 +263,15 @@ func execRequest(server, command, script string, opts cliOptions) {
 		}
 		os.Exit(124)
 	}
+	if stringField(result, "outcome") == "unverified" {
+		if !opts.json {
+			if output != "" && !strings.HasSuffix(output, "\n") {
+				fmt.Println()
+			}
+			fmt.Fprintln(os.Stderr, stringField(result, "message"))
+		}
+		os.Exit(1)
+	}
 	if exitCode, ok := intField(result, "exitCode"); ok && exitCode != 0 {
 		if !opts.json {
 			if output != "" && !strings.HasSuffix(output, "\n") {
@@ -645,6 +654,9 @@ func followJob(id string, opts cliOptions, exitWithJob bool) {
 			if !exitWithJob {
 				return
 			}
+			if state == "unverified" {
+				os.Exit(1)
+			}
 			if state == "cancelled" {
 				os.Exit(130)
 			}
@@ -672,7 +684,7 @@ func printJobEvents(result map[string]any) {
 }
 
 func isTerminalJobState(state string) bool {
-	return state == "succeeded" || state == "failed" || state == "cancelled"
+	return state == "succeeded" || state == "unverified" || state == "failed" || state == "cancelled"
 }
 
 func handleTunnelCommand(args []string, opts cliOptions) {
@@ -1276,6 +1288,11 @@ func normalizeScriptInput(data []byte) string {
 }
 
 func normalizeExecResult(result map[string]any) {
+	// Current daemons already separate output and summary. A device can
+	// legitimately print a line that resembles the legacy exit-code footer.
+	if _, structured := result["displayOutput"]; structured {
+		return
+	}
 	output := stringField(result, "output")
 	if output == "" {
 		return

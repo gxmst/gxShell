@@ -72,6 +72,7 @@ func (a *App) createProfile(ctx context.Context, profile types.Profile) (types.P
 		a.logCliTrustEnabled(profile)
 	}
 	runtime.EventsEmit(ctx, "profiles:changed")
+	a.refreshSystemTray()
 	return sanitizeProfile(profile), nil
 }
 
@@ -142,6 +143,7 @@ func (a *App) updateProfileFrom(ctx context.Context, profile types.Profile, chec
 				a.logCliTrustEnabled(profile)
 			}
 			runtime.EventsEmit(ctx, "profiles:changed")
+			a.refreshSystemTray()
 			return sanitizeProfile(profile), nil
 		}
 	}
@@ -265,6 +267,7 @@ func (a *App) DeleteProfile(id string) error {
 		return err
 	}
 	runtime.EventsEmit(a.ctx.Get(), "profiles:changed")
+	a.refreshSystemTray()
 	return nil
 }
 

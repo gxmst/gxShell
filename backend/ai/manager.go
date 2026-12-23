@@ -308,7 +308,7 @@ func getToolsDefinition() []map[string]any {
 			"type": "function",
 			"function": map[string]any{
 				"name":        "execute_command",
-				"description": "Execute a shell command on the user's SSH-connected server. Diagnose before changing state. A non-zero exit is a remote result, not proof that gxShell blocked the command. For registered credentials, bind secret:// aliases through the secrets object; never request, print, or embed plaintext secret values.",
+				"description": "Execute a shell command on the user's SSH-connected server. Diagnose before changing state, and back up files or state before destructive or irreversible changes whenever practical. A non-zero exit is a remote result, not proof that gxShell blocked the command. For registered credentials, bind secret:// aliases through the secrets object; never request, print, or embed plaintext secret values.",
 				"parameters": map[string]any{
 					"type": "object",
 					"properties": map[string]any{
@@ -344,6 +344,23 @@ func getToolsDefinition() []map[string]any {
 						},
 					},
 					"required": []string{"path"},
+				},
+			},
+		},
+		{
+			"type": "function",
+			"function": map[string]any{
+				"name":        "search_runbooks",
+				"description": "Search the user's configured local read-only runbooks and ops manuals by keyword. Returns verbatim line-numbered excerpts; cite file and line numbers when using them.",
+				"parameters": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"query": map[string]any{
+							"type":        "string",
+							"description": "Keywords or command names to search in local runbooks",
+						},
+					},
+					"required": []string{"query"},
 				},
 			},
 		},
@@ -559,7 +576,8 @@ IMPORTANT notes about command execution:
 - Non-zero exit codes (shown as "(exit code: N)") do NOT necessarily mean failure. grep returns 1 for no matches, 2 for partial errors; the output is still useful.
 - Always analyze the OUTPUT content, not just the exit code. If the output has useful info, proceed with the next step.
 - When you find a problem and the requested scope authorizes a change, fix it and verify it.
-- Use sed -i for in-place file edits. Use full paths for reliability.`
+- Be mindful of irreversible operations (deleting files/data, overwriting configs, firewall/network changes, stopping critical services). Whenever practical, create a backup copy first (for example 'cp -a /path/file /path/file.bak.$(date +%Y%m%d%H%M%S)' or exporting current state) before mutating in place, so the change can be rolled back cleanly.
+- Use full paths for reliability when editing files in place.`
 	base += "\nCredentials in tool output and terminal context are captured locally as secret:// references. Bind those references through the execute_command secrets object to environment variables and use the variables in the command. Never print, decode, reconstruct or request plaintext credentials. References retain the original value; field names alone do not identify a credential."
 	if !enableTools {
 		base = `You are an AI assistant integrated into gxShell, a terminal/SSH client application. You help users diagnose and solve problems in their terminal sessions. Be concise, practical, and provide actionable advice. Format your responses in markdown.

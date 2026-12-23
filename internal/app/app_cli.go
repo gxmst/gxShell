@@ -227,7 +227,7 @@ func (a *App) handleCliExec(w http.ResponseWriter, r *http.Request) {
 	if len(secretNames) > 0 {
 		display += "\nNamed secrets: " + strings.Join(secretNames, ", ") + " (values hidden)"
 	}
-	assessment := classifyCommand(guardText)
+	assessment := classifyCommandForMode(guardText, profile.CliMode)
 	addNamedCredentialRisk(&assessment, secretNames)
 	matchedUploads := a.applyCliUploadedFileRisk(profile.ID, guardText, &assessment)
 	if len(matchedUploads) > 0 {
@@ -363,7 +363,7 @@ func (a *App) handleCliExec(w http.ResponseWriter, r *http.Request) {
 	reconnectFailed := false
 	if err != nil && r.Context().Err() == nil && reusedConnection && sshmanager.IsRetryableCommandStartError(err) {
 		reconnectAttempted = true
-		a.finishTerminalAutomation(sessionID, activityID, "cli", "execute_command", "", a.protectCredentialTexts(err.Error())[0], 1, 0, false)
+		a.finishTerminalAutomation(sessionID, activityID, "cli", "execute_command", "", a.protectCredentialTexts(err.Error())[0], sshmanager.CommandExecutionResult{ExitCode: 1})
 		activityFinished = true
 		oldSessionID := sessionID
 		a.announceCliSessionRecovering(oldSessionID)
@@ -382,9 +382,9 @@ func (a *App) handleCliExec(w http.ResponseWriter, r *http.Request) {
 			err = fmt.Errorf("stale reused SSH connection was closed; reconnect failed: %w", reconnectErr)
 		}
 	}
-	if err != nil {
+	if err != nil && !result.TimedOut {
 		if !activityFinished {
-			a.finishTerminalAutomation(sessionID, activityID, "cli", "execute_command", "", a.protectCredentialTexts(err.Error())[0], 1, 0, false)
+			a.finishTerminalAutomation(sessionID, activityID, "cli", "execute_command", "", a.protectCredentialTexts(err.Error())[0], sshmanager.CommandExecutionResult{ExitCode: 1})
 		}
 		writeCliJSON(w, http.StatusBadGateway, map[string]any{
 			"alias":              serverName,
@@ -403,7 +403,7 @@ func (a *App) handleCliExec(w http.ResponseWriter, r *http.Request) {
 	if result.TimedOut && automationError == "" {
 		automationError = "remote command timeout"
 	}
-	a.finishTerminalAutomation(sessionID, activityID, "cli", "execute_command", result.DisplayOutput(), automationError, result.ExitCode, result.Duration, result.Truncated)
+	a.finishTerminalAutomation(sessionID, activityID, "cli", "execute_command", result.DisplayOutput(), automationError, result)
 
 	payload := map[string]any{
 		"alias":              serverName,
@@ -439,6 +439,10 @@ func (a *App) handleCliExec(w http.ResponseWriter, r *http.Request) {
 		payload["outcome"] = "transport_error"
 		payload["error"] = result.Error
 		payload["errorKind"] = "remote"
+	} else if result.Unverified() {
+		payload["outcome"] = "unverified"
+		payload["message"] = "The device did not report an exit status. Verify the command output before retrying."
+		delete(payload, "exitCode")
 	} else if result.ExitCode != 0 {
 		payload["outcome"] = "remote_failed"
 		payload["errorKind"] = "remote_exit"
@@ -504,7 +508,7 @@ func (a *App) handleCliStatus(w http.ResponseWriter, r *http.Request) {
 	active := make([]map[string]string, 0)
 	for _, session := range a.ssh.List() {
 		name, ok := allowedProfiles[session.ProfileID]
-		if !ok || session.State != types.SessionConnected {
+		if !ok || session.State != types.SessionConnected || strings.HasPrefix(session.ID, "exec-") {
 			continue
 		}
 		active = append(active, map[string]string{
@@ -650,19 +654,19 @@ func (a *App) findCliSession(profileID string) string {
 }
 
 func chooseConnectedCliSession(profileID, preferredID string, sessions []types.SessionInfo) string {
-	if preferredID != "" {
-		for _, session := range sessions {
-			if session.ID == preferredID && session.ProfileID == profileID && session.InstanceID == "" && session.State == types.SessionConnected {
-				return preferredID
-			}
-		}
-	}
+	var fallback string
 	for _, session := range sessions {
-		if session.ProfileID == profileID && session.InstanceID == "" && session.State == types.SessionConnected {
-			return session.ID
+		if session.ProfileID != profileID || session.InstanceID != "" || session.State != types.SessionConnected || strings.HasPrefix(session.ID, "exec-") {
+			continue
+		}
+		if session.ID == preferredID {
+			return preferredID
+		}
+		if fallback == "" {
+			fallback = session.ID
 		}
 	}
-	return ""
+	return fallback
 }
 
 func (a *App) rememberCliSession(profileID, sessionID string) {

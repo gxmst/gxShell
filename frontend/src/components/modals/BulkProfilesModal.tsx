@@ -2,7 +2,7 @@ import { useMemo, useRef, useState } from "react";
 import { ListChecks, Save, X } from "lucide-react";
 import { types } from "../../../wailsjs/go/models";
 import { t } from "../../i18n";
-import { ModalShell } from "./ModalShell";
+import { ModalShell, ModalDismissButton } from "./ModalShell";
 import { ConfirmDialog } from "./ConfirmDialog";
 
 export function BulkProfilesModal({ profiles, language, onClose, onSave, standalone }: { standalone?: boolean; profiles: types.Profile[]; language: string; onClose: () => void; onSave: (ids: string[], patch: types.ProfileBatchPatch) => Promise<void> }) {
@@ -21,8 +21,8 @@ export function BulkProfilesModal({ profiles, language, onClose, onSave, standal
     saving.current = true; setBusy(true); setError("");
     try { await onSave(selected, patch); onClose(); } catch (err) { setError(String(err)); } finally { saving.current = false; setBusy(false); }
   };
-  return <ModalShell standalone={standalone} onClose={close} ariaLabel={t(language, "bulkEditServers")}>
-    <div className="profile-modal-header"><h2 className="profile-modal-title flex items-center gap-2"><ListChecks size={16} />{t(language, "bulkEditServers")}</h2><button className="icon-btn compact-icon" onClick={close} disabled={busy} title={t(language, "close")}><X size={14} /></button></div>
+  return <ModalShell standalone={standalone} animateClose={!changed && !busy} onClose={close} ariaLabel={t(language, "bulkEditServers")}>
+    <div className="profile-modal-header"><h2 className="profile-modal-title flex items-center gap-2"><ListChecks size={16} />{t(language, "bulkEditServers")}</h2>{!standalone && <ModalDismissButton className="icon-btn compact-icon" disabled={busy} title={t(language, "close")}><X size={14} /></ModalDismissButton>}</div>
     <input className="input compact-input" aria-label={t(language, "bulkFilterServers")} placeholder={t(language, "bulkFilterServers")} value={query} onChange={(e) => setQuery(e.target.value)} />
     <div className="flex items-center justify-between py-2 text-xs"><label className="check"><input type="checkbox" checked={filtered.length > 0 && filtered.every((p) => selected.includes(p.id))} ref={(el) => { if (el) el.indeterminate = filtered.some((p) => selected.includes(p.id)) && !filtered.every((p) => selected.includes(p.id)); }} onChange={(e) => setSelected(e.target.checked ? [...new Set([...selected, ...filtered.map((p) => p.id)])] : selected.filter((id) => !filtered.some((p) => p.id === id)))} />{t(language, "bulkSelectFiltered")}</label><span>{t(language, "bulkSelectedCount", { count: String(selected.length) })}</span></div>
     <div className="bulk-profile-list">{filtered.map((p) => <label key={p.id} className="bulk-profile-row"><input type="checkbox" checked={selected.includes(p.id)} onChange={(e) => setSelected(e.target.checked ? [...selected, p.id] : selected.filter((id) => id !== p.id))} /><span><strong>{p.name || p.host}</strong><small>{p.group ? `${p.group} / ` : ""}{p.username}@{p.host}:{p.port}</small></span></label>)}{!filtered.length && <div className="panel-empty">{t(language, "bulkNoMatchingServers")}</div>}</div>

@@ -1,7 +1,8 @@
-import { ClipboardPaste, Radio } from "lucide-react";
+import clsx from "clsx";
+import { ClipboardPaste, Radio, ShieldAlert } from "lucide-react";
 import type { TerminalPasteRequest } from "../../hooks/useTerminal";
 import { t } from "../../i18n";
-import { ModalShell } from "./ModalShell";
+import { ModalShell, ModalDismissButton } from "./ModalShell";
 
 export function PasteConfirmDialog({ request, language, onCancel, onConfirm }: {
   request: TerminalPasteRequest;
@@ -10,24 +11,25 @@ export function PasteConfirmDialog({ request, language, onCancel, onConfirm }: {
   onConfirm: () => void;
 }) {
   const lang = language;
+  const isProd = Boolean(request.isProdTarget);
   const targetLabel = request.broadcastTargets > 1
     ? t(lang, "pasteBroadcastTargets", { count: String(request.broadcastTargets) })
-    : t(lang, "pasteCurrentTarget");
+    : request.targetName || t(lang, "pasteCurrentTarget");
 
   return (
     <ModalShell
       compact
       priority={60}
       dismissOnBackdrop={false}
-      ariaLabel={t(lang, "pasteConfirmTitle")}
+      ariaLabel={isProd ? t(lang, "pasteProdConfirmTitle") : t(lang, "pasteConfirmTitle")}
       onClose={onCancel}
     >
-      <div className="paste-confirm">
+      <div className={clsx("paste-confirm", isProd && "paste-confirm-prod")}>
         <div className="paste-confirm-heading">
-          <ClipboardPaste size={17} />
+          {isProd ? <ShieldAlert size={17} /> : <ClipboardPaste size={17} />}
           <div>
-            <strong>{t(lang, "pasteConfirmTitle")}</strong>
-            <span>{t(lang, "pasteConfirmHint")}</span>
+            <strong>{isProd ? t(lang, "pasteProdConfirmTitle") : t(lang, "pasteConfirmTitle")}</strong>
+            <span>{isProd ? t(lang, "pasteProdConfirmHint") : t(lang, "pasteConfirmHint")}</span>
           </div>
         </div>
         <div className="paste-confirm-meta">
@@ -38,11 +40,10 @@ export function PasteConfirmDialog({ request, language, onCancel, onConfirm }: {
         {request.broadcastTargets <= 1 && <div className="paste-confirm-target">{targetLabel}</div>}
         <pre className="paste-confirm-preview">{request.risk.preview}</pre>
         <div className="dialog-footer">
-          <button className="btn-secondary" onClick={onCancel}>{t(lang, "cancel")}</button>
-          <button className="btn-primary" onClick={onConfirm}><ClipboardPaste size={13} /> {t(lang, "pasteAnyway")}</button>
+          <ModalDismissButton className="btn-secondary">{t(lang, "cancel")}</ModalDismissButton>
+          <button className={isProd ? "btn-danger" : "btn-primary"} onClick={onConfirm}><ClipboardPaste size={13} /> {t(lang, "pasteAnyway")}</button>
         </div>
       </div>
     </ModalShell>
   );
 }
-

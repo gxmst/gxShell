@@ -1,13 +1,40 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" data-theme="Light">
 <head>
     <meta charset="UTF-8"/>
     <meta content="width=device-width, initial-scale=1.0" name="viewport"/>
     <title>gxShell</title>
+    <script>
+      (function () {
+        var bgByTheme = {
+          "Light": "#e6ebf2",
+          "Slate Contrast": "#dfe6f0",
+          "Yuzu Study": "#f4ecdc",
+          "Sakura Mist": "#f4e5ec",
+          "Matcha Green": "#e2efe7",
+          "Dark": "#090a0d",
+          "Deep Blue": "#04101f",
+          "Ember Terminal": "#0a0b09",
+          "Twilight Amber": "#120d09"
+        };
+        try {
+          var qs = new URLSearchParams(window.location.search);
+          var param = qs.get("theme");
+          var saved = localStorage.getItem("gx:lastTheme");
+          var theme = (param && bgByTheme[param]) ? param : ((saved && bgByTheme[saved]) ? saved : "Light");
+          var lang = qs.get("lang") || localStorage.getItem("gx:lastLang") || "en";
+          var reducedMotion = localStorage.getItem("gx:reducedMotion") === "true";
+          var root = document.documentElement;
+          root.dataset.theme = theme;
+          root.dataset.reducedMotion = reducedMotion ? "true" : "false";
+          root.lang = lang;
+          root.style.backgroundColor = bgByTheme[theme];
+        } catch (_) {}
+      })();
+    </script>
 </head>
 <body data-file-drop-target>
 <div id="root"></div>
 <script src="./src/main.tsx" type="module"></script>
 </body>
 </html>
-

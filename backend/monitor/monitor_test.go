@@ -1,9 +1,12 @@
 package monitor
 
 import (
+	"encoding/base64"
+	"encoding/json"
 	"testing"
 	"time"
 
+	"gxShell/backend/termio"
 	"gxShell/backend/types"
 )
 
@@ -382,6 +385,116 @@ GX_END_PROC_9b7c2d`
 	}
 }
 
+type windowsInputExecutor struct {
+	output  string
+	command string
+	input   string
+}
+
+func (e *windowsInputExecutor) Exec(string, string, time.Duration) (string, error) {
+	return "", nil
+}
+
+func (e *windowsInputExecutor) ExecWithInput(_ string, command, input string, _ time.Duration) (string, error) {
+	e.command = command
+	e.input = input
+	return e.output, nil
+}
+
+func (*windowsInputExecutor) IsWindowsSession(string) bool { return true }
+func (*windowsInputExecutor) RemoteEncoding(string) string { return "utf-8" }
+
+func TestWindowsCollectorSendsPowerShellScriptOnStdin(t *testing.T) {
+	payload := windowsMonitorPayload{CPUCount: 4, CPUPercent: 25, DiskPath: "C:", DiskTotalBytes: 100, DiskFreeBytes: 40}
+	data, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	executor := &windowsInputExecutor{output: windowsMonitorMarker + base64.StdEncoding.EncodeToString(data)}
+	events := make(chan types.Metrics, 1)
+	manager := NewManager(executor, func(_ string, data any) {
+		metrics, ok := data.(types.Metrics)
+		if ok {
+			events <- metrics
+		}
+	})
+	run := &poller{stop: make(chan struct{})}
+	manager.running["windows-session"] = run
+	manager.collectAndEmit("windows-session", run)
+
+	if executor.command != windowsMonitorCommandLine || len(executor.command) >= 8191 {
+		t.Fatalf("Windows command is not short: %q", executor.command)
+	}
+	if executor.input != windowsMonitorScript {
+		t.Fatal("Windows monitoring script was not sent intact on stdin")
+	}
+	select {
+	case metrics := <-events:
+		if !metrics.Online || metrics.OS != "windows" || metrics.CPUCount != 4 {
+			t.Fatalf("unexpected Windows monitor update: %+v", metrics)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Windows collector did not emit a monitor update")
+	}
+}
+
+func TestParseWindowsMetrics(t *testing.T) {
+	payload := windowsMonitorPayload{
+		Uptime: "3d 4h 5m", CPUCount: 8, CPUPercent: 12.5,
+		MemoryUsedMB: 6144, MemoryTotalMB: 16384, SwapUsedMB: 1024, SwapTotalMB: 8192,
+		DiskPath: "C:", DiskFreeBytes: 40 << 30, DiskTotalBytes: 100 << 30,
+		NetworkRxPerSec: 4096, NetworkTxPerSec: 2048,
+		TopProcesses: []types.ProcessInfo{{PID: "412", CPU: 7.5, Memory: 1.25, Command: "服务主机"}},
+	}
+	data, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	output := "warning before payload\n" + windowsMonitorMarker + base64.StdEncoding.EncodeToString(data) + "\n"
+	metrics, err := parseWindowsMetrics("windows-session", output)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if metrics.SessionID != "windows-session" || metrics.OS != "windows" || metrics.Uptime != payload.Uptime {
+		t.Fatalf("identity and uptime were not parsed: %+v", metrics)
+	}
+	if metrics.CPUCount != 8 || metrics.CPUPercent != 12.5 {
+		t.Fatalf("CPU metrics were not parsed: %+v", metrics)
+	}
+	if metrics.MemoryUsedMB != 6144 || metrics.MemoryTotalMB != 16384 || metrics.MemoryPercent != 37.5 {
+		t.Fatalf("memory metrics were not parsed: %+v", metrics)
+	}
+	if metrics.DiskPath != "C:" || metrics.DiskPercent != 60 || metrics.DiskUsed != "60.0 GB" || metrics.DiskTotal != "100.0 GB" {
+		t.Fatalf("disk metrics were not parsed: %+v", metrics)
+	}
+	if metrics.NetworkRxPerSec != 4096 || metrics.NetworkTxPerSec != 2048 {
+		t.Fatalf("network metrics were not parsed: %+v", metrics)
+	}
+	if len(metrics.TopProcesses) != 1 || metrics.TopProcesses[0].Command != "服务主机" {
+		t.Fatalf("process metrics were not parsed: %+v", metrics.TopProcesses)
+	}
+	if metrics.LoadAverage != "" {
+		t.Fatalf("Windows metrics should not fabricate load averages: %q", metrics.LoadAverage)
+	}
+}
+
+func TestDecodeRemoteTextGBK(t *testing.T) {
+	const want = "错误：'gx_section' 不是内部或外部命令"
+	wire, err := termio.EncodeInput(want, "gbk")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := decodeRemoteText(string(wire), "gbk"); got != want {
+		t.Fatalf("GBK error decoded as %q, want %q", got, want)
+	}
+	if got := decodeWindowsError(string(wire), "utf-8"); got != want {
+		t.Fatalf("Windows GBK error with legacy UTF-8 preference decoded as %q, want %q", got, want)
+	}
+	if got := decodeWindowsError(want, "utf-8"); got != want {
+		t.Fatalf("valid UTF-8 Windows error was changed to %q", got)
+	}
+}
+
 func TestParseOS(t *testing.T) {
 	tests := []struct {
 		name  string
@@ -390,6 +503,7 @@ func TestParseOS(t *testing.T) {
 	}{
 		{name: "rocky takes precedence over rhel compatibility", input: "NAME=\"Rocky Linux\"\nID_LIKE=\"rhel centos fedora\"", want: "rocky"},
 		{name: "alma takes precedence over rhel compatibility", input: "NAME=\"AlmaLinux\"\nID_LIKE=\"rhel centos fedora\"", want: "rocky"},
+		{name: "windows is detected", input: "Microsoft Windows Server", want: "windows"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

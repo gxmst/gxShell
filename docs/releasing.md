@@ -25,8 +25,8 @@ to reject stale bundled references. Already published packages are unchanged.
 
 ## Local preparation
 
-1. Update `backend/version/version.go`, `build/windows/info.json`, `frontend/package.json`, and the root versions in `frontend/package-lock.json` to the same version.
-2. Add the release section to `CHANGELOG.md` using `## [x.y.z] - YYYY-MM-DD`.
+1. Update `backend/version/version.go`, `build/windows/info.json`, `build/darwin/Info.plist`, `frontend/package.json`, and the root versions in `frontend/package-lock.json` to the same version.
+2. Add the version section to `CHANGELOG.md` using `## [x.y.z] - YYYY-MM-DD`.
 3. Run the checks in [development.md](development.md).
 4. Review the staged file names and make sure local staging directories, credentials, and build caches are excluded.
 5. Push the commit and wait for Windows `verify` on that exact commit to pass.
@@ -57,6 +57,12 @@ file hashes, smoke-tests the CLI version, and creates the zip and SHA-256 list.
 It does not publish, tag, prune caches, or overwrite previous archives. A dirty
 candidate is for local review; official publication still requires the exact
 committed source to pass CI as described above.
+
+To include a Windows installer in the local candidate, add `-Installer`. The script
+looks for NSIS on PATH or in its standard installation directory. For a portable
+copy, pass `-MakensisPath <path-to-makensis.exe>`. Wails supplies the WebView2
+bootstrapper. The script checks the installer version and copies the verified
+`build/bin/gxShell-<arch>-installer.exe` into the same archive.
 
 Windows x64 is the supported downloadable target. Ordinary pushes and pull
 requests run Windows verification only. For optional Linux and macOS checks,

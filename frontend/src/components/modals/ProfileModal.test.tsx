@@ -269,3 +269,24 @@ describe('ProfileModal connection test', () => {
     expect(screen.getByRole('status')).toBeEmptyDOMElement();
   });
 });
+
+describe('ProfileModal standalone window chrome', () => {
+  it('omits the duplicate inner close button when rendered in a native sub-window', () => {
+    render(
+      <ProfileModal
+        profile={emptyProfile()}
+        profiles={[]}
+        language="en"
+        standalone
+        onClose={vi.fn()}
+        onSave={vi.fn()}
+        onPickKey={async () => ''}
+        onDelete={vi.fn()}
+        onDuplicate={vi.fn()}
+      />,
+    );
+
+    expect(document.querySelector('.profile-modal-header button')).toBeNull();
+    expect(screen.getByRole('button', { name: 'Save' })).toBeInTheDocument();
+  });
+});

@@ -1,6 +1,9 @@
 package app
 
 import (
+	"strings"
+
+	"gxShell/backend/docker"
 	"gxShell/backend/logger"
 	"gxShell/backend/types"
 )
@@ -51,4 +54,18 @@ func (a *App) RemoveContainer(sessionID, containerID string, force bool) error {
 	return a.auditSimpleGUIChange("container.remove", containerID, sessionID, logger.LogFields{"force": force}, func() error {
 		return a.docker.RemoveContainer(sessionID, containerID, force)
 	})
+}
+
+// OpenDockerExecTerminal opens an interactive shell inside a running container
+// over a dedicated PTY channel sharing the parent SSH connection.
+func (a *App) OpenDockerExecTerminal(sessionID, containerID, containerName string, cols, rows int) (types.SessionInfo, error) {
+	containerID = strings.TrimSpace(containerID)
+	displayName, cmd, err := docker.ExecTerminalCommand(containerID, containerName)
+	if err != nil {
+		return types.SessionInfo{}, err
+	}
+	audit := a.beginChangeAudit("container.exec", displayName, sessionID, logger.LogFields{"containerID": containerID})
+	info, err := a.ssh.OpenAttachedCommandSession(sessionID, displayName, cmd, cols, rows)
+	audit.finish(err, err == nil, "")
+	return info, err
 }

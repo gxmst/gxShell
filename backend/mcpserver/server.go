@@ -16,7 +16,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-const Instructions = "Use server aliases from gxshell_list_servers. gxShell must be running with CLI / MCP access enabled, and each server must opt in. Use gxshell_execute_script with an explicit shell for multiline scripts or heredocs. Inspect outcome, exitCode, blocked, timedOut and remoteState. Keep requestId for retries; never blindly repeat an action after a timeout or cancellation. Native approvals and expiring trust apply to every transport. Use secret:// references only; never send credential values."
+const Instructions = "Use server aliases from gxshell_list_servers. gxShell must be running with CLI / MCP access enabled, and each server must opt in. Use gxshell_execute_script with an explicit shell for multiline scripts or heredocs. Be mindful of irreversible operations: before modifying configs, deleting data, or changing firewall/network/service state, take a backup first whenever practical and verify the final state afterwards. Inspect outcome, exitCode, blocked, timedOut and remoteState. Keep requestId for retries; never blindly repeat an action after a timeout or cancellation. Native approvals and expiring trust apply to every transport. Use secret:// references only; never send credential values."
 
 var requestIDPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,96}$`)
 var heredocPattern = regexp.MustCompile(`(?:^|[;&|]\s*|\s)<<-?\s*["']?[A-Za-z_][A-Za-z0-9_]*["']?`)
@@ -64,7 +64,7 @@ func New(call Caller) *mcp.Server {
 		func(ctx context.Context, _ *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, any, error) {
 			return invoke(ctx, call, http.MethodGet, "/cli/status", nil, "")
 		})
-	mcp.AddTool(server, &mcp.Tool{Name: "gxshell_execute_command", Description: "Execute one remote shell command through gxShell's native approval policy. Returns structured outcome, output and requestId. Use execute_script for multiline input. Long operations can use async and the job tools."},
+	mcp.AddTool(server, &mcp.Tool{Name: "gxshell_execute_command", Description: "Execute one remote shell command through gxShell's native approval policy. Returns structured outcome, output and requestId. Back up files or state before destructive or irreversible changes whenever practical. Use execute_script for multiline input. Long operations can use async and the job tools."},
 		func(ctx context.Context, _ *mcp.CallToolRequest, args commandArgs) (*mcp.CallToolResult, any, error) {
 			if strings.TrimSpace(args.Command) == "" {
 				return validation("command is required")
@@ -74,7 +74,7 @@ func New(call Caller) *mcp.Server {
 			}
 			return execute(ctx, call, args.execOptions, map[string]any{"command": strings.TrimSpace(args.Command)})
 		})
-	mcp.AddTool(server, &mcp.Tool{Name: "gxshell_execute_script", Description: "Execute complete multiline script text over SSH stdin with an explicit interpreter. Uses the same native approval, timeout and request protection as execute_command. Scripts are arbitrary code, not a sandbox."},
+	mcp.AddTool(server, &mcp.Tool{Name: "gxshell_execute_script", Description: "Execute complete multiline script text over SSH stdin with an explicit interpreter. Uses the same native approval, timeout and request protection as execute_command. Scripts are arbitrary code, not a sandbox; back up target configs or data before irreversible mutations."},
 		func(ctx context.Context, _ *mcp.CallToolRequest, args scriptArgs) (*mcp.CallToolResult, any, error) {
 			if strings.TrimSpace(args.Script) == "" {
 				return validation("script is required")
@@ -192,7 +192,7 @@ func invoke(ctx context.Context, call Caller, method, path string, payload any, 
 		failed = true
 	}
 	switch result["outcome"] {
-	case "remote_failed", "blocked", "timeout", "validation_error", "client_error":
+	case "unverified", "remote_failed", "blocked", "timeout", "validation_error", "client_error":
 		failed = true
 	}
 	return &mcp.CallToolResult{IsError: failed}, result, nil

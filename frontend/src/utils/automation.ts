@@ -39,6 +39,9 @@ export function formatAutomationTerminalEvent(event: AutomationActivityEvent) {
   const needsBreak = output && !output.endsWith("\r\n") ? "\r\n" : "";
   const duration = durationLabel(event.durationMs);
   const suffix = duration ? ` · ${duration}` : "";
+  if (event.phase === "unverified") {
+    return `${output}${needsBreak}\x1b[38;5;221m[${source} ?]${RESET} ${DIM}exit status unverified${suffix}${RESET}\r\n`;
+  }
   if (event.phase === "failed") {
     const error = safeLabel(event.error || (event.exitCode ? `exit ${event.exitCode}` : "failed"));
     return `${output}${needsBreak}\x1b[38;5;203m[${source} ×]${RESET} ${DIM}${error}${suffix}${RESET}\r\n`;

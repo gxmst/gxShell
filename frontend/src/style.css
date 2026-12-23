@@ -1,29 +1,10 @@
+/* Core stylesheet loaded by every Wails 3 window (main workbench + child
+   windows). Feature and workbench-specific stylesheets live in
+   workbench-styles.css or alongside their owning components. */
 @import "./styles/base.css";
 @import "./styles/theme.css";
-@import "./styles/layout.css";
-@import "./styles/sidebar.css";
-@import "./styles/terminal.css";
-@import "./styles/topbar.css";
-@import "./styles/monitor.css";
-@import "./styles/sftp.css";
 @import "./styles/modal.css";
 @import "./styles/toast.css";
-@import "./styles/activity-center.css";
-@import "./styles/ergonomics.css";
-@import "./styles/network-card.css";
-@import "./styles/monitor-detail-card.css";
-@import "./styles/tunnel.css";
-@import "./styles/sftp-dual.css";
-@import "./styles/floating-card.css";
-@import "./styles/memory-card.css";
-@import "./styles/ai.css";
-@import "./styles/container.css";
-@import "./styles/services.css";
-@import "./styles/firewall.css";
-@import "./styles/admin.css";
-@import "./styles/settings.css";
-@import "./styles/unified.css";
-@import "./styles/cli-approval.css";
 @import "./styles/workbench.css";
 
 /* Tactile press + hover motion on shared controls. */
@@ -34,33 +15,74 @@
 .mini-btn,
 .rail-btn,
 .tab-action,
-.subnav-chip {
+.subnav-chip,
+.segment-btn,
+.settings-nav-item,
+.settings-toggle-row,
+.theme-choice,
+.cmd-category-chip,
+.snippet-chip,
+.fleet-mode-btn,
+.srv-group-head,
+.panel-page-primary,
+.tab-action-item,
+.exec-target-pill {
   transition:
     background var(--dur-fast) var(--ease),
     border-color var(--dur-fast) var(--ease),
     color var(--dur-fast) var(--ease),
-    transform var(--dur-fast) var(--ease),
+    transform var(--dur-press) var(--ease-snappy),
     filter var(--dur-fast) var(--ease),
     box-shadow var(--dur-fast) var(--ease),
     opacity var(--dur-fast) var(--ease);
 }
 
-.btn-primary:active,
-.btn-secondary:active,
-.btn-danger:active,
-.icon-btn:active,
-.mini-btn:active,
-.rail-btn:active,
+/* Tier 1: small icon / pill buttons feel crisp with a 0.94 press. */
+.icon-btn:active:not(:disabled),
+.mini-btn:active:not(:disabled),
+.rail-btn:active:not(:disabled),
 .tab-action:active:not(:disabled),
-.subnav-chip:active {
-  /* A tiny press feedback, no exaggerated shrink. */
-  transform: scale(0.985);
+.current-server-toggle-btn:active:not(:disabled),
+.exec-result-close:active:not(:disabled) {
+  transform: scale(0.94);
 }
 
-/* Icon buttons do not lift on hover — mature tools change color/background on
-   hover, not position. Only a subtle press-in on active. */
-.icon-btn:active {
-  transform: scale(0.985);
+/* Tier 2: medium action buttons, chips, and segmented tabs. */
+.btn-primary:active:not(:disabled),
+.btn-secondary:active:not(:disabled),
+.btn-danger:active:not(:disabled),
+.panel-page-primary:active:not(:disabled),
+.subnav-chip:active:not(:disabled),
+.segment-btn:active:not(:disabled),
+.cmd-category-chip:active:not(:disabled),
+.snippet-chip:active:not(:disabled),
+.fleet-mode-btn:active:not(:disabled),
+.exec-target-pill:active:not(:disabled),
+.theme-choice:active:not(:disabled) {
+  transform: scale(0.97);
+}
+
+/* Tier 3: wide rows, nav items, and menu items use a restrained 0.988 press. */
+.server-row-main:active:not(:disabled),
+.settings-nav-item:active:not(:disabled),
+.settings-toggle-row:active,
+.srv-group-head:active:not(:disabled),
+.command-row:active:not(:has(button:active)),
+.tab-action-item:active:not(:disabled),
+.tab-overflow-main:active:not(:disabled),
+.text-file-row:active:not(:disabled) {
+  transform: scale(0.988);
+}
+
+.window-controls button {
+  transition:
+    background var(--dur-fast) var(--ease),
+    color var(--dur-fast) var(--ease),
+    transform var(--dur-press) var(--ease-snappy);
+}
+
+.window-controls button:active {
+  transform: scale(0.94);
 }
 
 /* Theme changes and primary surface swaps should feel continuous without
@@ -68,7 +90,6 @@
 .app-shell,
 .left-rail,
 .side-content,
-.main-stage,
 .terminal-pane,
 .tabbar,
 .panel,
@@ -90,7 +111,13 @@
   border: 1px solid var(--border-strong);
   background: var(--panel-raised);
   box-shadow: var(--shadow-md);
-  animation: dropdown-in var(--dur-fast) var(--ease-out) both;
+  transform-origin: top left;
+  animation: dropdown-in var(--dur) var(--ease-out) both;
+}
+
+.ctx-menu[data-closing="true"] {
+  pointer-events: none;
+  animation: dropdown-out var(--dur-exit) var(--ease-in) both;
 }
 
 .ctx-menu button {
@@ -103,11 +130,18 @@
   color: var(--text);
   font-size: var(--text-md);
   text-align: left;
-  transition: background var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
+  transition:
+    background var(--dur-fast) var(--ease),
+    color var(--dur-fast) var(--ease),
+    transform var(--dur-press) var(--ease-snappy);
 }
 
 .ctx-menu button:hover {
   background: color-mix(in srgb, var(--accent) 12%, transparent);
+}
+
+.ctx-menu button:active:not(:disabled) {
+  transform: scale(0.985);
 }
 
 .ctx-menu button.danger {
@@ -116,4 +150,20 @@
 
 .ctx-menu button.danger:hover {
   background: color-mix(in srgb, var(--bad) 12%, transparent);
+}
+
+/* Ephemeral click-origin sheen overlay clipped to the clicked control's box. */
+.gx-click-sheen-clip {
+  position: fixed;
+  pointer-events: none;
+  overflow: hidden;
+  z-index: 20000;
+  contain: strict;
+}
+
+.gx-click-sheen-dot {
+  position: absolute;
+  border-radius: 999px;
+  pointer-events: none;
+  will-change: transform, opacity;
 }

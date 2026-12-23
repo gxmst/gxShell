@@ -5,9 +5,7 @@ package app
 // cannot touch arbitrary files on disk.
 
 import (
-	"crypto/sha256"
 	"encoding/base64"
-	"encoding/hex"
 	"fmt"
 	"mime"
 	"net/http"
@@ -17,6 +15,7 @@ import (
 	"sort"
 	"strings"
 
+	"gxShell/backend/document"
 	"gxShell/backend/localfs"
 	sftpmanager "gxShell/backend/sftp"
 	"gxShell/backend/types"
@@ -137,14 +136,7 @@ func (a *App) ReadLocalPDFBase64(filePath string) (string, error) {
 	return base64.StdEncoding.EncodeToString(data), nil
 }
 
-// documentVersion fingerprints the bytes a document was loaded from, so a save
-// can tell whether the file on disk is still the one the editor is holding.
-// Size and modification time are not enough: certbot and ansible rewrite
-// configuration files in place, and a same-length edit keeps the size.
-func documentVersion(data []byte) string {
-	sum := sha256.Sum256(data)
-	return hex.EncodeToString(sum[:])
-}
+func documentVersion(data []byte) string { return document.Version(data) }
 
 // documentSaveConflict reports whether a save must stop and ask.
 //

@@ -158,9 +158,12 @@ func TestValidationNeverDispatchesExecution(t *testing.T) {
 }
 
 func TestToolFailuresRemainStructured(t *testing.T) {
-	for _, outcome := range []string{"remote_failed", "blocked", "timeout", "validation_error"} {
+	for _, outcome := range []string{"remote_failed", "blocked", "timeout", "validation_error", "unverified"} {
 		t.Run(outcome, func(t *testing.T) {
 			original := map[string]any{"outcome": outcome, "exitCode": 7, "blocked": outcome == "blocked", "remoteState": "unknown", "riskTier": "T3"}
+			if outcome == "unverified" {
+				delete(original, "exitCode")
+			}
 			session, ctx := connectTestClient(t, func(context.Context, string, string, any, string) (map[string]any, error) { return original, nil }, false)
 			result, payload := toolPayload(t, session, ctx, "gxshell_execute_command", map[string]any{"server": "prod", "command": "uptime"})
 			if !result.IsError || payload["outcome"] != outcome || payload["riskTier"] != "T3" || payload["remoteState"] != "unknown" {

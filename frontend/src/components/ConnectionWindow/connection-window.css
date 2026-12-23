@@ -1,33 +1,103 @@
 .app-shell.connection-window {
   display: block;
   height: 100vh;
-  background: var(--panel-raised);
+  background: var(--bg);
 }
+
 .connection-window .modal-backdrop:has(> .connection-form) {
   padding: 0;
-  background: var(--panel-raised);
+  background: var(--bg);
   backdrop-filter: none;
   animation: none;
 }
+
 .connection-window .modal.connection-form {
+  display: flex;
+  flex-direction: column;
   width: 100%;
   height: 100%;
   max-width: none;
   max-height: none;
+  padding: 16px 20px 0;
   border: 0;
   border-radius: 0;
   outline: 0;
+  background: var(--bg);
   box-shadow: none;
   animation: none;
 }
+
+.connection-window .modal.connection-form::before {
+  display: none;
+}
+
+.app-shell.connection-window[data-window-entered="false"] .modal.connection-form {
+  opacity: 0;
+  transform: translateY(8px) scale(0.992);
+  will-change: opacity, transform;
+}
+
+.app-shell.connection-window[data-window-entered="true"] .modal.connection-form {
+  opacity: 1;
+  transform: none;
+  transition: opacity 180ms var(--ease-out), transform 200ms var(--ease-out);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .app-shell.connection-window[data-window-entered="false"] .modal.connection-form,
+  .app-shell.connection-window[data-window-entered="true"] .modal.connection-form {
+    opacity: 1;
+    transform: none;
+    transition: none;
+  }
+}
+
+.connection-window .modal.connection-form .profile-modal-grid {
+  background: var(--panel-raised);
+  border-color: var(--border);
+  box-shadow: var(--shadow-sm);
+}
+
+.connection-window .modal.connection-form .profile-modal-footer {
+  margin: auto -20px 0;
+  bottom: 0;
+  padding: 12px 20px 14px;
+  border-top: 1px solid var(--border);
+  background: color-mix(in srgb, var(--panel) 94%, transparent);
+  backdrop-filter: blur(10px);
+}
+
+.connection-window .modal.connection-form .bulk-profile-list {
+  flex: 1 1 180px;
+  height: auto;
+  min-height: 150px;
+  padding: 4px 6px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--panel-raised);
+}
+
+.connection-window .modal.connection-form .bulk-profile-row {
+  padding: 7px 8px;
+  border-radius: var(--radius-xs);
+}
+
+.connection-window .modal.connection-form .bulk-profile-row:hover {
+  background: var(--bg-hover);
+}
+
 .connection-window .connection-notice {
   position: fixed;
-  bottom: 12px;
-  right: 12px;
+  bottom: 14px;
+  right: 14px;
   z-index: 20000;
   padding: 8px 12px;
-  background: var(--panel);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: var(--panel-raised);
+  box-shadow: var(--shadow-md);
   color: var(--text);
+  font-size: var(--text-sm);
 }
 
 .profile-connection-test {
@@ -35,8 +105,31 @@
   align-items: center;
   gap: 8px;
   font-size: var(--text-sm);
+  padding-top: 2px;
 }
+
 .profile-connection-test button { flex-shrink: 0; }
 .profile-connection-test [role="status"] { overflow-wrap: anywhere; }
-.profile-connection-test [data-state="success"] { color: var(--ok); }
+.profile-connection-test [data-state="success"] { color: var(--ok); font-weight: 550; }
 .profile-connection-test [data-state="failure"] { color: var(--bad); }
+
+.profile-section-label {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 4px;
+  padding-top: 6px;
+  border-top: 1px solid color-mix(in srgb, var(--border) 72%, transparent);
+  color: var(--muted);
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+}
+
+.profile-section-label:first-child {
+  margin-top: 0;
+  padding-top: 0;
+  border-top: 0;
+}

@@ -137,7 +137,7 @@ func (a *App) ExecuteAiInspectionPlan(id, planID string) (workflow.Run, error) {
 			completion.Error = fmt.Sprintf("remote exit code %d", result.ExitCode)
 		}
 	}
-	a.finishTerminalAutomation(run.SessionID, activityID, "ai", "inspection_plan", out, completion.Error, result.ExitCode, result.Duration, result.Truncated)
+	a.finishTerminalAutomation(run.SessionID, activityID, "ai", "inspection_plan", out, completion.Error, result)
 	updated, finishErr := a.inspections.FinishPlan(id, planID, completion)
 	finished = true
 	if finishErr != nil {
@@ -356,6 +356,6 @@ func (a *App) executeInspectionQuery(parent context.Context, sessionID string, q
 			evidence.Output = "(no output)"
 		}
 	}
-	a.finishTerminalAutomation(sessionID, activityID, "ai", "host_inspection", output, evidence.Error, result.ExitCode, result.Duration, result.Truncated)
+	a.finishTerminalAutomation(sessionID, activityID, "ai", "host_inspection", output, evidence.Error, result)
 	return evidence
 }

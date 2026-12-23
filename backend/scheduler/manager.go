@@ -1,26 +1,31 @@
 package scheduler
 
 import (
+	"context"
 	"crypto/sha256"
-	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"gxShell/backend/i18n"
+	sshmanager "gxShell/backend/ssh"
 	"gxShell/backend/types"
 )
 
 type schedulerSSH interface {
 	Exec(sessionID, command string, timeout time.Duration) (string, error)
+	ExecWithInput(sessionID, command, input string, timeout time.Duration) (string, error)
+	ExecuteCommandResult(ctx context.Context, sessionID, command string, timeout time.Duration, maxOutput int64) (sshmanager.CommandExecutionResult, error)
 }
 
 type Manager struct {
 	ssh      schedulerSSH
 	language func() string
+	editing  sync.Map // one read/modify/install per session
 }
 
 // NewManager builds a manager whose error messages are rendered in the language
@@ -38,9 +43,11 @@ func NewManager(ssh schedulerSSH, language func() string) *Manager {
 // pairs live at the call site instead of in a table.
 func (m *Manager) tr(zh, en string) string { return i18n.Text(m.language(), zh, en) }
 
+const maxCronBytes = 4 << 20
 const disabledPrefix = "# gxShell-disabled: "
 
 var (
+	noCrontab   = regexp.MustCompile(`^(?:crontab: )?no crontab for [^[:space:]]+$`)
 	cronFieldRe = regexp.MustCompile(`^[A-Za-z0-9*/?,#L\-]+$`)
 	cronMacros  = map[string]bool{
 		"@reboot": true, "@yearly": true, "@annually": true,
@@ -57,68 +64,79 @@ func (m *Manager) List(sessionID string) ([]types.CronJob, error) {
 	return parseCronJobs(lines), nil
 }
 
+func (m *Manager) edit(sessionID string, change func([]string) ([]string, error)) error {
+	if _, busy := m.editing.LoadOrStore(sessionID, struct{}{}); busy {
+		return errors.New(m.tr("正在更新计划任务，请稍后重试", "A scheduled job update is in progress, try again shortly"))
+	}
+	defer m.editing.Delete(sessionID)
+	lines, err := m.readLines(sessionID)
+	if err != nil {
+		return err
+	}
+	next, err := change(lines)
+	if err != nil || next == nil {
+		return err
+	}
+	return m.writeLines(sessionID, next)
+}
+
 func (m *Manager) Save(sessionID, id, schedule, command string, enabled bool) error {
 	schedule = strings.TrimSpace(schedule)
 	command = strings.TrimSpace(command)
 	if err := validateJob(schedule, command, m.language()); err != nil {
 		return err
 	}
-	lines, err := m.readLines(sessionID)
-	if err != nil {
-		return err
-	}
 	line := schedule + " " + command
 	if !enabled {
 		line = disabledPrefix + line
 	}
-	if id == "" {
-		if len(lines) > 0 && strings.TrimSpace(lines[len(lines)-1]) != "" {
-			lines = append(lines, "")
+	return m.edit(sessionID, func(lines []string) ([]string, error) {
+		if id == "" {
+			if len(lines) > 0 && strings.TrimSpace(lines[len(lines)-1]) != "" {
+				lines = append(lines, "")
+			}
+			return append(lines, line), nil
 		}
-		lines = append(lines, line)
-	} else {
 		index := findJobLine(lines, id)
 		if index < 0 {
-			return errors.New(m.tr("计划任务已发生变化，请刷新后重试", "The scheduled jobs changed; refresh and try again"))
+			return nil, m.staleJobError()
 		}
 		lines[index] = line
-	}
-	return m.writeLines(sessionID, lines)
+		return lines, nil
+	})
+}
+
+func (m *Manager) staleJobError() error {
+	return errors.New(m.tr("计划任务已发生变化，请刷新后重试", "The scheduled jobs changed; refresh and try again"))
 }
 
 func (m *Manager) Delete(sessionID, id string) error {
-	lines, err := m.readLines(sessionID)
-	if err != nil {
-		return err
-	}
-	index := findJobLine(lines, id)
-	if index < 0 {
-		return errors.New(m.tr("计划任务已发生变化，请刷新后重试", "The scheduled jobs changed; refresh and try again"))
-	}
-	lines = append(lines[:index], lines[index+1:]...)
-	return m.writeLines(sessionID, lines)
+	return m.edit(sessionID, func(lines []string) ([]string, error) {
+		index := findJobLine(lines, id)
+		if index < 0 {
+			return nil, m.staleJobError()
+		}
+		return append(lines[:index], lines[index+1:]...), nil
+	})
 }
 
 func (m *Manager) SetEnabled(sessionID, id string, enabled bool) error {
-	lines, err := m.readLines(sessionID)
-	if err != nil {
-		return err
-	}
-	index := findJobLine(lines, id)
-	if index < 0 {
-		return errors.New(m.tr("计划任务已发生变化，请刷新后重试", "The scheduled jobs changed; refresh and try again"))
-	}
-	raw := strings.TrimSpace(lines[index])
-	currentlyEnabled := !strings.HasPrefix(raw, disabledPrefix)
-	if enabled == currentlyEnabled {
-		return nil
-	}
-	if enabled {
-		lines[index] = strings.TrimPrefix(raw, disabledPrefix)
-	} else {
-		lines[index] = disabledPrefix + raw
-	}
-	return m.writeLines(sessionID, lines)
+	return m.edit(sessionID, func(lines []string) ([]string, error) {
+		index := findJobLine(lines, id)
+		if index < 0 {
+			return nil, m.staleJobError()
+		}
+		raw := strings.TrimSpace(lines[index])
+		if enabled == !strings.HasPrefix(raw, disabledPrefix) {
+			return nil, nil
+		}
+		if enabled {
+			lines[index] = strings.TrimPrefix(raw, disabledPrefix)
+		} else {
+			lines[index] = disabledPrefix + raw
+		}
+		return lines, nil
+	})
 }
 
 func (m *Manager) Run(sessionID, id string) (string, error) {
@@ -143,15 +161,26 @@ func (m *Manager) Run(sessionID, id string) (string, error) {
 }
 
 func (m *Manager) readLines(sessionID string) ([]string, error) {
-	cmd := `command -v crontab >/dev/null 2>&1 || { echo __GX_NO_CRONTAB__; exit 127; }; crontab -l 2>/dev/null || true`
-	out, err := m.ssh.Exec(sessionID, cmd, 20*time.Second)
+	// Separate stdout from diagnostics. Only the explicit C-locale missing
+	// table response is a safe starting point for creating a new crontab.
+	result, err := m.ssh.ExecuteCommandResult(context.Background(), sessionID, "LC_ALL=C crontab -l", 20*time.Second, maxCronBytes)
 	if err != nil {
-		if strings.Contains(out, "__GX_NO_CRONTAB__") || strings.Contains(strings.ToLower(err.Error()), "127") {
-			return nil, errors.New(m.tr("远程主机未安装 crontab", "crontab is not installed on the remote host"))
-		}
 		return nil, err
 	}
-	out = strings.ReplaceAll(out, "\r\n", "\n")
+	if result.Truncated || !result.RemoteExitObserved || result.TimedOut || result.Error != "" {
+		return nil, errors.New(m.tr("无法完整读取计划任务", "Could not read the complete crontab"))
+	}
+	if result.ExitCode == 127 {
+		return nil, errors.New(m.tr("远程主机未安装 crontab", "crontab is not installed on the remote host"))
+	}
+	if result.ExitCode != 0 {
+		detail := strings.TrimSpace(result.Stderr)
+		if result.ExitCode == 1 && result.Stdout == "" && noCrontab.MatchString(detail) {
+			return []string{}, nil
+		}
+		return nil, fmt.Errorf("%s (%d): %s", m.tr("读取计划任务失败", "Failed to read crontab"), result.ExitCode, detail)
+	}
+	out := strings.ReplaceAll(result.Stdout, "\r\n", "\n")
 	out = strings.TrimSuffix(out, "\n")
 	if out == "" {
 		return []string{}, nil
@@ -164,9 +193,16 @@ func (m *Manager) writeLines(sessionID string, lines []string) error {
 	if content != "" && !strings.HasSuffix(content, "\n") {
 		content += "\n"
 	}
-	payload := base64.StdEncoding.EncodeToString([]byte(content))
-	cmd := "printf '%s' '" + payload + "' | base64 -d | crontab -"
-	out, err := m.ssh.Exec(sessionID, cmd, 20*time.Second)
+	if len(content) > maxCronBytes {
+		return errors.New(m.tr("计划任务文件过大", "Crontab exceeds the size limit"))
+	}
+	// EOF on an interrupted SSH stream can look like a valid, shorter
+	// crontab. Stage and check the exact byte count before installing it.
+	cmd := fmt.Sprintf(`umask 077
+f=$(mktemp) || exit 1
+trap 'rm -f "$f"' EXIT
+cat > "$f" && [ "$(wc -c < "$f")" -eq %d ] && crontab - < "$f"`, len(content))
+	out, err := m.ssh.ExecWithInput(sessionID, cmd, content, 20*time.Second)
 	if err != nil {
 		if strings.TrimSpace(out) != "" {
 			return fmt.Errorf("%s: %v: %s", m.tr("保存计划任务失败", "Failed to save the scheduled job"), err, strings.TrimSpace(out))
@@ -246,7 +282,7 @@ func validateJob(schedule, command, language string) error {
 		return nil
 	}
 	fields := strings.Fields(schedule)
-	if len(fields) != 5 {
+	if len(fields) != 5 || strings.ContainsAny(schedule, "\r\n") {
 		return errors.New(i18n.Text(language, "Cron 表达式必须包含 5 个字段", "The cron expression must contain 5 fields"))
 	}
 	for _, field := range fields {

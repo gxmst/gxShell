@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"gxShell/backend/secrets"
 	"gxShell/backend/types"
 )
 
@@ -78,18 +79,8 @@ func (l *Logger) Write(level, message string, fields LogFields) {
 		"message":   message,
 	}
 
-	// Add fields if provided
-	if fields != nil {
-		for k, v := range fields {
-			// Redact sensitive field values
-			if isSensitiveKey(k) {
-				entry[k] = "<redacted>"
-			} else if str, ok := v.(string); ok {
-				entry[k] = redact(str)
-			} else {
-				entry[k] = v
-			}
-		}
+	for key, value := range fields {
+		entry[key] = redactField(key, logJSONValue(value), 0)
 	}
 
 	// Serialize to JSON
@@ -102,6 +93,51 @@ func (l *Logger) Write(level, message string, fields LogFields) {
 	}
 
 	l.writeToFile(string(jsonBytes) + "\n")
+}
+
+// Keep the common scalar path cheap. For objects, work on their actual JSON
+// representation so tags, pointers, custom marshalers and RawMessage follow
+// the same policy without mutating maps or slices owned by the caller.
+func logJSONValue(value any) any {
+	switch value.(type) {
+	case nil, string, bool, json.Number, int, int8, int16, int32, int64,
+		uint, uint8, uint16, uint32, uint64, uintptr, float32, float64:
+		return value
+	}
+	data, err := json.Marshal(value)
+	if err != nil {
+		return "<redacted>"
+	}
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.UseNumber()
+	var decoded any
+	if err := decoder.Decode(&decoded); err != nil {
+		return "<redacted>"
+	}
+	return decoded
+}
+
+func redactField(key string, value any, depth int) any {
+	if depth > 256 || key != "" && secrets.IsSensitiveLogField(key, value) {
+		return "<redacted>"
+	}
+	switch node := value.(type) {
+	case string:
+		return redact(node)
+	case map[string]any:
+		for key, child := range node {
+			if node["kind"] == "Secret" && (key == "data" || key == "stringData") {
+				node[key] = "<redacted>"
+				continue
+			}
+			node[key] = redactField(key, child, depth+1)
+		}
+	case []any:
+		for i, child := range node {
+			node[i] = redactField("", child, depth+1)
+		}
+	}
+	return value
 }
 
 func (l *Logger) writeToFile(content string) {
@@ -203,7 +239,7 @@ func (l *Logger) LogCommand(sessionID, host string, line string) {
 	// Redact inline secrets (e.g. `mysql -psecret`, `export TOKEN=...`) before
 	// persisting the command to history.log.
 	safeLine := redact(strings.TrimSpace(line))
-	entry := fmt.Sprintf("[%s] [%s@%s] %s\n", ts, sessionID, host, safeLine)
+	entry := fmt.Sprintf("[%s] [%s@%s] %s\n", ts, redact(sessionID), redact(host), safeLine)
 	l.history.write(entry)
 }
 
@@ -311,64 +347,28 @@ func readTailBytes(path string, maxBytes int64) []byte {
 // ReadLatest does not recompile it for every non-JSON line of a large file.
 var plainLogLineRe = regexp.MustCompile(`^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}[^ ]*)\s+\[(\w+)\]\s+(.*)`)
 
-var redactPatterns = []struct {
-	re      *regexp.Regexp
-	replace string
-}{
-	{
-		regexp.MustCompile(`(?i)(password|passphrase|privateKey|private_key|secret|token|apikey|api_key)(\s*[:=]\s*)[^,\s}]+`),
-		`${1}${2}<redacted>`,
-	},
-	{
-		// Shell variables commonly used for credentials. Quoted values are
-		// consumed as a unit so KEY='abc def' cannot leave a suffix behind.
-		regexp.MustCompile(`(?i)\b(KEY|APIKEY|API_KEY|AUTH|AUTH_TOKEN|ACCESS_TOKEN|BEARER_TOKEN|CREDENTIAL)(\s*=\s*)(?:"[^"]*"|'[^']*'|[^;\s]+)`),
-		`${1}${2}<redacted>`,
-	},
-	{
-		regexp.MustCompile(`(?i)(Authorization\s*:\s*(?:Bearer|Basic)\s+)[^\s"']+`),
-		`${1}<redacted>`,
-	},
-	{
-		regexp.MustCompile(`(?i)("?(password|passphrase|privateKey|private_key|secret|token|apikey|api_key)"?\s*:\s*)"[^"]*"`),
-		`${1}"<redacted>"`,
-	},
-	// Inline passwords glued to short flags, e.g. `mysql -ppassword` where the
-	// secret immediately follows -p with no separator. Scoped to known database
-	// CLIs to avoid false positives on other -p flags (e.g. -p8080 for port).
-	{
-		regexp.MustCompile(`(?i)(mysql|mysqldump|mariadb)([^\n|]*\s-p)\S+`),
-		`${1}${2}<redacted>`,
-	},
-}
-
-var sensitiveKeys = map[string]bool{
-	"password": true, "passphrase": true, "privatekey": true, "private_key": true,
-	"secret": true, "token": true, "apikey": true, "api_key": true,
-}
-
-func isSensitiveKey(key string) bool {
-	return sensitiveKeys[strings.ToLower(key)]
-}
+// Keep a conservative mask for uppercase shell variables in command logs,
+// where a short KEY or AUTH value is too ambiguous to capture in the vault.
+var shellKey = regexp.MustCompile(`(\b(?:KEY|AUTH)[ \t]*=)(?:"(?:\\.|[^"\\])*"|'[^']*'|[^;\s"'\\]+)`)
 
 func redact(s string) string {
-	for _, p := range redactPatterns {
-		s = p.re.ReplaceAllString(s, p.replace)
-	}
-	return s
+	return RedactKnownSecrets(s, nil)
 }
 
-// RedactKnownSecrets removes exact secret values after the normal pattern based
-// scrub. It is intended for execution boundaries that have resolved named
-// secrets and therefore know which opaque values must never be returned.
+// RedactKnownSecrets also covers unlabeled and encoded occurrences in
+// execution results, using the same reference boundaries as AI context.
 func RedactKnownSecrets(s string, values []string) string {
-	s = redact(s)
-	for _, value := range values {
-		if value != "" {
-			s = strings.ReplaceAll(s, value, "<redacted>")
-		}
+	if s == "" {
+		return ""
 	}
-	return s
+	known := make(map[string]string, len(values))
+	for _, value := range values {
+		known[value] = "<redacted>"
+	}
+	// A nil capture function masks inline credentials and their duplicates
+	// locally, without adding anything to the user's credential inventory.
+	s = secrets.ProtectContext(s, known, nil)
+	return shellKey.ReplaceAllString(s, "$1<redacted>")
 }
 
 // CommandAuditFields returns log fields that preserve enough command context
@@ -378,20 +378,21 @@ func RedactKnownSecrets(s string, values []string) string {
 func CommandAuditFields(command string) LogFields {
 	trimmed := strings.TrimSpace(command)
 	sum := sha256.Sum256([]byte(trimmed))
+	safe := redact(trimmed)
 	fields := LogFields{
 		"commandHash":      fmt.Sprintf("%x", sum[:]),
 		"commandLength":    len(trimmed),
-		"commandPreview":   commandPreview(trimmed),
+		"commandPreview":   commandPreview(safe),
 		"commandTruncated": len(trimmed) > commandPreviewLimit,
 	}
 	if fullCommandLoggingEnabled() {
-		fields["command"] = trimmed
+		fields["command"] = safe
 	}
 	return fields
 }
 
-func commandPreview(command string) string {
-	command = normalizeCommandForPreview(redact(command))
+func commandPreview(safeCommand string) string {
+	command := normalizeCommandForPreview(safeCommand)
 	if len(command) <= commandPreviewLimit {
 		return command
 	}

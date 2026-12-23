@@ -323,6 +323,10 @@ export function UpdateCommand(arg1:types.CommandTemplate):Promise<types.CommandT
 
 export function UpdateProfile(arg1:types.Profile):Promise<types.Profile>;
 
+export function UpdateSidebarLayout(width: number, splitPct: number): Promise<void>;
+
+export function UpdatePreferences(settings: types.AppSettings): Promise<types.AppSettings>;
+
 export function UpdateSettings(arg1:types.AppSettings):Promise<types.AppSettings>;
 
 export function UploadFile(arg1:string,arg2:string,arg3:string):Promise<void>;
@@ -334,6 +338,11 @@ export function WriteLocalFile(arg1:string,arg2:string,arg3:string):Promise<type
 export function WriteRemoteTextFile(arg1:string,arg2:string,arg3:string,arg4:string):Promise<types.DocumentSaveResult>;
 
 export function WriteToTerminal(arg1:string,arg2:string):Promise<void>;
+
+export function AcknowledgeTerminalOutput(sessionID:string,offset:number):Promise<void>;
+export function ReplayTerminalOutput(sessionID:string):Promise<{data:string;outputOffset:number}[]>;
+
+export function SetTransferSpeedLimit(bytesPerSecond:number):Promise<void>;
 
 // Window chrome for the frameless top bar (internal/app/app_window.go).
 
@@ -353,12 +362,16 @@ export function UpdateProfilesBatch(ids: string[], patch: types.ProfileBatchPatc
 export function OpenTerminalWindow(id: string, title: string): Promise<void>;
 export function CloseTerminalWindow(id: string): Promise<void>;
 export function DockTerminalWindow(): Promise<void>;
+export function ShowWorkbench(): Promise<void>;
+export function ReopenSessionPanels(oldID: string, newID: string): Promise<void>;
 
 export function OpenSessionPanel(kind: "sftp" | "monitor" | "transfers", id: string, title: string): Promise<void>;
 export function OpenPanelDocument(path: string): Promise<void>;
 export function OpenConnectionWindow(kind: string, id: string, title: string): Promise<void>;
+export function OpenSettingsWindow(title: string): Promise<void>;
 export function RegisterConnectionWindow(): Promise<void>;
 export function CloseConnectionWindow(): Promise<void>;
+export function RevealWindow(): Promise<void>;
 export function SaveConnectionProfile(profile: types.Profile): Promise<types.Profile>;
 export function SubmitQuickConnection(profile: types.Profile): Promise<void>;
 export function TakeQuickConnection(id: string): Promise<types.Profile>;
@@ -366,5 +379,27 @@ export function FinishQuickConnection(id: string, message: string): Promise<void
 
 export function GetWindowApproval():Promise<import("../../../src/types").CliApprovalPanelRequest>;
 export function OpenRemoteDocumentWindow(id:string,path:string):Promise<void>;
-export function GetTransferSnapshot():Promise<{revision:number;events:Partial<import("../../../src/hooks/useTransfers").Transfer>[]}>;
+export function GetTransferSnapshot():Promise<{revision:number;events:Partial<import("../../../src/hooks/useTransfers").Transfer>[];speedLimit:number;speedLimitRevision:number}>;
 export function ClearTransferHistory(sessionID:string):Promise<void>;
+export function SelectRunbookDir(): Promise<string>;
+export function SearchRunbooks(query: string): Promise<Array<{ path: string; relPath: string; fileName: string; startLine: number; endLine: number; score: number; excerpt: string }>>;
+export function ReadRunbookSlice(filePath: string, startLine: number, endLine: number): Promise<{ path: string; fileName: string; startLine: number; endLine: number; totalLines: number; content: string }>;
+export function ClearTransferHistoryIfCurrent(sessionID:string,runtimeID:string,revisions:number[]):Promise<boolean>;
+export function OpenDockerExecTerminal(sessionID: string, containerID: string, containerName: string, cols: number, rows: number): Promise<types.SessionInfo>;
+export function ListLocalPublicKeys(): Promise<Array<types.LocalPublicKey>>;
+export function SelectPublicKey(): Promise<string>;
+export function DeployPublicKey(sessionID: string, pubKeyPath: string): Promise<string>;
+export function ListLocalShells(): Promise<Array<types.LocalShellOption>>;
+export function ConnectLocalShell(shellID: string, cols: number, rows: number): Promise<types.SessionInfo>;
+export function WriteRemoteTextFileWithBackup(sessionID: string, remotePath: string, content: string, expectedVersion: string, createBackup: boolean): Promise<types.DocumentSaveResult>;
+export function ListRemoteBackups(sessionID: string, remotePath: string): Promise<Array<types.RemoteFile>>;
+export function ReadRemoteBackup(sessionID: string, remotePath: string, backupPath: string): Promise<types.DocumentContent>;
+export function RestoreRemoteBackup(sessionID: string, remotePath: string, backupPath: string, expectedVersion: string, backupVersion: string): Promise<types.DocumentContent>;
+export function CompressRemoteEntries(sessionID: string, baseDir: string, names: string[], archiveName: string, overwrite?: boolean): Promise<string>;
+export function ExtractRemoteArchive(sessionID: string, archivePath: string, targetDir: string): Promise<void>;
+export function ListChangeAudit(limit: number): Promise<Array<types.ChangeAuditEntry>>;
+export function ClearChangeAudit(): Promise<void>;
+export function GetOnePasswordStatus(): Promise<types.OnePasswordStatus>;
+export function ListOnePasswordBackups(vault: string): Promise<Array<types.OnePasswordBackupItem>>;
+export function ExportBackupTo1Password(passphrase: string, workspaces: string, includeSecrets: boolean, includePrivateKeys: boolean, vault: string, title: string): Promise<types.BackupExportResult>;
+export function PreviewBackupFrom1Password(passphrase: string, workspaces: string, policy: string, restoreSettings: boolean, vault: string, itemID: string): Promise<string>;

@@ -46,10 +46,12 @@ func main() {
 			},
 		},
 	})
-	mainWindow := host.Window.NewWithOptions(application.WebviewWindowOptions{
+	mainOpts := application.WebviewWindowOptions{
 		Name: "main", Title: "gxShell", Width: 1180, Height: 760, MinWidth: 900, MinHeight: 620, Frameless: true,
-		BackgroundColour: application.NewRGB(14, 18, 23), EnableFileDrop: true,
-	})
+		EnableFileDrop: true,
+	}
+	app.ApplyInitialMainWindowTheme(&mainOpts)
+	mainWindow := host.Window.NewWithOptions(mainOpts)
 	ctx := desktop.WithWindow(host.Context(), mainWindow)
 	if err := hooks.Startup(ctx); err != nil {
 		fmt.Fprintln(os.Stderr, err)

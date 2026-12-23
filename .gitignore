@@ -49,3 +49,10 @@ frontend/vite.config.ts.timestamp-*.mjs
 /docs/marketing/*media-kit*/
 
 /gxShell_windows_*.syso
+
+# Mobile companion build outputs
+mobile/core/webui/dist/*
+!mobile/core/webui/dist/.gitkeep
+mobile/android/app/libs/*.aar
+mobile/android/app/build/
+mobile/android/.gradle/

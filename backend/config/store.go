@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"gxShell/backend/networkproxy"
+	"gxShell/backend/runbook"
 	"gxShell/backend/types"
 )
 
@@ -146,6 +147,10 @@ func (s *Store) writeJSON(name string, value any) error {
 	if err != nil {
 		return err
 	}
+	// Reject unreadable replacements before touching the file, backup or cache.
+	if len(data) > maxConfigFileSize {
+		return fmt.Errorf("config file %s too large: %d bytes (max %d)", name, len(data), maxConfigFileSize)
+	}
 	tmp := filepath.Join(s.dir, name+".tmp")
 	path := filepath.Join(s.dir, name)
 	if existing, err := os.ReadFile(path); err == nil && len(existing) > 0 {
@@ -163,16 +168,8 @@ func (s *Store) writeJSON(name string, value any) error {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	dataCopy, readErr := os.ReadFile(tmp)
-	if readErr != nil {
-		return renameErr
-	}
 	_ = os.Remove(tmp)
-	if err := os.WriteFile(path, dataCopy, 0600); err != nil {
-		return err
-	}
-	s.storeCacheLocked(name, data)
-	return nil
+	return renameErr
 }
 
 func (s *Store) CleanupBackups() {
@@ -248,9 +245,17 @@ func NormalizeSettings(settings types.AppSettings) types.AppSettings {
 		settings.UIScale = 100
 	}
 	settings.Proxy = networkproxy.Normalize(settings.Proxy)
+	if settings.KeepAliveIntervalSec < 0 {
+		settings.KeepAliveIntervalSec = 30
+	} else if settings.KeepAliveIntervalSec > 0 && settings.KeepAliveIntervalSec < 10 {
+		settings.KeepAliveIntervalSec = 10
+	} else if settings.KeepAliveIntervalSec > 300 {
+		settings.KeepAliveIntervalSec = 300
+	}
 	settings.Terminal = NormalizeTerminalSettings(settings.Terminal)
 	settings.SessionLog = NormalizeSessionLog(settings.SessionLog)
 	settings.SessionLogRetention = NormalizeSessionLogRetention(settings.SessionLogRetention)
+	settings.RunbookDirs = runbook.NormalizeDirs(settings.RunbookDirs)
 	return settings
 }
 
@@ -286,6 +291,11 @@ func NormalizeTerminalSettings(terminal types.TerminalSettings) types.TerminalSe
 	if settings.Terminal.DeleteKey != "del" && settings.Terminal.DeleteKey != "ctrl-h" {
 		settings.Terminal.DeleteKey = "escape"
 	}
+	switch settings.Terminal.RightClickAction {
+	case "menu", "paste", "smart":
+	default:
+		settings.Terminal.RightClickAction = "menu"
+	}
 	return settings.Terminal
 }
 
@@ -306,6 +316,7 @@ func (s *Store) MigrateSettingsDefaults() {
 	}
 	_, hasCliServerEnabled := raw["cliServerEnabled"]
 	_, hasSmartHighlight := raw["smartHighlight"]
+	_, hasKeepAlive := raw["keepAliveIntervalSec"]
 	var consentDefaultsVersion int
 	if encoded, ok := raw["consentDefaultsVersion"]; ok {
 		_ = json.Unmarshal(encoded, &consentDefaultsVersion)
@@ -325,7 +336,7 @@ func (s *Store) MigrateSettingsDefaults() {
 			break
 		}
 	}
-	if hasSmartHighlight && hasTerminalDefaults && consentDefaultsVersion >= currentConsentDefaultsVersion {
+	if hasSmartHighlight && hasKeepAlive && hasTerminalDefaults && consentDefaultsVersion >= currentConsentDefaultsVersion {
 		return
 	}
 	// Start from DefaultSettings and overlay the on-disk file so any field the
@@ -400,6 +411,7 @@ func DefaultSettings() types.AppSettings {
 		MonitorEnabled:         true,
 		MonitorIntervalSec:     5,
 		ConnectionTimeout:      15,
+		KeepAliveIntervalSec:   30,
 		UIScale:                100,
 		SidebarWidth:           328,
 		SavePasswords:          false,
@@ -418,10 +430,11 @@ func DefaultSettings() types.AppSettings {
 			ThemeName:         "Light",
 			BackgroundOpacity: 1,
 			ScrollbackLines:   5000,
-			Encoding:          "utf-8",
+			Encoding:          "auto",
 			TerminalType:      "xterm-256color",
 			BackspaceKey:      "del",
 			DeleteKey:         "escape",
+			RightClickAction:  "menu",
 		},
 	}
 }

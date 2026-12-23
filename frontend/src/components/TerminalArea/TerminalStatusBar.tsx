@@ -1,5 +1,6 @@
 import { memo, useEffect, useState } from "react";
-import { Folder, Radio } from "lucide-react";
+import clsx from "clsx";
+import { Folder, Radio, Zap } from "lucide-react";
 import type { Tab } from "../../types";
 import type { types } from "../../../wailsjs/go/models";
 import { useSessionMetrics } from "../../hooks/useSessionMetrics";
@@ -22,9 +23,11 @@ export const TerminalStatusBar = memo(function TerminalStatusBar(props: {
   getDimensions?: (id: string) => Dims | null | undefined;
   getCurrentDirectory?: (id: string) => { path: string; host?: string } | null | undefined;
   onOpenCurrentDirectory?: (id: string, path: string) => void;
+  snippetBarOpen?: boolean;
+  onToggleSnippetBar?: () => void;
   language: string;
 }) {
-  const { language: propLanguage, tabId: propTabId, getDimensions: propGetDimensions, getCurrentDirectory: propGetCurrentDirectory, tab: propTab, profile: propProfile, onOpenCurrentDirectory: propOnOpenCurrentDirectory, broadcastInput: propBroadcastInput, broadcastCount: propBroadcastCount, sessionCount: propSessionCount } = props;
+  const { language: propLanguage, tabId: propTabId, getDimensions: propGetDimensions, getCurrentDirectory: propGetCurrentDirectory, tab: propTab, profile: propProfile, onOpenCurrentDirectory: propOnOpenCurrentDirectory, broadcastInput: propBroadcastInput, broadcastCount: propBroadcastCount, sessionCount: propSessionCount, snippetBarOpen: propSnippetBarOpen, onToggleSnippetBar: propOnToggleSnippetBar } = props;
   const lang = propLanguage;
   const probe = useSessionMetrics(propTab.local ? undefined : propTabId)?.probeHistory?.at(-1);
   const [dims, setDims] = useState<Dims | null>(null);
@@ -62,6 +65,11 @@ export const TerminalStatusBar = memo(function TerminalStatusBar(props: {
       : propTab.title;
 
 
+  const latencyTone = probe?.state === "reply"
+    ? (probe.rttMs < 80 ? "tsb-latency-ok" : probe.rttMs <= 200 ? "tsb-latency-warn" : "tsb-latency-bad")
+    : "";
+  const envColor = !local ? (propProfile?.color || "") : "";
+
   return (
     <div className="terminal-statusbar" data-state={state}>
       <span className="tsb-seg tsb-state">
@@ -69,7 +77,10 @@ export const TerminalStatusBar = memo(function TerminalStatusBar(props: {
         {stateLabel}
       </span>
       <span className="tsb-sep" />
-      <span className="tsb-seg tsb-target" title={target}>{target}</span>
+      <span className="tsb-seg tsb-target" title={target}>
+        {envColor && <span className={clsx("tsb-env-dot", `env-dot-${envColor}`)} aria-hidden="true" />}
+        <span>{target}</span>
+      </span>
 
       {currentDirectory && (
         <>
@@ -90,13 +101,29 @@ export const TerminalStatusBar = memo(function TerminalStatusBar(props: {
       {!local && state === "connected" && probe?.state === "reply" && (
         <>
           <span className="tsb-sep" />
-          <span className="tsb-seg tsb-latency" title={probe.method.toUpperCase()}>
+          <span className={clsx("tsb-seg tsb-latency", latencyTone)} title={probe.method.toUpperCase()}>
             {t(lang, "latency")} {probeLatency(probe.rttMs)}
           </span>
         </>
       )}
 
       <span className="tsb-spacer" />
+
+      {propOnToggleSnippetBar && (
+        <>
+          <button
+            type="button"
+            className={clsx("tsb-seg tsb-snippet-btn", propSnippetBarOpen && "tsb-snippet-btn-active")}
+            onClick={propOnToggleSnippetBar}
+            title={t(lang, "snippetsToggleHint")}
+            aria-pressed={!!propSnippetBarOpen}
+          >
+            <Zap size={11} />
+            <span>{t(lang, "snippetsLabel")}</span>
+          </button>
+          <span className="tsb-sep" />
+        </>
+      )}
 
       {propBroadcastInput && (propBroadcastCount || 0) > 1 && (
         <span className="tsb-seg tsb-broadcast" title={t(lang, "terminalInputBroadcastOn")}>

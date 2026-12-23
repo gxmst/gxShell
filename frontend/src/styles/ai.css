@@ -459,13 +459,12 @@
   right: 0;
   width: 248px;
   border-radius: var(--radius-md);
-  background: color-mix(in srgb, var(--panel-raised) 96%, black);
+  background: var(--panel-raised);
   border: 1px solid var(--border-strong);
   box-shadow: var(--shadow-lg);
   z-index: 100;
   overflow: hidden;
   animation: ai-popup-in var(--dur) var(--ease-out);
-  backdrop-filter: blur(10px);
 }
 
 @keyframes ai-popup-in {

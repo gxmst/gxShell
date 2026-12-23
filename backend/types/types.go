@@ -43,6 +43,17 @@ type Profile struct {
 	// Empty is the existing scoped trust. Full trust permits T1-T3 commands
 	// except host self-destruction, and may be granted for at most one hour.
 	CliTrustMode string `json:"cliTrustMode,omitempty"`
+	// CliMode selects the remote CLI protocol used for automated commands:
+	// "" or "posix" uses standard POSIX SSH exec (default, zero overhead);
+	// "raw-cli" uses raw PTY I/O with quiet-window completion and auto-paging
+	// for non-POSIX network devices (Huawei VRP, H3C, Cisco IOS, Ruijie, etc.).
+	CliMode string `json:"cliMode,omitempty"`
+	// Color is an optional visual environment tag ("red", "amber", "blue",
+	// "green", "purple") rendered on server rows, tabs, and the status bar.
+	Color string `json:"color,omitempty"`
+	// ForwardAgent forwards the local SSH agent to the remote session so git or
+	// nested SSH commands can authenticate without copying private keys.
+	ForwardAgent bool `json:"forwardAgent,omitempty"`
 	// Deprecated: legacyAIEnabled/legacyAIAlias hold values written by versions
 	// that named this flag "aiEnabled"/"aiAlias". They are migrated into
 	// CliEnabled/CliAlias on startup (see App.migrateCliProfileFlags) and then
@@ -76,23 +87,24 @@ type Profile struct {
 }
 
 type AppSettings struct {
-	Proxy               ProxySettings               `json:"proxy"`
-	ThemeName           string                      `json:"themeName"`
-	Language            string                      `json:"language"`
-	Terminal            TerminalSettings            `json:"terminal"`
-	MonitorEnabled      bool                        `json:"monitorEnabled"`
-	MonitorIntervalSec  int                         `json:"monitorIntervalSec"`
-	ConnectionTimeout   int                         `json:"connectionTimeout"`
-	HighlightLevel      string                      `json:"highlightLevel"`
-	HighlightRules      []HighlightRule             `json:"highlightRules,omitempty"`
-	SessionLog          SessionLogSettings          `json:"sessionLog"`
-	SessionLogRetention SessionLogRetentionSettings `json:"sessionLogRetention"`
-	UIScale             int                         `json:"uiScale"`
-	SidebarWidth        int                         `json:"sidebarWidth"`
-	SidebarSplitPct     int                         `json:"sidebarSplitPct"`
-	SavePasswords       bool                        `json:"savePasswords"`
-	SmartHighlight      bool                        `json:"smartHighlight"`
-	ConfirmOnDisconnect bool                        `json:"confirmOnDisconnect"`
+	Proxy                ProxySettings               `json:"proxy"`
+	ThemeName            string                      `json:"themeName"`
+	Language             string                      `json:"language"`
+	Terminal             TerminalSettings            `json:"terminal"`
+	MonitorEnabled       bool                        `json:"monitorEnabled"`
+	MonitorIntervalSec   int                         `json:"monitorIntervalSec"`
+	ConnectionTimeout    int                         `json:"connectionTimeout"`
+	KeepAliveIntervalSec int                         `json:"keepAliveIntervalSec"`
+	HighlightLevel       string                      `json:"highlightLevel"`
+	HighlightRules       []HighlightRule             `json:"highlightRules,omitempty"`
+	SessionLog           SessionLogSettings          `json:"sessionLog"`
+	SessionLogRetention  SessionLogRetentionSettings `json:"sessionLogRetention"`
+	UIScale              int                         `json:"uiScale"`
+	SidebarWidth         int                         `json:"sidebarWidth"`
+	SidebarSplitPct      int                         `json:"sidebarSplitPct"`
+	SavePasswords        bool                        `json:"savePasswords"`
+	SmartHighlight       bool                        `json:"smartHighlight"`
+	ConfirmOnDisconnect  bool                        `json:"confirmOnDisconnect"`
 	// RestoreWorkspace reconnects profiles that were still open when the app
 	// last exited. It is opt-in because reconnecting is an external side effect.
 	RestoreWorkspace bool `json:"restoreWorkspace"`
@@ -116,8 +128,13 @@ type AppSettings struct {
 	// ConsentDefaultsVersion records the one-time privacy/security-default
 	// migration. It prevents a later explicit opt-in from being disabled again
 	// on every startup.
-	ConsentDefaultsVersion int      `json:"consentDefaultsVersion"`
-	Ai                     AiConfig `json:"ai"`
+	ConsentDefaultsVersion int `json:"consentDefaultsVersion"`
+	// RunbookDirs lists optional user-selected local directories containing
+	// read-only ops runbooks/docs searched deterministically without RAG.
+	RunbookDirs []string `json:"runbookDirs,omitempty"`
+	// ReducedMotion disables decorative UI transitions and click-sheen effects.
+	ReducedMotion bool     `json:"reducedMotion,omitempty"`
+	Ai            AiConfig `json:"ai"`
 }
 
 // ProxySettings applies to HTTP traffic and optionally to new first-hop SSH
@@ -186,6 +203,19 @@ type TerminalSettings struct {
 	// LocalStartDirectory is expanded when a local terminal is opened. Empty
 	// means the current user's home directory.
 	LocalStartDirectory string `json:"localStartDirectory,omitempty"`
+	// CopyOnSelect copies selected terminal text to the clipboard automatically
+	// when a mouse selection finishes.
+	CopyOnSelect bool `json:"copyOnSelect,omitempty"`
+	// RightClickAction controls right-click behavior in terminals:
+	// "menu" (context menu, default), "paste" (paste clipboard), or
+	// "smart" (copy selection if present, otherwise paste).
+	RightClickAction string `json:"rightClickAction,omitempty"`
+	// NotifyOnLongCommand emits a notification when a background terminal tab
+	// goes quiet after sustained output.
+	NotifyOnLongCommand bool `json:"notifyOnLongCommand,omitempty"`
+	// AlertKeywords holds comma- or newline-separated keywords/regex patterns
+	// that raise an alert when seen in background terminal output.
+	AlertKeywords string `json:"alertKeywords,omitempty"`
 }
 
 type CommandTemplate struct {
@@ -290,6 +320,7 @@ type Metrics struct {
 	Online          bool          `json:"online"`
 	Host            string        `json:"host"`
 	OS              string        `json:"os,omitempty"`
+	DiskPath        string        `json:"diskPath,omitempty"`
 	Uptime          string        `json:"uptime"`
 	LoadAverage     string        `json:"loadAverage"`
 	CPUCount        int           `json:"cpuCount,omitempty"`
@@ -388,6 +419,10 @@ type LocalFile struct {
 // changes the file underneath it, and saving then silently discards that work.
 type DocumentContent struct {
 	Content string `json:"content"`
+	// Conflict is true when a restore was refused because the target changed
+	// after the preview. Content is omitted in that response and Version is the
+	// current target fingerprint.
+	Conflict bool `json:"conflict,omitempty"`
 	// Version is the fingerprint to send back as expectedVersion when saving.
 	Version string `json:"version"`
 }
@@ -406,6 +441,8 @@ type DocumentSaveResult struct {
 	// Version of the content now on disk. A retry that chooses to overwrite
 	// must send this as expectedVersion, or it will conflict again.
 	Version string `json:"version"`
+	// BackupPath is set when a pre-save .bak snapshot was written on the remote host.
+	BackupPath string `json:"backupPath,omitempty"`
 }
 
 type LogFile struct {
@@ -561,4 +598,63 @@ type ContainerInfo struct {
 	Status  string   `json:"status"`
 	Ports   string   `json:"ports"`
 	Created int64    `json:"created"`
+}
+
+// LocalShellOption describes an allowlisted local shell discovered on this host.
+type LocalShellOption struct {
+	ID      string   `json:"id"`
+	Label   string   `json:"label"`
+	Command string   `json:"command"`
+	Args    []string `json:"args,omitempty"`
+	Kind    string   `json:"kind"` // powershell | cmd | bash | wsl | shell
+}
+
+// LocalPublicKey describes a public key found in ~/.ssh/*.pub.
+type LocalPublicKey struct {
+	Name        string `json:"name"`
+	Path        string `json:"path"`
+	KeyType     string `json:"keyType"`
+	Fingerprint string `json:"fingerprint"`
+	Comment     string `json:"comment,omitempty"`
+}
+
+// ChangeAuditEntry records a GUI/AI/CLI/MCP mutation for the audit timeline.
+type ChangeAuditEntry struct {
+	ID           string    `json:"id"`
+	Timestamp    time.Time `json:"timestamp"`
+	Source       string    `json:"source"`
+	Operation    string    `json:"operation"`
+	Target       string    `json:"target"`
+	SessionID    string    `json:"sessionId,omitempty"`
+	HostLabel    string    `json:"hostLabel,omitempty"`
+	Outcome      string    `json:"outcome"`
+	Verification string    `json:"verification,omitempty"`
+	DurationMs   int64     `json:"durationMs,omitempty"`
+	Detail       string    `json:"detail,omitempty"`
+	BackupPath   string    `json:"backupPath,omitempty"`
+}
+
+// OnePasswordVault describes a vault accessible to the local 1Password CLI.
+type OnePasswordVault struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+}
+
+// OnePasswordStatus summarizes availability and sign-in state of the local op CLI.
+type OnePasswordStatus struct {
+	Available bool               `json:"available"`
+	Version   string             `json:"version,omitempty"`
+	SignedIn  bool               `json:"signedIn"`
+	Account   string             `json:"account,omitempty"`
+	Vaults    []OnePasswordVault `json:"vaults,omitempty"`
+	Error     string             `json:"error,omitempty"`
+}
+
+// OnePasswordBackupItem describes an encrypted gxShell backup document stored in 1Password.
+type OnePasswordBackupItem struct {
+	ID        string `json:"id"`
+	Title     string `json:"title"`
+	VaultID   string `json:"vaultId"`
+	VaultName string `json:"vaultName"`
+	UpdatedAt string `json:"updatedAt,omitempty"`
 }

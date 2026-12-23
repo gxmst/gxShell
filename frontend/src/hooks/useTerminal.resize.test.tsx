@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { types } from "../../wailsjs/go/models";
 import { useTerminal } from "./useTerminal";
 
-const mocks = vi.hoisted(() => ({ fit: vi.fn(), resize: vi.fn().mockResolvedValue(undefined) }));
+const mocks = vi.hoisted(() => ({ fit: vi.fn(), consumed: vi.fn(), resize: vi.fn().mockResolvedValue(undefined) }));
 vi.mock("../../wailsjs/go/app/App", () => ({ ResizeTerminal: mocks.resize, WriteToTerminal: vi.fn(), LogCommand: vi.fn() }));
 vi.mock("@xterm/xterm", () => ({ Terminal: class {
   options: Record<string, unknown>;
@@ -17,6 +17,7 @@ vi.mock("@xterm/xterm", () => ({ Terminal: class {
   loadAddon(addon: { activate?: (term: unknown) => void }) { addon.activate?.(this); }
   open(host: HTMLElement) { host.append(this.element); }
   screen = "";
+  reset() { this.screen = ""; }
   write(data: string, callback?: () => void) { setTimeout(() => { this.screen += data; callback?.(); }, 0); }
   resize(cols: number, rows: number) { this.cols = cols; this.rows = rows; }
   onScroll() {}
@@ -64,7 +65,7 @@ function host(width = 800) {
 function mount() {
   const settings = new types.AppSettings({ themeName: "Dark", highlightLevel: "off", terminal: { fontFamily: "monospace", fontSize: 14 } });
   const hook = renderHook(({ active }) => {
-    const terminal = useTerminal("a", active, settings, vi.fn());
+    const terminal = useTerminal("a", active, settings, vi.fn(), { onOutputConsumed: mocks.consumed });
     return { ...terminal, dimensions: terminal.getDimensions("a") };
   }, { initialProps: { active: false } });
   const element = host();
@@ -75,6 +76,7 @@ function mount() {
 beforeEach(() => {
   vi.useFakeTimers();
   mocks.fit.mockClear();
+  mocks.consumed.mockClear();
   mocks.resize.mockClear();
   Observer.instances = [];
   vi.stubGlobal("ResizeObserver", Observer);
@@ -84,6 +86,40 @@ beforeEach(() => {
 afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); vi.restoreAllMocks(); });
 
 describe("terminal host resize lifecycle", () => {
+  it("acknowledges only parsed output and deduplicates coalesced UTF-8 replay", async () => {
+    const { result } = mount();
+    result.current.writeOutput("a", "中", 1, 3);
+    expect(mocks.consumed).not.toHaveBeenCalled();
+    await act(() => vi.advanceTimersByTimeAsync(25));
+    expect(mocks.consumed).toHaveBeenLastCalledWith("a", 3);
+    result.current.writeOutput("a", "中文🙂", 2, 10);
+    result.current.writeOutput("a", "中文🙂", 3, 10);
+    await act(() => vi.advanceTimersByTimeAsync(25));
+    const snapshots: Array<{ screen: string; outputOffset?: number }> = [];
+    const off = result.current.mirrorTerminal("a", snapshot => snapshots.push(snapshot), vi.fn());
+    await act(() => vi.advanceTimersByTimeAsync(5));
+    expect(snapshots).toEqual([expect.objectContaining({ screen: "中文🙂", outputOffset: 10 })]);
+    expect(mocks.consumed).toHaveBeenLastCalledWith("a", 10);
+    off?.();
+  });
+
+  it("consumes a restored snapshot before releasing credit and suppresses its replay", async () => {
+    const { result } = mount();
+    const ready = vi.fn();
+    result.current.restoreScreen("a", { cols: 80, rows: 24, screen: "screen", outputOffset: 30 }, ready);
+    expect(ready).not.toHaveBeenCalled();
+    expect(mocks.consumed).not.toHaveBeenCalled();
+    await act(() => vi.advanceTimersByTimeAsync(5));
+    expect(ready).toHaveBeenCalledOnce();
+    expect(mocks.consumed).toHaveBeenLastCalledWith("a", 30);
+    result.current.writeOutput("a", "duplicate", 1, 30);
+    const snapshots: string[] = [];
+    const off = result.current.mirrorTerminal("a", snapshot => snapshots.push(snapshot.screen), vi.fn());
+    await act(() => vi.advanceTimersByTimeAsync(5));
+    expect(snapshots).toEqual(["screen"]);
+    off?.();
+  });
+
   it("hands off the parsed screen before output queued during native window creation", async () => {
     const { result } = mount();
     const messages: string[] = [];

@@ -1,6 +1,90 @@
 package scheduler
 
-import "testing"
+import (
+	"context"
+	"fmt"
+	"os/exec"
+	"strings"
+	"testing"
+	"time"
+
+	sshmanager "gxShell/backend/ssh"
+)
+
+type cronTestSSH struct {
+	read       sshmanager.CommandExecutionResult
+	cmd, input string
+}
+
+func (s *cronTestSSH) ExecuteCommandResult(_ context.Context, _, _ string, _ time.Duration, _ int64) (sshmanager.CommandExecutionResult, error) {
+	return s.read, nil
+}
+
+func (s *cronTestSSH) Exec(_, _ string, _ time.Duration) (string, error) {
+	return "", fmt.Errorf("unexpected plain exec")
+}
+
+func (s *cronTestSSH) ExecWithInput(_, cmd, input string, _ time.Duration) (string, error) {
+	s.cmd, s.input = cmd, input
+	return "", nil
+}
+
+func TestCreateCronRequiresCompleteRead(t *testing.T) {
+	for _, result := range []sshmanager.CommandExecutionResult{
+		{RemoteExitObserved: true, ExitCode: 1, Stderr: "permission denied"},
+		{RemoteExitObserved: true, ExitCode: 1, Stderr: "no crontab for ops\nread error"},
+		{RemoteExitObserved: true, Stdout: "partial", Truncated: true},
+		{TimedOut: true}, {},
+	} {
+		ssh := &cronTestSSH{read: result}
+		err := NewManager(ssh, nil).Save("id", "", "@daily", "uptime", true)
+		if err == nil || ssh.cmd != "" {
+			t.Fatalf("unexpected write for %+v: %v", result, err)
+		}
+	}
+	ssh := &cronTestSSH{read: sshmanager.CommandExecutionResult{RemoteExitObserved: true, ExitCode: 1, Stderr: "no crontab for ops\n"}}
+	if err := NewManager(ssh, nil).Save("id", "", "@daily", "uptime", true); err != nil {
+		t.Fatal(err)
+	}
+	if ssh.input != "@daily uptime\n" || strings.Contains(ssh.cmd, "uptime") {
+		t.Fatal("expected complete table on stdin")
+	}
+}
+
+func TestCronInstallRejectsIncompleteInput(t *testing.T) {
+	shell, err := exec.LookPath("sh")
+	if err != nil {
+		t.Skip("requires a POSIX shell")
+	}
+	ssh := &cronTestSSH{read: sshmanager.CommandExecutionResult{RemoteExitObserved: true, Stdout: "# previous\n@daily date\n"}}
+	if err := NewManager(ssh, nil).Save("id", "", "@daily", "echo 温度", true); err != nil {
+		t.Fatal(err)
+	}
+	for _, input := range []string{"", "# previous\n", ssh.input} {
+		cmd := exec.Command(shell, "-c", "crontab() { echo installed; cat; }\n"+ssh.cmd)
+		cmd.Stdin = strings.NewReader(input)
+		output, err := cmd.Output()
+		if input == ssh.input {
+			if err != nil || string(output) != "installed\n# previous\n@daily date\n\n@daily echo 温度\n" {
+				t.Fatalf("install: %v %q", err, output)
+			}
+		} else if err == nil || len(output) != 0 {
+			t.Fatalf("installed partial input: %v %q", err, output)
+		}
+	}
+}
+
+func TestDeleteLastCronInstallsEmptyTable(t *testing.T) {
+	ssh := &cronTestSSH{read: sshmanager.CommandExecutionResult{RemoteExitObserved: true, Stdout: "@daily date\n"}}
+	manager := NewManager(ssh, nil)
+	jobs, err := manager.List("session")
+	if err != nil || len(jobs) != 1 {
+		t.Fatalf("list: %v %v", jobs, err)
+	}
+	if err := manager.Delete("session", jobs[0].ID); err != nil || ssh.cmd == "" || ssh.input != "" {
+		t.Fatalf("delete: %v %q", err, ssh.input)
+	}
+}
 
 func TestParseCronJobsPreservesEnabledStateAndCommands(t *testing.T) {
 	lines := []string{

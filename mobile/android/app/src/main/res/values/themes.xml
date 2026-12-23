@@ -1,0 +1,7 @@
+<resources>
+    <style name="Theme.GxShellMobile" parent="Theme.AppCompat.DayNight.NoActionBar">
+        <item name="android:windowBackground">#101114</item>
+        <item name="android:statusBarColor">#101114</item>
+        <item name="android:navigationBarColor">#101114</item>
+    </style>
+</resources>
