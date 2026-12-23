@@ -10,10 +10,14 @@ from the version section in this file.
 ### English
 
 - Make crowded tab bars easier to read with evenly sized visible tabs and a `+N` count for hidden tabs. Keep every tab searchable in the full picker and preserve pinned-tab access and keyboard navigation as the window changes size.
+- Show queued input separately from confirmed command results for batch sends and broadcast input.
+- Update the Go toolchain to 1.26.12 and golang.org/x/net to v0.64.0. Fix Android SDK setup and the dual-architecture mobile build.
 
 ### 中文
 
 - 等宽显示当前可见的标签，并用 `+N` 标明收起数量，提升标签较多时的可读性。完整列表仍可搜索全部标签；窗口缩放时保留固定标签入口和键盘导航。
+- 批量发送和广播输入单独显示“已入队”，区分输入排队与远端命令的执行结果。
+- 将 Go 工具链更新到 1.26.12、golang.org/x/net 更新到 v0.64.0，修复 Android SDK 安装和双架构构建。
 
 ## [1.8.5] - 2026-12-23
 

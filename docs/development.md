@@ -2,7 +2,7 @@
 
 ## Prerequisites
 
-- Go 1.26.11+ (pinned by the `go` directive in `go.mod`; a newer toolchain is downloaded automatically)
+- Go 1.26.12+ (pinned by the `go` directive in `go.mod`; a newer toolchain is downloaded automatically)
 - Node.js 20.19+ (or 22.13+) and npm
 - Wails CLI v3.1.0 (install with `go install github.com/wailsapp/wails/v3/cmd/wails3@v3.1.0`)
 - Microsoft WebView2 Runtime for desktop execution
