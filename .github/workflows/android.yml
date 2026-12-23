@@ -46,7 +46,7 @@ jobs:
           java-version: 17
 
       - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
+        uses: android-actions/setup-android@v4
 
       - name: Install Android NDK and API 35 platform
         run: |
@@ -66,7 +66,7 @@ jobs:
           go get golang.org/x/mobile/bind@latest
           gomobile init
           mkdir -p mobile/android/app/libs
-          gomobile bind -v -mod=mod -target=android/arm64,android/amd64 -androidapi 26 -ldflags="-s -w" \
+          gomobile bind -v -target=android/arm64,android/amd64 -androidapi 26 -ldflags="-s -w" \
             -o mobile/android/app/libs/gxshellcore.aar ./mobile/bridge
 
       - name: Set up Gradle
