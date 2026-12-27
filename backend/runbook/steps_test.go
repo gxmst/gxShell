@@ -75,9 +75,14 @@ func TestNamedStepsDoNotFollowReassignedRoot(t *testing.T) {
 	}
 	hit := report.Matches[1]
 	source := Source{hit.RootID, hit.RelPath, hit.Revision}
+	// Windows runners may spell TEMP differently from the resolved directory.
+	wantPath, err := filepath.EvalSymlinks(filepath.Join(b, "ops.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
 	doc, err := ReadDocument([]string{a, b}, source, 1)
-	if err != nil || doc.Excerpt.Path != filepath.Join(b, "ops.md") || len(doc.Steps) != 1 {
-		t.Fatal("reordering the same roots must preserve the original file", doc, err)
+	if err != nil || doc.Excerpt.Path != wantPath || len(doc.Steps) != 1 {
+		t.Fatalf("reordered roots: want %q with one step, got %+v, err %v", wantPath, doc, err)
 	}
 	if _, err := ReadDocument([]string{a, c}, source, 1); !errors.Is(err, ErrChanged) {
 		t.Fatal("reassigned root accepted", err)
