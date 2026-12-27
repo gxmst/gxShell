@@ -2,12 +2,14 @@ package app
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
 	"gxShell/backend/config"
 	"gxShell/backend/monitor"
 	"gxShell/backend/secrets"
+	sshmanager "gxShell/backend/ssh"
 	"gxShell/backend/types"
 )
 
@@ -21,6 +23,119 @@ func newProfileTestApp(t *testing.T) *App {
 	app.store = store
 	app.secrets = secrets.NewStore(store.DataDir())
 	return app
+}
+
+func TestCommandTargetCheckedWhenQueuedEvenBeforeProfileEvent(t *testing.T) {
+	app := newProfileTestApp(t)
+	p, known := inspectionSSHFixture(t)
+	app.ssh = sshmanager.NewManager(known, func(string, any) {}, nil)
+	if err := app.store.SaveProfiles([]types.Profile{p}); err != nil {
+		t.Fatal(err)
+	}
+	info, err := app.ssh.Connect(p, 5, 80, 24)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer app.ssh.Disconnect(info.ID)
+	preview := sshmanager.CurrentCommandTarget(info, []types.Profile{p})
+	checkStale := func(target sshmanager.CommandTarget) {
+		t.Helper()
+		if err := app.SendCommandToTerminalAt(info.ID, "echo test", target); err == nil || err.Error() != "GX_COMMAND_TARGET_CHANGED" {
+			t.Fatalf("stale target accepted: %+v, err=%v", target, err)
+		}
+	}
+	wrongGeneration := preview
+	wrongGeneration.Generation++
+	checkStale(wrongGeneration)
+	p.Color = "red"
+	if _, err := app.UpdateProfile(p); err != nil {
+		t.Fatal(err)
+	}
+	checkStale(preview)
+	preview.Production = true
+	if err := app.SendCommandToTerminalAt(info.ID, "echo test", preview); err != nil {
+		t.Fatal(err)
+	}
+	p.Host, p.Color = "new.test", ""
+	saved, err := app.UpdateProfile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkStale(preview)
+	preview.ProfileEndpointID = saved.EndpointID
+	if err := app.SendCommandToTerminalAt(info.ID, "echo test", preview); err != nil {
+		t.Fatal("lost prior production marker or connection", err)
+	}
+	if _, err := app.Reconnect(info.ID); !errors.Is(err, sshmanager.ErrEndpointChanged) {
+		t.Fatal("reconnected on changed profile", err)
+	}
+	if _, err := app.ssh.Get(info.ID); err != nil {
+		t.Fatal("reconnect discarded original session", err)
+	}
+}
+
+func TestChangedJumpInvalidatesPendingConnectionsAndApprovals(t *testing.T) {
+	app := newProfileTestApp(t)
+	profiles := []types.Profile{
+		{ID: "db", Host: "db.test", ProxyJumpID: "jump", CliEnabled: true, CliAlias: "db", EndpointID: "stale"},
+		{ID: "jump", Host: "jump.test", Port: 22},
+	}
+	if err := app.store.SaveProfiles(profiles); err != nil {
+		t.Fatal(err)
+	}
+	if stored, err := app.store.ListProfiles(); err != nil || stored[0].EndpointID != "" {
+		t.Fatal("stored derived endpoint", err)
+	}
+	selected, err := app.findCliProfile("db")
+	if err != nil || selected.EndpointID == "" {
+		t.Fatal("missing alias endpoint", err)
+	}
+	profiles[1].Port = 2222
+	if err := app.store.SaveProfiles(profiles); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := app.ConnectTerminalAt("db", "", selected.EndpointID, "", "", 80, 24); !errors.Is(err, sshmanager.ErrEndpointChanged) {
+		t.Fatalf("pending connection went to changed route: %v", err)
+	}
+	if _, _, err := app.cliSessionForProfile(t.Context(), "db", selected.EndpointID); !errors.Is(err, sshmanager.ErrEndpointChanged) {
+		t.Fatalf("CLI approval followed changed route: %v", err)
+	}
+}
+
+func TestCliTargetChangesDuringHandshake(t *testing.T) {
+	app := newProfileTestApp(t)
+	profile, known := inspectionSSHFixture(t)
+	profile.CliEnabled, profile.CliAlias = true, "db"
+	if err := app.store.SaveProfiles([]types.Profile{profile}); err != nil {
+		t.Fatal(err)
+	}
+	selected, err := app.findCliProfile("db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var announced types.SessionInfo
+	app.cliSessionEventFn = func(info types.SessionInfo) { announced = info }
+	app.ssh = sshmanager.NewManager(known, func(event string, _ any) {
+		if event == "terminal:connecting" {
+			edited := selected
+			edited.Host = "new.test"
+			if _, err := app.UpdateProfile(edited); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}, nil)
+	defer app.ssh.Shutdown()
+	sessionID, _, err := app.cliSessionForProfile(t.Context(), selected.ID, selected.EndpointID)
+	if !errors.Is(err, sshmanager.ErrEndpointChanged) || sessionID != "" {
+		t.Fatalf("pending request received session %q after edit: %v", sessionID, err)
+	}
+	if announced.ID == "" || announced.EndpointID != selected.EndpointID || announced.State != types.SessionConnected {
+		t.Fatalf("original connection not surfaced to workbench: %+v", announced)
+	}
+	current, err := app.GetProfile(selected.ID)
+	if err != nil || current.Host != "new.test" || !current.LastConnectedAt.IsZero() {
+		t.Fatalf("recorded an unrelated connection against the new target: %v %v", current.LastConnectedAt, err)
+	}
 }
 
 func TestUpdateProfilePreservesStoredSecretsWhenFieldsAreSanitized(t *testing.T) {
@@ -388,7 +503,7 @@ func TestConnectionEditorDetectsConcurrentEditsAndPreservesConnectionActivity(t 
 	if err != nil {
 		t.Fatal(err)
 	}
-	a.touchProfile(draft.ID)
+	a.touchProfile(draft.ID, draft.EndpointID)
 	draft.Group = "edited"
 	saved, err := a.SaveConnectionProfile(ctx, draft)
 	if err != nil || saved.LastConnectedAt.IsZero() {

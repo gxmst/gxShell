@@ -1,5 +1,5 @@
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
-import { CloseConnectionWindow, GetWindowApproval, OpenRemoteDocumentWindow, RegisterConnectionWindow, ResolveCliApproval } from "../../../wailsjs/go/app/App";
+import { CloseConnectionWindow, GetWindowApproval, OpenRemoteDocumentWindow, RegisterConnectionWindow, ResolveCliApproval, ResolveRemoteDocumentSession } from "../../../wailsjs/go/app/App";
 import { EventsOn } from "../../../wailsjs/runtime/runtime";
 import type { CliApprovalPanelRequest } from "../../types";
 import { t } from "../../i18n";
@@ -31,6 +31,31 @@ type RemoteDocument = { sessionId: string; path: string; profileId: string };
 
 function DocumentWindow({ doc, lang, notify, onReady }: { doc: RemoteDocument; lang: string; notify: (message: string) => void; onReady: () => void }) {
   const draft = useRef<{ save: () => Promise<boolean> } | null>(null);
+  const [sessionId, setSessionId] = useState(doc.sessionId);
+  const sessionRevision = useRef(0);
+  const resolveSession = useCallback(async (publish = true) => {
+    // A background refresh can supersede the displayed session, but every
+    // caller still gets its own backend-verified result for this window.
+    const revision = publish ? ++sessionRevision.current : 0;
+    const id = await ResolveRemoteDocumentSession(doc.path);
+    if (publish && id && revision === sessionRevision.current) setSessionId(id);
+    return id;
+  }, [doc.path]);
+
+  useEffect(() => {
+    let live = true;
+    const refresh = () => {
+      void resolveSession().catch(error => { if (live) notify(String(error)); });
+    };
+    // The window may still be booting when the replacement connects. Check
+    // once after subscribing, and again immediately before every save.
+    const off = EventsOn("terminal:connected", (info: { profileId: string }) => {
+      if (info.profileId === doc.profileId) refresh();
+    });
+    refresh();
+    return () => { live = false; off(); };
+  }, [doc.profileId, notify, resolveSession]);
+
   const [confirmClose, setConfirmClose] = useState(false);
   const close = useCallback(() => { void CloseConnectionWindow().catch(err => notify(String(err))); }, [notify]);
   const requestClose = useCallback(() => {
@@ -53,7 +78,8 @@ function DocumentWindow({ doc, lang, notify, onReady }: { doc: RemoteDocument; l
   return <>
     <div className="native-document-content" ref={element => { if (element) element.inert = confirmClose; }}>
       <Suspense fallback={<div className="empty compact">{t(lang, "loading")}</div>}>
-        <MarkdownViewer source="remote" sessionId={doc.sessionId} remotePath={doc.path} active visible locale={lang}
+        <MarkdownViewer source="remote" sessionId={sessionId} remotePath={doc.path} active visible locale={lang}
+          resolveRemoteSession={resolveSession}
           readingIdentity={JSON.stringify(["remote", doc.profileId || doc.sessionId, doc.path])}
           onDirtyChange={(dirty, save) => { draft.current = dirty ? { save } : null; }}
           onNotify={notify} onClose={requestClose} onOpenMarkdownFile={target => {

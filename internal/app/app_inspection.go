@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -9,7 +10,6 @@ import (
 
 	"gxShell/backend/i18n"
 	"gxShell/backend/logger"
-	"gxShell/backend/types"
 	"gxShell/backend/workflow"
 
 	runtime "gxShell/internal/desktop"
@@ -82,8 +82,11 @@ func (a *App) ExecuteAiInspectionPlan(id, planID string) (workflow.Run, error) {
 	if err != nil || p.Command != selected.Command {
 		return run, fmt.Errorf("action plan changed")
 	}
-	info, err := a.ssh.Get(run.SessionID)
-	if err != nil || info.State != types.SessionConnected || info.ProfileID != run.ProfileID {
+	info, err := a.inspectionTarget(run.SessionID)
+	if err != nil {
+		return run, err
+	}
+	if !info.matchesRun(run) {
 		return run, fmt.Errorf("%s", i18n.Text(a.uiLanguage(), "原 SSH 连接已失效，请先重新诊断。", "The original SSH session is unavailable; run a fresh diagnosis."))
 	}
 	cfg := a.ai.GetConfig()
@@ -91,7 +94,7 @@ func (a *App) ExecuteAiInspectionPlan(id, planID string) (workflow.Run, error) {
 		return run, fmt.Errorf("configure an AI model for verification")
 	}
 	l := workflow.NormalizeLanguage(a.uiLanguage())
-	message := fmt.Sprintf(i18n.Text(l, "主机：%s\n操作：%s\n\n命令：\n%s\n\n影响：%s\n\n执行结果将保存在报告中，随后重新诊断，并发送采集结果给模型 %s。是否执行？", "Host: %s\nAction: %s\n\nCommand:\n%s\n\nImpact: %s\n\nThe result is recorded, followed by a new diagnosis whose evidence is sent to model %s. Execute?"), run.Target, p.Title, p.Command, p.Impact, cfg.Model)
+	message := fmt.Sprintf(i18n.Text(l, "主机：%s\n操作：%s\n\n命令：\n%s\n\n影响：%s\n\n执行结果将保存在报告中，随后重新诊断，并发送采集结果给模型 %s。是否执行？", "Host: %s\nAction: %s\n\nCommand:\n%s\n\nImpact: %s\n\nThe result is recorded, followed by a new diagnosis whose evidence is sent to model %s. Execute?"), info.label(), p.Title, p.Command, p.Impact, cfg.Model)
 	message += i18n.Text(l, "\n\n若已保存主机档案，复查也会将用途、运行预期和背景说明发送给模型，并记录使用的档案版本。", "\n\nIf host background is saved, verification also sends its purpose, operational expectations and notes to the model and records the background version used.")
 	// Changes are confirmed every time; only read-only diagnoses are remembered.
 	tier := "T2"
@@ -99,18 +102,14 @@ func (a *App) ExecuteAiInspectionPlan(id, planID string) (workflow.Run, error) {
 		tier = "T3"
 	}
 	approved := a.confirmInspection(i18n.Text(l, "确认执行计划", "Confirm action plan"), message, cliApprovalPanelRequest{
-		Source: "ai", Server: run.Target, Summary: p.Title, Critical: tier == "T3",
+		Source: "ai", Server: info.label(), Summary: p.Title, Critical: tier == "T3",
 		Items: []cliApprovalItem{{ID: "plan", Kind: "command", Text: p.Command, RiskTier: tier, RiskLabel: p.Title,
 			RiskLines: []string{p.Impact, fmt.Sprintf(i18n.Text(l, "执行后用模型 %s 重新诊断。", "A fresh diagnosis follows with model %s."), cfg.Model)}}},
 	})
 	if !approved {
 		return run, nil
 	}
-	current, err := a.ssh.Get(run.SessionID)
-	if err != nil || current.Generation != info.Generation || current.ProfileID != info.ProfileID || current.State != types.SessionConnected {
-		return run, fmt.Errorf("SSH target changed")
-	}
-	p, actionCtx, err := a.inspections.BeginPlan(ctx, id, planID)
+	p, actionCtx, err := a.beginInspectionPlan(ctx, info, id, planID)
 	if err != nil {
 		return run, err
 	}
@@ -144,21 +143,17 @@ func (a *App) ExecuteAiInspectionPlan(id, planID string) (workflow.Run, error) {
 		return updated, finishErr
 	}
 	// Never retry the modifying command. Verification is a separate read-only run.
-	current, err = a.ssh.Get(run.SessionID)
-	if err != nil || current.State != types.SessionConnected || current.Generation != info.Generation || current.ProfileID != info.ProfileID {
-		message := i18n.Text(l, "操作结果已保存，原 SSH 连接已失效，复查未启动。请重新连接并诊断。", "Action result saved; the original SSH session is unavailable, so verification did not start. Reconnect and run a fresh diagnosis.")
+	a.profilesMu.Lock()
+	defer a.profilesMu.Unlock()
+	if err := a.recheckInspectionTarget(info); err != nil {
+		message := i18n.Text(l, "操作结果已保存，复查未启动。", "Action result saved. Verification did not start. ") + err.Error()
 		saved, saveErr := a.inspections.RecordVerificationError(id, planID, message)
 		if saveErr != nil {
 			return updated, fmt.Errorf("%s: %w", message, saveErr)
 		}
 		return saved, fmt.Errorf("%s", message)
 	}
-	var verification workflow.Run
-	if run.Workflow == "service_diagnosis" {
-		verification, err = a.inspections.StartDiagnosis(ctx, run.SessionID, run.ProfileID, run.Target, l, cfg, run.Service, run.Port)
-	} else {
-		verification, err = a.inspections.StartDiskDiagnosis(ctx, run.SessionID, run.ProfileID, run.Target, l, cfg)
-	}
+	verification, err := a.inspections.StartForTarget(ctx, info.workflowTarget(), l, cfg, run.Workflow, run.Service, run.Port)
 	if err != nil {
 		message := fmt.Sprintf("%s: %v", i18n.Text(l, "操作结果已保存，复查未启动", "Action result saved; verification could not start"), err)
 		saved, saveErr := a.inspections.RecordVerificationError(id, planID, message)
@@ -170,15 +165,24 @@ func (a *App) ExecuteAiInspectionPlan(id, planID string) (workflow.Run, error) {
 	return a.inspections.LinkVerification(id, planID, verification.ID)
 }
 
+func (a *App) beginInspectionPlan(ctx context.Context, target inspectionTarget, id, planID string) (workflow.ActionPlan, context.Context, error) {
+	a.profilesMu.Lock()
+	defer a.profilesMu.Unlock()
+	if err := a.recheckInspectionTarget(target); err != nil {
+		return workflow.ActionPlan{}, nil, err
+	}
+	return a.inspections.BeginPlan(ctx, id, planID)
+}
+
 func (a *App) startAiInspection(sessionID, kind, service string, port int) (workflow.Run, error) {
 	language := workflow.NormalizeLanguage(a.uiLanguage())
 	messageError := func(zh, en string) error { return fmt.Errorf("%s", i18n.Text(language, zh, en)) }
-	if a.inspections == nil || a.ssh == nil {
+	if a.inspections == nil || a.ssh == nil || a.ai == nil {
 		return workflow.Run{}, messageError("巡检服务暂不可用。", "Inspection service unavailable.")
 	}
-	info, err := a.ssh.Get(sessionID)
-	if err != nil || info.State != types.SessionConnected {
-		return workflow.Run{}, messageError("请先连接 SSH 服务器。", "Connect an SSH server before starting inspection.")
+	info, err := a.inspectionTarget(sessionID)
+	if err != nil {
+		return workflow.Run{}, err
 	}
 	cfg := a.ai.GetConfig()
 	if cfg.Model == "" {
@@ -190,18 +194,18 @@ func (a *App) startAiInspection(sessionID, kind, service string, port int) (work
 	}
 	zh := language == "zh-CN"
 	title := "Start host inspection"
-	message := fmt.Sprintf("Inspect %s?\n\nRead system, load, disk, memory, service, listening-port and container status. The selected AI model (%s) may request up to three rounds of predefined read-only service queries. Collected output is sent to that model and saved in local inspection history.\n\nNo configuration changes, restarts, installations or privilege escalation are available in this workflow.", info.Name, cfg.Model)
+	message := fmt.Sprintf("Inspect %s?\n\nRead system, load, disk, memory, service, listening-port and container status. The selected AI model (%s) may request up to three rounds of predefined read-only service queries. Collected output is sent to that model and saved in local inspection history.\n\nNo configuration changes, restarts, installations or privilege escalation are available in this workflow.", info.label(), cfg.Model)
 	if zh {
 		title = "开始主机巡检"
-		message = fmt.Sprintf("巡检 %s？\n\n读取系统、负载、磁盘、内存、服务、监听端口和容器状态。所选 AI 模型（%s）最多可进行三轮预定义的服务补查。采集内容将发送给该模型，并保存在本机巡检历史中。\n\n此工作流只提供查询，不提供配置修改、重启、安装或提权操作。", info.Name, cfg.Model)
+		message = fmt.Sprintf("巡检 %s？\n\n读取系统、负载、磁盘、内存、服务、监听端口和容器状态。所选 AI 模型（%s）最多可进行三轮预定义的服务补查。采集内容将发送给该模型，并保存在本机巡检历史中。\n\n此工作流只提供查询，不提供配置修改、重启、安装或提权操作。", info.label(), cfg.Model)
 	}
 	if kind == "service_diagnosis" {
 		title = i18n.Text(language, "开始服务连通性诊断", "Start service connectivity diagnosis")
-		message = fmt.Sprintf(i18n.Text(language, "诊断 %s 上的 %s（TCP %d）？\n\n读取系统、服务状态、监听端口和近期日志，并从服务器本机测试 127.0.0.1:%d 的 TCP 连通性。本机连接成功不代表外网可访问。\n\n采集内容将发送给模型 %s，并保存至本机历史。最多三轮预定义补查，不提供修改或提权操作。", "Diagnose %s on %s (TCP %d)?\n\nRead system details, service status, listeners and recent logs, and test TCP connectivity to 127.0.0.1:%d from the server. Local connectivity does not prove public reachability.\n\nEvidence is sent to model %s and saved locally. At most three predefined follow-up rounds; no changes or privilege escalation."), info.Name, service, port, port, cfg.Model)
+		message = fmt.Sprintf(i18n.Text(language, "诊断 %s 上的 %s（TCP %d）？\n\n读取系统、服务状态、监听端口和近期日志，并从服务器本机测试 127.0.0.1:%d 的 TCP 连通性。本机连接成功不代表外网可访问。\n\n采集内容将发送给模型 %s，并保存至本机历史。最多三轮预定义补查，不提供修改或提权操作。", "Diagnose %s on %s (TCP %d)?\n\nRead system details, service status, listeners and recent logs, and test TCP connectivity to 127.0.0.1:%d from the server. Local connectivity does not prove public reachability.\n\nEvidence is sent to model %s and saved locally. At most three predefined follow-up rounds; no changes or privilege escalation."), info.label(), service, port, port, cfg.Model)
 	}
 	if kind == "disk_diagnosis" {
 		title = i18n.Text(language, "开始磁盘空间诊断", "Start disk space diagnosis")
-		message = fmt.Sprintf(i18n.Text(language, "诊断 %s 的磁盘空间？\n\n读取分区、inode、目录、系统日志和容器存储占用。目录扫描仅覆盖预定义路径，限时 12 秒并降低优先级；不清理文件、不提权。\n\n采集内容将发送给模型 %s 并保存在本机。最多三轮补查。", "Diagnose disk space on %s?\n\nRead partitions, inodes, fixed directory scopes, system journals and container storage. Directory scans stop after 12 seconds and use lower priority. No cleanup or elevation.\n\nEvidence is sent to model %s and saved locally. At most three follow-up rounds."), info.Name, cfg.Model)
+		message = fmt.Sprintf(i18n.Text(language, "诊断 %s 的磁盘空间？\n\n读取分区、inode、目录、系统日志和容器存储占用。目录扫描仅覆盖预定义路径，限时 12 秒并降低优先级；不清理文件、不提权。\n\n采集内容将发送给模型 %s 并保存在本机。最多三轮补查。", "Diagnose disk space on %s?\n\nRead partitions, inodes, fixed directory scopes, system journals and container storage. Directory scans stop after 12 seconds and use lower priority. No cleanup or elevation.\n\nEvidence is sent to model %s and saved locally. At most three follow-up rounds."), info.label(), cfg.Model)
 	}
 	message += i18n.Text(language, "\n\n若已保存主机档案，用途、运行预期和背景说明会一并发送给模型，并在报告中记录使用的档案版本。", "\n\nIf host background is saved, its purpose, operational expectations and notes are also sent to the model. The report records the background version used.")
 	workflowKind := kind
@@ -210,7 +214,7 @@ func (a *App) startAiInspection(sessionID, kind, service string, port int) (work
 	}
 	// Read-only workflows are confirmed once per server, model and host
 	// background revision for this app run; changing any of them asks again.
-	consent := a.inspectionConsentKey(info.ProfileID, workflowKind, cfg)
+	consent := info.inspectionConsentKey(workflowKind, cfg)
 	if !a.inspectionConsented(consent) {
 		scope := i18n.Text(language, "只读查询：系统、负载、磁盘、内存、服务、监听端口、容器", "Read-only queries: system, load, disk, memory, services, listening ports, containers")
 		if kind == "service_diagnosis" {
@@ -220,27 +224,28 @@ func (a *App) startAiInspection(sessionID, kind, service string, port int) (work
 		}
 		// The read-only group starts collapsed, so the remembered-consent note
 		// goes in the always-visible summary rather than on the item.
-		summary := message + i18n.Text(language, "\n\n允许后，本次运行期间同一服务器、模型和主机档案版本的只读诊断不再询问。", "\n\nOnce allowed, read-only diagnoses with the same server, model and host background are not asked again while the app runs.")
-		approved := a.confirmInspection(title, message, cliApprovalPanelRequest{Source: "ai", Server: info.Name, Summary: summary, Items: []cliApprovalItem{{
+		if consent != "" {
+			message += i18n.Text(language, "\n\n允许后，本次运行期间同一服务器、模型和主机档案版本的只读诊断不再询问。", "\n\nOnce allowed, read-only diagnoses with the same server, model and host background are not asked again while the app runs.")
+		}
+		approved := a.confirmInspection(title, message, cliApprovalPanelRequest{Source: "ai", Server: info.label(), Summary: message, Items: []cliApprovalItem{{
 			ID: "inspection", Kind: "inspection", Text: scope, RiskTier: "T0",
 		}}})
 		if !approved {
 			return workflow.Run{}, messageError("已取消开始巡检。", "Inspection cancelled before execution.")
 		}
+	}
+	// Keep edits out between rechecking consent and taking the workflow's
+	// background snapshot. Never hold this lock while waiting for approval.
+	a.profilesMu.Lock()
+	defer a.profilesMu.Unlock()
+	if err := a.recheckInspectionTarget(info); err != nil {
+		return workflow.Run{}, err
+	}
+	run, err := a.inspections.StartForTarget(ctx, info.workflowTarget(), language, cfg, workflowKind, service, port)
+	if err == nil {
 		a.rememberInspectionConsent(consent)
 	}
-	// Recheck after the confirmation dialog; never move to a replacement target.
-	current, err := a.ssh.Get(sessionID)
-	if err != nil || current.State != types.SessionConnected || current.ProfileID != info.ProfileID || current.Generation != info.Generation {
-		return workflow.Run{}, messageError("SSH 连接已变化，请重新开始。", "SSH target changed; start a new inspection.")
-	}
-	if kind == "service_diagnosis" {
-		return a.inspections.StartDiagnosis(ctx, sessionID, info.ProfileID, info.Name, language, cfg, service, port)
-	}
-	if kind == "disk_diagnosis" {
-		return a.inspections.StartDiskDiagnosis(ctx, sessionID, info.ProfileID, info.Name, language, cfg)
-	}
-	return a.inspections.Start(ctx, sessionID, info.ProfileID, info.Name, language, cfg)
+	return run, err
 }
 
 func (a *App) ExportAiInspection(id string) (string, error) {
@@ -291,7 +296,11 @@ func (a *App) CancelAiInspection(id string) bool {
 }
 
 func (a *App) redactInspection(profileID, text string) string {
-	text = a.protectCredentialTexts(text)[0]
+	return a.redactProfileText(profileID, a.protectCredentialTexts(text)[0])
+}
+
+// Local previews need masking without the AI pipeline's vault capture.
+func (a *App) redactProfileText(profileID, text string) string {
 	values := map[string]string{}
 	if a.secrets != nil {
 		if named, err := a.secrets.NamedValues(profileID); err == nil {
@@ -334,7 +343,11 @@ func (a *App) executeInspectionQuery(parent context.Context, sessionID string, q
 	// Send only backend-owned scripts through stdin; model strings are limited
 	// to service identifiers validated by workflow.Command.
 	script := "PATH=/usr/sbin:/usr/bin:/sbin:/bin\nexport PATH\nLC_ALL=C\nexport LC_ALL\n" + command + "\n"
-	activityID := a.beginTerminalAutomation(sessionID, "ai", "host_inspection", command)
+	event := terminalAutomationEvent{
+		terminalAutomationBatch: terminalAutomationBatch{BatchID: workflow.QueryGroupID(ctx)},
+		SessionID:               sessionID, Source: "ai", Tool: "host_inspection", Command: command,
+	}
+	event.ActivityID = a.beginTerminalAutomationDetails(event)
 	info, _ := a.ssh.Get(sessionID)
 	result, execErr := a.ssh.ExecuteCommandResultStream(ctx, sessionID, "sh -s", &script, 20*time.Second, 8192, nil)
 	output := a.redactInspection(info.ProfileID, result.DisplayOutput())
@@ -356,6 +369,13 @@ func (a *App) executeInspectionQuery(parent context.Context, sessionID string, q
 			evidence.Output = "(no output)"
 		}
 	}
-	a.finishTerminalAutomation(sessionID, activityID, "ai", "host_inspection", output, evidence.Error, result)
+	event.Output, event.Error = output, evidence.Error
+	if evidence.RemoteState == "not_started" && errors.Is(execErr, context.Canceled) {
+		event.Phase = "cancelled"
+	} else if evidence.RemoteState == "unknown" && ctx.Err() == context.Canceled && !result.TimedOut {
+		// Stopping the local wait cannot establish how the remote command ended.
+		event.Phase = "unverified"
+	}
+	a.finishTerminalAutomationDetails(event, result)
 	return evidence
 }

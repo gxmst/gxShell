@@ -24,8 +24,8 @@ export type UseToastsResult = {
   unreadActivityCount: number;
   /** Existing `notify(text, tone)` calls remain valid. */
   notify: (input: NotifyInput, tone?: ToastTone, options?: LegacyNotifyOptions) => void;
-  /** Record an item without showing a transient toast unless `toast` is true. */
-  recordActivity: (input: NotifyOptions) => string;
+  /** Supply a stable ID to replace a progress record as the operation evolves. */
+  recordActivity: (input: NotifyOptions, stableId?: string) => string;
   /** Convenience API for a durable record and a toast. */
   notifyActivity: (input: NotifyOptions) => void;
   dismissToast: (id: string) => void;
@@ -114,7 +114,7 @@ export function useToasts(options: UseToastsOptions = {}): UseToastsResult {
     }
   });
   const counter = useRef(0);
-  const timers = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
+  const timers = useRef<Map<string, number>>(new Map());
   const activeKeys = useRef<Map<string, string>>(new Map());
 
   useEffect(() => {
@@ -161,11 +161,11 @@ export function useToasts(options: UseToastsOptions = {}): UseToastsResult {
     setToasts([]);
   }, []);
 
-  const recordActivity = useCallback((input: NotifyOptions): string => {
+  const recordActivity = useCallback((input: NotifyOptions, stableId?: string): string => {
     const tone = input.severity ?? input.tone ?? "info";
     const category = input.category ?? "other";
     const now = Date.now();
-    const generatedId = `a${++counter.current}`;
+    const generatedId = stableId || `a${++counter.current}`;
     const dedupeKey = activityDedupeKey(input, tone);
     let storedId = generatedId;
     // The badge counts what needs handling, not everything that happened. A
@@ -194,6 +194,7 @@ export function useToasts(options: UseToastsOptions = {}): UseToastsResult {
     };
 
     setActivities((items) => {
+      if (stableId) return [activity, ...items.filter(item => item.id !== stableId)].slice(0, maxActivities);
       if (dedupeKey) {
         const index = items.findIndex((item) => activityDedupeKey({ ...item, text: item.text }, item.tone) === dedupeKey);
         if (index >= 0) {

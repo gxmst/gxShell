@@ -2,16 +2,58 @@ package app
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 
 	"gxShell/backend/logger"
 	sshmanager "gxShell/backend/ssh"
 	"gxShell/backend/types"
 )
+
+func TestCliWaitsForPreviousRouteWithoutSharingItsResult(t *testing.T) {
+	app := newProfileTestApp(t)
+	app.ssh = sshmanager.NewManager("", nil, nil)
+	profile := types.Profile{ID: "db", Host: "current.test", CliEnabled: true}
+	if err := app.store.SaveProfiles([]types.Profile{profile}); err != nil {
+		t.Fatal(err)
+	}
+	endpoint := sshmanager.EndpointID(profile, types.Profile{})
+	synctest.Test(t, func(t *testing.T) {
+		old := &cliConnectCall{endpointID: "previous", done: make(chan struct{})}
+		app.cliConnecting[profile.ID] = old
+		wait := func(ctx context.Context) <-chan cliConnectResult {
+			result := make(chan cliConnectResult, 1)
+			go func() {
+				id, reused, err := app.cliSessionForProfile(ctx, profile.ID, endpoint)
+				result <- cliConnectResult{sessionID: id, reused: reused, err: err}
+			}()
+			synctest.Wait()
+			return result
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		abandoned := wait(ctx)
+		pending := wait(t.Context())
+		cancel()
+		if got := <-abandoned; !errors.Is(got.err, context.Canceled) {
+			t.Errorf("cancelled waiter: %+v", got)
+		}
+		// A third caller wins the slot for the current route as the old
+		// handshake ends. Only its result may be shared with our waiter.
+		next := &cliConnectCall{endpointID: endpoint, done: make(chan struct{}), res: cliConnectResult{sessionID: "current"}}
+		app.cliConnecting[profile.ID] = next
+		old.res.err = errors.New("previous route timed out")
+		close(old.done)
+		close(next.done)
+		if got := <-pending; got.err != nil || got.sessionID != "current" {
+			t.Fatalf("new route received stale result: %+v", got)
+		}
+	})
+}
 
 // Cancel immediately after the handler's first successful context check.
 // A coalesced connection then returns successfully, just as when its network
@@ -39,7 +81,7 @@ func TestCliExecDoesNotStartAfterCallerLeavesDuringConnection(t *testing.T) {
 			if err := app.store.SaveProfiles([]types.Profile{profile}); err != nil {
 				t.Fatal(err)
 			}
-			connection := &cliConnectCall{done: make(chan struct{}), res: cliConnectResult{sessionID: "connected"}}
+			connection := &cliConnectCall{done: make(chan struct{}), endpointID: sshmanager.EndpointID(profile, types.Profile{}), res: cliConnectResult{sessionID: "connected"}}
 			close(connection.done)
 			app.cliConnecting = map[string]*cliConnectCall{profile.ID: connection}
 			base, cancel := context.WithCancel(context.Background())

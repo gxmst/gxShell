@@ -60,6 +60,7 @@ credentials away from ordinary profile data and terminal input.
 - CLI access is globally disabled by default and is additionally opt-in per profile.
 - Requests stay on `127.0.0.1` and require a local bearer token.
 - The CLI exposes aliases rather than hostnames, usernames, ports, profile IDs, or jump-host details.
+- CLI session reuse and uploaded-file previews are scoped to the saved profile and SSH route, including its jump host. An active connection to a previous route cannot satisfy a request for the new route.
 - External CLI `exec` requests use behavior-based T0-T3 risk tiers. Inside a
   scoped trust window, T1 scoped, recoverable changes and T2 bounded local operations
   run without a prompt. T2 operations the classifier cannot statically resolve,

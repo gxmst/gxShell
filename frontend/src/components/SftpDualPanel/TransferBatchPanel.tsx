@@ -22,7 +22,7 @@ export function TransferBatchPanel({ batch, lang, canRetry, onPause, onStop, onR
           <button className="mini-btn" disabled={batch.stopped} onClick={onStop}
             title={t(lang, "sftpStopPending")} aria-label={t(lang, "sftpStopPending")}><Square size={13} /></button>
         </> : <>
-          {batch.failures.length > 0 && <button className="sftp-batch-retry" disabled={!canRetry} onClick={onRetry}
+          {batch.failures.some(failure => !failure.requiresReview) && <button className="sftp-batch-retry" disabled={!canRetry} onClick={onRetry}
             title={!canRetry ? t(lang, "sftpBatchRetryLocation") : undefined}>
             <RotateCcw size={13} />{t(lang, "sftpRetryFailed")}
           </button>}
@@ -32,6 +32,10 @@ export function TransferBatchPanel({ batch, lang, canRetry, onPause, onStop, onR
     </div>
     <div className="sftp-batch-path" title={batch.source + " → " + batch.destination}>{batch.source} → {batch.destination}</div>
     {batch.currentName && <div className="sftp-batch-current">{batch.currentName}</div>}
+    {batch.stopped && batch.pendingFiles.length > 0 && <details className="sftp-batch-failures">
+      <summary>{t(lang, "sftpBatchPending", { count: String(batch.pendingFiles.length) })}</summary>
+      <ul>{batch.pendingFiles.map((name, index) => <li key={name + index}><strong>{name}</strong></li>)}</ul>
+    </details>}
     <div className="xfer-center-track" role="progressbar" aria-label={t(lang, "sftpBatchTitle")}
       aria-valuemin={0} aria-valuemax={batch.total} aria-valuenow={batch.completed}>
       <div className="xfer-center-fill" style={{ width: (100 * batch.completed / batch.total) + "%" }} />

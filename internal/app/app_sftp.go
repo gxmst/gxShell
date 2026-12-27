@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"fmt"
+	"os"
 	"path"
 	"path/filepath"
 	"strings"
@@ -27,6 +28,55 @@ func (a *App) ClearTransferHistory(sessionID string) {
 
 func (a *App) ClearTransferHistoryIfCurrent(sessionID, runtimeID string, revisions []uint64) bool {
 	return a.sftp.ClearTransferHistoryIfCurrent(sessionID, runtimeID, revisions)
+}
+
+func (a *App) RetryTransfer(jobID, sessionID string, explicitTarget bool, overwriteVersion string) (sftpmanager.TransferRetryResult, error) {
+	return a.sftp.RetryTransfer(jobID, sessionID, explicitTarget, overwriteVersion)
+}
+
+func (a *App) TransferPlannedFile(sessionID string, plan sftpmanager.PlannedFileTransfer) error {
+	return a.sftp.TransferPlannedFile(sessionID, plan)
+}
+
+type SftpTextDigests struct {
+	Local  string `json:"local"`
+	Remote string `json:"remote"`
+}
+
+// CompareSftpTextFiles returns only the two versions needed by the transfer
+// plan. Browsing a directory never grants the editor access to its files.
+func (a *App) CompareSftpTextFiles(sessionID, localDir, remoteDir, name string, size int64) (SftpTextDigests, error) {
+	if sessionID == "" || localDir == "" || remoteDir == "" || validateSingleRemoteSegment(name) != nil ||
+		!filepath.IsLocal(name) || !isSupportedTextName(name) || size < 0 || size > maxTextFileSize {
+		return SftpTextDigests{}, fmt.Errorf("invalid text file comparison")
+	}
+	root, err := os.OpenRoot(localDir)
+	if err != nil {
+		return SftpTextDigests{}, err
+	}
+	defer root.Close()
+	local, _, err := readRegularDocument(root, name, size)
+	if err != nil {
+		return SftpTextDigests{}, err
+	}
+	if int64(len(local)) != size {
+		return SftpTextDigests{}, fmt.Errorf("local file size changed")
+	}
+	if err := validateTextDocument(local); err != nil {
+		return SftpTextDigests{}, err
+	}
+	localDigest := documentVersion(local)
+	remote, err := a.readRemoteDocumentFile(sessionID, path.Join(remoteDir, name))
+	if err != nil {
+		return SftpTextDigests{}, err
+	}
+	if int64(len(remote)) != size {
+		return SftpTextDigests{}, fmt.Errorf("remote file size changed")
+	}
+	if err := validateTextDocument(remote); err != nil {
+		return SftpTextDigests{}, err
+	}
+	return SftpTextDigests{Local: localDigest, Remote: documentVersion(remote)}, nil
 }
 
 // ListRemoteDir lists files in a remote directory via SFTP.

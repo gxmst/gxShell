@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"hash"
 	"io"
+	"net"
 	"os"
 	"path"
 	"path/filepath"
@@ -28,7 +29,7 @@ func (m *Manager) UploadFile(sessionID, localPath, remotePath string) error {
 // UploadFileWithPolicy uploads a file and atomically applies the caller's
 // overwrite decision when the completed temporary file is promoted.
 func (m *Manager) UploadFileWithPolicy(sessionID, localPath, remotePath string, overwrite bool) (err error) {
-	return m.uploadFileWithPolicy(sessionID, localPath, remotePath, overwrite, "")
+	return m.uploadFileWithPolicy(sessionID, localPath, remotePath, overwrite, transferChecks{})
 }
 
 // UploadFileWithPolicyVerified additionally requires the exact bytes uploaded
@@ -44,12 +45,13 @@ func (m *Manager) UploadFileWithPolicyVerified(sessionID, localPath, remotePath 
 	if _, err := hex.DecodeString(expectedSHA256); err != nil {
 		return fmt.Errorf("invalid expected SHA-256: %w", err)
 	}
-	return m.uploadFileWithPolicy(sessionID, localPath, remotePath, overwrite, expectedSHA256)
+	return m.uploadFileWithPolicy(sessionID, localPath, remotePath, overwrite, transferChecks{sourceSHA256: expectedSHA256})
 }
 
-func (m *Manager) uploadFileWithPolicy(sessionID, localPath, remotePath string, overwrite bool, expectedSHA256 string) (err error) {
+func (m *Manager) uploadFileWithPolicy(sessionID, localPath, remotePath string, overwrite bool, checks transferChecks) (err error) {
 	remotePath = cleanRemotePath(remotePath)
 	job := m.beginTransfer(sessionID, remotePath, "upload")
+	job.sourceVersion, job.sourceSHA256 = checks.sourceVersion, checks.sourceSHA256
 	m.setTransferPaths(job, localPath, remotePath, overwrite)
 	m.setTransferRetryable(job, true)
 	var done, totalSize int64
@@ -75,6 +77,9 @@ func (m *Manager) uploadFileWithPolicy(sessionID, localPath, remotePath string, 
 		}
 	}()
 	stat, statErr := src.Stat()
+	if err = job.observeSource(stat, statErr); err != nil {
+		return err
+	}
 	key := resumeKey{source: sourceIdentity}
 	if statErr == nil {
 		totalSize = stat.Size()
@@ -98,29 +103,13 @@ func (m *Manager) uploadFileWithPolicy(sessionID, localPath, remotePath string, 
 		_ = m.removeUnusedPart(orphan, "upload", client.Remove)
 	}
 
-	var offset int64
-	// Without source metadata there is no identity to compare across attempts.
-	// Transfer from byte zero rather than trusting a zero-key partial.
-	partInfo, partErr := client.Lstat(tmpPath)
-	if partErr == nil {
-		if !partInfo.Mode().IsRegular() {
-			return fmt.Errorf("%w: %s", errInvalidTransferPart, tmpPath)
-		}
-		if statErr == nil && expectedSHA256 == "" {
-			offset = resumeOffset(partInfo.Size(), totalSize, true)
-		}
-	} else if !os.IsNotExist(partErr) {
-		return partErr
+	offset, err := job.preparePart(client, remotePath, totalSize, statErr == nil && checks.sourceSHA256 == "")
+	if err != nil {
+		return err
 	}
-
-	flags := os.O_WRONLY | os.O_CREATE
-	if offset == 0 {
-		flags |= os.O_TRUNC
-	} else {
+	flags := os.O_WRONLY | os.O_CREATE | os.O_EXCL
+	if offset > 0 {
 		flags = os.O_RDWR
-	}
-	if os.IsNotExist(partErr) {
-		flags |= os.O_EXCL
 	}
 	dst, defaultMode, err := openPrivateRemoteFile(client, tmpPath, flags)
 	if err != nil {
@@ -131,9 +120,7 @@ func (m *Manager) uploadFileWithPolicy(sessionID, localPath, remotePath string, 
 		if !dstClosed {
 			_ = dst.Close()
 		}
-		// The part file survives a failure so the next attempt can resume from it.
-		// It is removed only on success (by the rename) or when a later attempt
-		// finds it unusable.
+		// Incomplete private parts can resume after an interrupted transfer.
 	}()
 
 	clearInterrupt := job.setInterrupt(func() {
@@ -173,13 +160,16 @@ func (m *Manager) uploadFileWithPolicy(sessionID, localPath, remotePath string, 
 	defer stopSource()
 	reader := io.Reader(&progressReader{ctx: readCtx, job: job, r: src, fn: progress, limit: func(n int) error { return m.limitTransfer(job, readCtx, n) }})
 	var uploadedHash hash.Hash
-	if expectedSHA256 != "" {
+	if checks.sourceSHA256 != "" {
 		uploadedHash = sha256.New()
 		reader = io.TeeReader(reader, uploadedHash)
 	}
 	var copied int64
 	copied, err = copyUpload(dst, reader, offset, stopSource)
 	done = offset + copied
+	if err == nil && checks.sourceVersion != "" {
+		err = job.observeSource(src.Stat())
+	}
 	closeErr := dst.Close()
 	dstClosed = true
 	if err == nil && closeErr != nil {
@@ -198,12 +188,34 @@ func (m *Manager) uploadFileWithPolicy(sessionID, localPath, remotePath string, 
 	}
 	if uploadedHash != nil {
 		actual := hex.EncodeToString(uploadedHash.Sum(nil))
-		if actual != expectedSHA256 {
-			return fmt.Errorf("upload source changed after approval: SHA-256 %s, approved %s", actual, expectedSHA256)
+		if actual != checks.sourceSHA256 {
+			return fmt.Errorf("%w: upload source changed after approval: SHA-256 %s, approved %s", errRetrySourceChanged, actual, checks.sourceSHA256)
 		}
 	}
 	if err = job.waitIfPaused(); err != nil {
 		return err
+	}
+	unclaim, err := m.claimPromotion(job, remotePath)
+	if err != nil {
+		return err
+	}
+	defer unclaim()
+	// Completed parts cannot resume. Once we start committing one, remove it
+	// on conflicts and failed promotions, even for a plain upload.
+	discard := func(cause error) error {
+		if cleanupErr := client.Remove(tmpPath); cleanupErr != nil && !os.IsNotExist(cleanupErr) {
+			if isSFTPConnectionLoss(cleanupErr) {
+				m.invalidateClient(sessionID, client)
+			}
+			return fmt.Errorf("upload failed: %w (could not remove temporary upload %s: %w)", cause, tmpPath, cleanupErr)
+		}
+		return cause
+	}
+	// Keep staged bytes private until the destination is approved.
+	if checks.beforeReplace != nil {
+		if err = checks.beforeReplace(job); err != nil {
+			return discard(err)
+		}
 	}
 	// An upload installs a new inode, so replacing a file resets its mode and
 	// owner: a deploy script's 0755 came back 0644, a 0600 config came back
@@ -212,19 +224,34 @@ func (m *Manager) uploadFileWithPolicy(sessionID, localPath, remotePath string, 
 	// Capture the destination before the rename and carry it onto the completed
 	// part file. A destination that does not exist yields nothing to carry.
 	owner := captureRemoteOwnership(client, remotePath)
+	if owner.known && !overwrite {
+		return discard(&OverwriteRequiredError{Path: remotePath, Remote: true})
+	}
 	if !owner.known && owner.err == nil {
 		owner = remoteOwnership{mode: defaultMode, known: true}
 	}
 	if err = applyRemoteOwnership(client, tmpPath, owner); err != nil {
+		err = fmt.Errorf("preserve remote file metadata; original preserved: %w", err)
 		if permanentRemoteMetadataError(err) {
-			if cleanupErr := client.Remove(tmpPath); cleanupErr != nil && !os.IsNotExist(cleanupErr) {
-				return fmt.Errorf("preserve remote file metadata; original preserved: %w (could not remove temporary upload: %v)", err, cleanupErr)
-			}
+			return discard(err)
 		}
-		return fmt.Errorf("preserve remote file metadata; original preserved: %w", err)
+		return err
+	}
+	if statErr == nil {
+		// Some servers support permissions but cannot store an explicit mtime.
+		if err := client.Chtimes(tmpPath, stat.ModTime(), stat.ModTime()); err != nil && !remoteOperationUnsupported(err) {
+			return discard(fmt.Errorf("preserve remote modification time; original preserved: %w", err))
+		}
+	}
+	// Ownership and timestamps take several round trips. A different client
+	// may have saved the destination since the check on the private part.
+	if checks.beforeReplace != nil {
+		if err = checks.beforeReplace(job); err != nil {
+			return discard(err)
+		}
 	}
 	if err = replaceRemoteTemp(client, tmpPath, remotePath, overwrite); err != nil {
-		return err
+		return discard(err)
 	}
 	return nil
 }
@@ -235,6 +262,9 @@ func (m *Manager) uploadFileWithPolicy(sessionID, localPath, remotePath string, 
 func (m *Manager) CopyRemoteFile(ctx context.Context, sourceSessionID, sourcePath, destinationSessionID, destinationPath string, progress func(done, total int64)) (result RemoteCopyResult, err error) {
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	if err := checkTransferContext(ctx); err != nil {
+		return result, err
 	}
 	sourcePath = cleanRemotePath(sourcePath)
 	destinationPath = cleanRemotePath(destinationPath)
@@ -317,6 +347,14 @@ func (m *Manager) CopyRemoteFile(ctx context.Context, sourceSessionID, sourcePat
 		return result, fmt.Errorf("remote copy checksum verification failed")
 	}
 	result.SHA256 = hex.EncodeToString(sourceSum)
+	unclaim, err := m.claimRemotePromotion(destinationSessionID, destinationPath)
+	if err != nil {
+		return result, err
+	}
+	defer unclaim()
+	if err := checkTransferContext(ctx); err != nil {
+		return result, err
+	}
 	if err = replaceRemoteTemp(destinationClient, tmpPath, destinationPath, true); err != nil {
 		return result, err
 	}
@@ -330,9 +368,14 @@ func (m *Manager) DownloadFile(sessionID, remotePath, localPath string) error {
 
 // DownloadFileWithPolicy downloads a file and atomically applies the caller's
 // overwrite decision when the completed part file is promoted.
-func (m *Manager) DownloadFileWithPolicy(sessionID, remotePath, localPath string, overwrite bool) (err error) {
+func (m *Manager) DownloadFileWithPolicy(sessionID, remotePath, localPath string, overwrite bool) error {
+	return m.downloadFileWithPolicy(sessionID, remotePath, localPath, overwrite, transferChecks{})
+}
+
+func (m *Manager) downloadFileWithPolicy(sessionID, remotePath, localPath string, overwrite bool, checks transferChecks) (err error) {
 	remotePath = cleanRemotePath(remotePath)
 	job := m.beginTransfer(sessionID, remotePath, "download")
+	job.sourceVersion, job.sourceSHA256 = checks.sourceVersion, checks.sourceSHA256
 	m.setTransferPaths(job, remotePath, localPath, overwrite)
 	m.setTransferRetryable(job, true)
 	var done, totalSize int64
@@ -360,6 +403,9 @@ func (m *Manager) DownloadFileWithPolicy(sessionID, remotePath, localPath string
 		}
 	}()
 	stat, statErr := src.Stat()
+	if err = job.observeSource(stat, statErr); err != nil {
+		return err
+	}
 	key := resumeKey{source: job.remoteSourceIdentity(remotePath)}
 	if statErr == nil {
 		totalSize = stat.Size()
@@ -379,28 +425,13 @@ func (m *Manager) DownloadFileWithPolicy(sessionID, remotePath, localPath string
 		_ = m.removeUnusedPart(orphan, "download", os.Remove)
 	}
 
-	var offset int64
-	// A failed remote Stat means the source version is unknown. Never resume a
-	// partial in that case, even if a previous zero-key file happens to exist.
-	partInfo, partErr := os.Lstat(partPath)
-	if partErr == nil {
-		if !partInfo.Mode().IsRegular() {
-			return fmt.Errorf("%w: %s", errInvalidTransferPart, partPath)
-		}
-		if statErr == nil {
-			offset = resumeOffset(partInfo.Size(), totalSize, true)
-		}
-	} else if !os.IsNotExist(partErr) {
-		return partErr
+	offset, err := job.preparePart(client, localPath, totalSize, statErr == nil)
+	if err != nil {
+		return err
 	}
-
-	// Reopen a checked regular partial, or exclusively create a missing one.
-	flags := os.O_RDWR | os.O_CREATE
+	flags := os.O_RDWR
 	if offset == 0 {
-		flags |= os.O_TRUNC
-	}
-	if os.IsNotExist(partErr) {
-		flags |= os.O_EXCL
+		flags |= os.O_CREATE | os.O_EXCL
 	}
 	dst, err := os.OpenFile(partPath, flags, 0644)
 	if err != nil {
@@ -453,6 +484,18 @@ func (m *Manager) DownloadFileWithPolicy(sessionID, remotePath, localPath string
 	var copied int64
 	copied, err = src.WriteTo(&progressWriter{ctx: job.ctx, job: job, w: dst, fn: progress, limit: func(n int) error { return m.limitTransfer(job, job.ctx, n) }})
 	done = offset + copied
+	if err == nil && checks.sourceVersion != "" {
+		err = job.observeSource(src.Stat())
+	}
+	if err == nil && checks.sourceSHA256 != "" {
+		// Include any resumed prefix and verify these bytes, even if the server
+		// has already replaced the file at the original path.
+		digest := sha256.New()
+		_, err = io.Copy(digest, io.NewSectionReader(dst, 0, done))
+		if err == nil && hex.EncodeToString(digest.Sum(nil)) != checks.sourceSHA256 {
+			err = errRetrySourceChanged
+		}
+	}
 	closeErr := dst.Close()
 	dstClosed = true
 	if err == nil && closeErr != nil {
@@ -472,10 +515,17 @@ func (m *Manager) DownloadFileWithPolicy(sessionID, remotePath, localPath string
 	if err = job.waitIfPaused(); err != nil {
 		return err
 	}
-	if err = replaceLocalTemp(partPath, localPath, overwrite); err != nil {
+	unclaim, err := m.claimPromotion(job, localPath)
+	if err != nil {
 		return err
 	}
-	return nil
+	defer unclaim()
+	if checks.beforeReplace != nil {
+		if err = checks.beforeReplace(job); err != nil {
+			return err
+		}
+	}
+	return replaceLocalTemp(partPath, localPath, overwrite)
 }
 
 // DownloadFolder copies a remote directory tree into localDir.
@@ -556,7 +606,7 @@ func (m *Manager) DownloadFolder(sessionID, remotePath, localDir string) (result
 			// A directory the server refuses to list stops that subtree only.
 			// Aborting here turned one unreadable directory into a failed backup
 			// of everything else, and the error did not say which one it was.
-			if stat == nil || !stat.IsDir() {
+			if stat == nil || !stat.IsDir() || !isPerEntryDownloadFailure(walkErr) {
 				return types.FolderDownloadResult{}, fmt.Errorf("inspect remote path %s: %w", rp, walkErr)
 			}
 			handledWalkErr = walkErr
@@ -590,11 +640,9 @@ func (m *Manager) DownloadFolder(sessionID, remotePath, localDir string) (result
 		}
 		key := localPath
 		if runtime.GOOS == "windows" {
-			// Windows strips trailing dots/spaces when opening ordinary paths.
-			// Reject these aliases rather than silently overwriting another name.
 			if rel != "." {
 				for _, part := range strings.Split(rel, "/") {
-					if strings.HasSuffix(part, ".") || strings.HasSuffix(part, " ") {
+					if isWindowsNameAlias(part) {
 						return types.FolderDownloadResult{}, fmt.Errorf("download path %q ends in a dot or space on Windows", rel)
 					}
 				}
@@ -673,6 +721,11 @@ func (m *Manager) DownloadFolder(sessionID, remotePath, localDir string) (result
 	return result, nil
 }
 
+// Windows strips trailing dots and spaces when opening ordinary paths.
+func isWindowsNameAlias(name string) bool {
+	return runtime.GOOS == "windows" && (strings.HasSuffix(name, ".") || strings.HasSuffix(name, " "))
+}
+
 // folderDownloadEntry is one validated member of a remote tree.
 type folderDownloadEntry struct {
 	remotePath string
@@ -696,15 +749,25 @@ func isPerEntryDownloadFailure(err error) bool {
 	}
 	var status *sftp.StatusError
 	if errors.As(err, &status) {
-		switch status.FxCode() {
-		case sftp.ErrSSHFxNoConnection, sftp.ErrSSHFxConnectionLost:
-			// The server is reporting the link itself rather than this entry,
-			// so every remaining entry would fail the same way.
-			return false
-		}
-		return true
+		return !isSFTPConnectionLoss(err)
 	}
 	return os.IsNotExist(err) || os.IsPermission(err)
+}
+
+// The client can report a broken transport directly or via a server status.
+// Local conflicts and per-file errors do not invalidate a batch.
+func isSFTPConnectionLoss(err error) bool {
+	if err == nil {
+		return false
+	}
+	var status *sftp.StatusError
+	if errors.As(err, &status) {
+		return status.FxCode() == sftp.ErrSSHFxNoConnection || status.FxCode() == sftp.ErrSSHFxConnectionLost
+	}
+	var netErr net.Error
+	return errors.Is(err, sftp.ErrSSHFxNoConnection) || errors.Is(err, sftp.ErrSSHFxConnectionLost) ||
+		errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.ErrClosedPipe) ||
+		errors.Is(err, net.ErrClosed) || errors.As(err, &netErr)
 }
 
 func (m *Manager) downloadFileOnly(client *sftp.Client, job *transferJob, root *os.Root, remotePath, localPath string, progress func(int64)) (written int64, err error) {
@@ -773,7 +836,7 @@ func (m *Manager) downloadFileOnly(client *sftp.Client, job *transferJob, root *
 }
 
 // invalidateOnConnErr drops the cached client only for transport-level
-// failures. A StatusError is the server answering over a healthy link
+// failures. Most StatusErrors are the server answering over a healthy link
 // (permission denied, no such file, ...); recycling the client for those would
 // tear down an SFTP subsystem that concurrent operations are still using and
 // force a pointless reconnect.
@@ -782,7 +845,7 @@ func (m *Manager) invalidateOnConnErr(sessionID string, err error) {
 		return
 	}
 	var status *sftp.StatusError
-	if errors.As(err, &status) {
+	if errors.As(err, &status) && !isSFTPConnectionLoss(err) {
 		return
 	}
 	m.InvalidateClient(sessionID)
@@ -792,9 +855,9 @@ func (m *Manager) invalidateOnTransferErr(sessionID string, err error) {
 	if err == nil || errors.Is(err, context.Canceled) {
 		return
 	}
-	// A destination conflict is a policy outcome on a healthy connection, not
-	// evidence that the SSH/SFTP transport needs to be recycled.
-	if errors.Is(err, ErrOverwriteRequired) || errors.Is(err, errTransferPartBusy) || errors.Is(err, errInvalidTransferPart) {
+	// Source and destination conflicts leave the SFTP transport healthy.
+	if errors.Is(err, ErrOverwriteRequired) || errors.Is(err, errRetrySourceChanged) || errors.Is(err, errRetryDestinationChanged) ||
+		errors.Is(err, errDestinationBusy) || errors.Is(err, errTransferPartBusy) || errors.Is(err, errInvalidTransferPart) {
 		return
 	}
 	// Local open/write/rename failures do not say anything about the cached

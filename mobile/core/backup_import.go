@@ -49,12 +49,6 @@ type pendingBackupPlan struct {
 	expiresAt     time.Time
 }
 
-func profileIdentity(p types.Profile) string {
-	return strings.ToLower(strings.TrimSpace(p.Username)) + "@" +
-		strings.ToLower(strings.TrimSpace(p.Host)) + ":" +
-		fmt.Sprint(p.Port)
-}
-
 // PreviewBackup decrypts a .gxbak envelope strictly inside Go memory, stages
 // the import plan for 15 minutes, and returns a secret-free summary.
 func (s *Server) PreviewBackup(data []byte, passphrase, policy string) (BackupPreview, error) {
@@ -114,11 +108,17 @@ func (s *Server) PreviewBackup(data []byte, passphrase, policy string) (BackupPr
 		expiresAt: time.Now().Add(15 * time.Minute),
 	}
 
+	// Resolve each snapshot before remapping IDs. A private address can be
+	// reached through different gateways, and only pre-existing profiles
+	// should count as conflicts when restoring a backup onto an empty phone.
+	sshmanager.ResolveProfileEndpoints(profiles)
+	sshmanager.ResolveProfileEndpoints(payload.Profiles)
 	byID := make(map[string]int, len(profiles))
-	byIdentity := make(map[string]int, len(profiles))
+	byEndpoint := make(map[string]int, len(profiles))
 	for i, p := range profiles {
 		byID[p.ID] = i
-		byIdentity[profileIdentity(p)] = i
+		byEndpoint[p.EndpointID] = i
+		profiles[i].EndpointID = ""
 	}
 
 	idMap := make(map[string]string, len(payload.Profiles))
@@ -130,7 +130,7 @@ func (s *Server) PreviewBackup(data []byte, passphrase, policy string) (BackupPr
 		}
 		idx, conflict := byID[oldID]
 		if !conflict {
-			idx, conflict = byIdentity[profileIdentity(p)]
+			idx, conflict = byEndpoint[p.EndpointID]
 		}
 		if conflict && policy == "keep" {
 			idMap[oldID] = profiles[idx].ID
@@ -182,15 +182,12 @@ func (s *Server) PreviewBackup(data []byte, passphrase, policy string) (BackupPr
 			}
 		}
 
-		byIdentity[profileIdentity(p)] = len(profiles)
 		profiles = append(profiles, p)
 		plan.preview.Profiles++
 		plan.preview.Changes = append(plan.preview.Changes, BackupChange{Kind: "profile", Name: p.Name, Action: "add"})
 	}
-	for i := start; i < len(profiles); i++ {
-		if profiles[i].ProxyJumpID != "" {
-			profiles[i].ProxyJumpID = idMap[profiles[i].ProxyJumpID]
-		}
+	if err := backup.RemapJumpHosts(profiles, start, idMap); err != nil {
+		return BackupPreview{}, err
 	}
 
 	type cmdKey struct{ name, category string }
@@ -372,6 +369,7 @@ func (s *Server) snapshotBackup(includeSecrets, includePrivateKeys bool) (backup
 	payload.Settings.Ai.APIKey = ""
 
 	for i, p := range profiles {
+		p.EndpointID = ""
 		p.CliTrustUntil = time.Time{}
 		p.CliTrustMode = ""
 		p.Password = ""

@@ -17,7 +17,7 @@ type Draft = {
 
 type Props = {
   activeSession?: SessionInfo;
-  container?: boolean;
+  attached?: boolean;
   visible: boolean;
   onRunInTerminal: (sessionId: string, command: string) => Promise<void>;
   onGoHosts: () => void;
@@ -36,7 +36,7 @@ export function FilesTab(props: Props) {
     </div>}
     {draft && <Editor draft={draft} connected={key === sessionKey(draft.owner)} visible={visible}
       onClose={() => setDraft(undefined)} locale={locale} notify={props.notify} />}
-    {!draft && !activeSession && <NoSession locale={locale} onGoHosts={onGoHosts} onChoose={props.onChoose} container={props.container} />}
+    {!draft && !activeSession && <NoSession locale={locale} onGoHosts={onGoHosts} onChoose={props.onChoose} attached={props.attached} />}
   </>;
 }
 

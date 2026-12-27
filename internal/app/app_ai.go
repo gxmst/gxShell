@@ -402,6 +402,7 @@ func (a *App) AiExecuteTools(sessionID string, toolCallIDs []string) map[string]
 	}
 
 	plans := make([]aiToolExecutionPlan, 0, len(toolCallIDs))
+	var failures []terminalAutomationEvent
 	for _, toolCallID := range toolCallIDs {
 		toolCall, err := a.claimAuthorizedAiToolCall(sessionID, toolCallID)
 		if err != nil {
@@ -411,6 +412,7 @@ func (a *App) AiExecuteTools(sessionID string, toolCallIDs []string) map[string]
 				"error":      err.Error(),
 			})
 			results[toolCallID] = "BLOCKED: " + err.Error()
+			failures = append(failures, terminalAutomationEvent{Error: results[toolCallID]})
 			continue
 		}
 		a.log.InfoFields("AI execute authorized tool", LogFields{
@@ -426,14 +428,18 @@ func (a *App) AiExecuteTools(sessionID string, toolCallIDs []string) map[string]
 		plan, output, ok := a.prepareAiToolExecution(toolCall)
 		if !ok {
 			results[toolCall.ToolCallID] = output
+			if toolCall.ToolName != "search_runbooks" {
+				failures = append(failures, terminalAutomationEvent{
+					Tool:    toolCall.ToolName,
+					Command: logger.RedactKnownSecrets(plan.Command, nil),
+					Error:   logger.RedactKnownSecrets(output, nil),
+				})
+			}
 			continue
 		}
 		plans = append(plans, plan)
 	}
 
-	if len(plans) == 0 {
-		return results
-	}
 	targetLabel := sessionID
 	if a.ssh != nil {
 		if info, err := a.ssh.Get(sessionID); err == nil && strings.TrimSpace(info.Name) != "" {
@@ -454,6 +460,17 @@ func (a *App) AiExecuteTools(sessionID string, toolCallIDs []string) map[string]
 		}
 		remotePlans = append(remotePlans, plan)
 	}
+	// A call rejected before approval still has an outcome in the same batch.
+	// Emit only a final event for it: there was no SSH execution to start.
+	batch := terminalAutomationBatch{BatchID: types.NewID("ai-batch"), BatchSize: len(remotePlans) + len(failures)}
+	for _, event := range failures {
+		event.terminalAutomationBatch = batch
+		event.SessionID = sessionID
+		event.Source = "ai"
+		event.Phase = "failed"
+		event.ActivityID = types.NewID("ai")
+		a.emitTerminalAutomation(event)
+	}
 	if len(remotePlans) == 0 {
 		return results
 	}
@@ -468,6 +485,11 @@ func (a *App) AiExecuteTools(sessionID string, toolCallIDs []string) map[string]
 			continue
 		}
 		results[plan.ToolCallID] = "BLOCKED: user declined execution"
+		a.emitTerminalAutomation(terminalAutomationEvent{
+			terminalAutomationBatch: batch,
+			ActivityID:              types.NewID("ai"), SessionID: sessionID, Source: "ai", Phase: "cancelled",
+			Tool: plan.ToolName, Command: logger.RedactKnownSecrets(plan.Command, nil),
+		})
 	}
 	if len(allowed) == 0 {
 		return results
@@ -484,7 +506,7 @@ func (a *App) AiExecuteTools(sessionID string, toolCallIDs []string) map[string]
 			defer wg.Done()
 			sem <- struct{}{}
 			defer func() { <-sem }()
-			output := a.executeAiToolPlan(sessionID, plan)
+			output := a.executeAiToolPlan(sessionID, plan, batch)
 			mu.Lock()
 			results[plan.ToolCallID] = output
 			mu.Unlock()
@@ -509,17 +531,17 @@ func (a *App) prepareAiToolExecution(toolCall authorizedAIToolCall) (aiToolExecu
 			fields := logger.CommandAuditFields(args.Command)
 			fields["reason"] = reason
 			a.log.ErrorFields("AI tool command blocked", fields)
-			return aiToolExecutionPlan{}, "BLOCKED: " + reason, false
+			return aiToolExecutionPlan{Command: args.Command}, "BLOCKED: " + reason, false
 		}
 		if args.Shell == "" {
 			args.Shell = "sh"
 		}
 		if !isAllowedCliShell(args.Shell) {
-			return aiToolExecutionPlan{}, "BLOCKED: script shell must be one of: sh, bash, dash, zsh, ksh", false
+			return aiToolExecutionPlan{Command: args.Command}, "BLOCKED: script shell must be one of: sh, bash, dash, zsh, ksh", false
 		}
 		secretNames, err := cliSecretReferenceNames(args.Secrets)
 		if err != nil {
-			return aiToolExecutionPlan{}, "Error resolving named secret: " + err.Error(), false
+			return aiToolExecutionPlan{Command: args.Command}, "Error resolving named secret: invalid binding", false
 		}
 		detail := logger.RedactKnownSecrets(args.Command, nil)
 		if len(secretNames) > 0 {
@@ -546,7 +568,7 @@ func (a *App) prepareAiToolExecution(toolCall authorizedAIToolCall) (aiToolExecu
 		cmd := "cat " + shellescape(args.Path)
 		if reason, ok := validateAiToolCommand(cmd); !ok {
 			a.log.ErrorFields("AI tool file read blocked", LogFields{"path": args.Path, "reason": reason})
-			return aiToolExecutionPlan{}, "BLOCKED: " + reason, false
+			return aiToolExecutionPlan{Command: cmd}, "BLOCKED: " + reason, false
 		}
 		return aiToolExecutionPlan{
 			ToolCallID:   toolCall.ToolCallID,
@@ -581,13 +603,21 @@ func validateAiToolCommand(command string) (string, bool) {
 	return "", true
 }
 
-func (a *App) executeAiToolPlan(sessionID string, plan aiToolExecutionPlan) string {
+func (a *App) executeAiToolPlan(sessionID string, plan aiToolExecutionPlan, batch terminalAutomationBatch) string {
+	event := terminalAutomationEvent{
+		terminalAutomationBatch: batch,
+		SessionID:               sessionID, Source: "ai", Tool: plan.ToolName, Command: logger.RedactKnownSecrets(plan.Command, nil),
+	}
 	values, _, err := a.resolveCliSecretRefs(plan.SecretRefs)
 	if err != nil {
-		return "BLOCKED: named credential could not be resolved after approval"
+		event.ActivityID = types.NewID("ai")
+		event.Phase = "failed"
+		event.Error = "BLOCKED: named credential could not be resolved after approval"
+		a.emitTerminalAutomation(event)
+		return event.Error
 	}
 	plan.SecretValues = values
-	activityID := a.beginTerminalAutomation(sessionID, "ai", plan.ToolName, logger.RedactKnownSecrets(plan.Command, nil))
+	activityID := a.beginTerminalAutomationDetails(event)
 	// No caller context reaches this point (plans run from their own worker
 	// goroutines); the exec timeout remains the effective bound.
 	execCommand := plan.Command
@@ -725,10 +755,8 @@ func (a *App) confirmAiToolExecutionBatch(plans []aiToolExecutionPlan) []bool {
 		text := logger.RedactKnownSecrets(plan.Command, nil)
 		cliMode := ""
 		if a.ssh != nil {
-			if info, err := a.ssh.Get(plan.SessionID); err == nil && info.ProfileID != "" {
-				if profile, perr := a.GetProfile(info.ProfileID); perr == nil {
-					cliMode = profile.CliMode
-				}
+			if info, err := a.ssh.Get(plan.SessionID); err == nil {
+				cliMode = info.CliMode
 			}
 		}
 		assessment := classifyCommandForMode(text, cliMode)

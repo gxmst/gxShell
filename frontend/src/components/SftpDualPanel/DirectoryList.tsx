@@ -9,6 +9,14 @@ import type { Entry, useDirectoryPane } from "./useDirectoryPane";
 
 const overscan = 6;
 
+const diffLabels = {
+  newer: "sftpDiffNewer",
+  older: "sftpDiffOlder",
+  diff: "sftpDiffChanged",
+  metadataMatch: "sftpDiffMetadataMatch",
+  unknown: "sftpDiffUnknown",
+} as const;
+
 export function DirectoryList<T extends Entry>({ pane, side, lang, standalone, dropping, diffMap, onDrag }: {
   pane: ReturnType<typeof useDirectoryPane<T>>;
   side: "local" | "remote";
@@ -91,11 +99,7 @@ export function DirectoryList<T extends Entry>({ pane, side, lang, standalone, d
             const diffStatus = diffMap?.get(file.name);
             const diffLabel = diffStatus === "only"
               ? t(lang, side === "local" ? "sftpDiffLocalOnly" : "sftpDiffRemoteOnly")
-              : diffStatus === "newer"
-                ? t(lang, "sftpDiffNewer")
-                : diffStatus === "diff"
-                  ? t(lang, "sftpDiffChanged")
-                  : "";
+              : diffStatus && diffStatus !== "same" ? t(lang, diffLabels[diffStatus]) : "";
             return (
               <div key={file.path} id={`${id}-${index}`} role="option" title={file.name}
                 aria-selected={selected} aria-posinset={index + 1} aria-setsize={visible.length}

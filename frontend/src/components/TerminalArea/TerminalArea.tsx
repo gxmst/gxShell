@@ -1,9 +1,11 @@
 import clsx from "clsx";
 import { lazy, memo, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { AlertTriangle, Bell, BellRing, Check, CheckCircle2, Columns2, FileText, Folder, FolderInput, Plus, Radio, Search, SendHorizontal, ShieldAlert, Star, Terminal, TerminalSquare, X, XCircle, Zap } from "lucide-react";
+import { AlertTriangle, Bell, BellRing, CheckCircle2, Columns2, FileText, Folder, FolderInput, Maximize2, Minimize2, Plus, Radio, Search, SendHorizontal, ShieldAlert, Star, Terminal, TerminalSquare, X, XCircle, Zap } from "lucide-react";
 import type { MarkdownOpenTarget, SplitPane, Tab } from "../../types";
-import type { ExecutionSummary } from "../../utils/batchCommand";
+import { commandTargetCount, type BatchCommandTarget, type ExecutionSummary } from "../../utils/batchCommand";
+import { executionSummaryTitle } from "../../utils/automation";
 import { TerminalStatusBar } from "./TerminalStatusBar";
+import type { ShellCommand } from "../../utils/shellIntegration";
 import { ServerOsIcon } from "../common/ServerOsIcon";
 import { detectServerOs, type ServerOsType } from "../../utils/serverOs";
 import { types } from "../../../wailsjs/go/models";
@@ -11,7 +13,7 @@ import { t } from "../../i18n";
 import { clampSplitRatio, splitPaneIds } from "../../utils/splitPane";
 import type { DocumentOutline } from "../../utils/documentPresentation";
 import { isImeComposing } from "../../utils/ime";
-import { isAttachedExecSession, isHostTerminal } from "../../utils/sessionIdentity";
+import { isAttachedExecSession, isHostTerminal, tabLabel } from "../../utils/sessionIdentity";
 
 // Lazy-loaded: MarkdownViewer pulls in marked, DOMPurify, highlight.js and
 // mermaid, which together dominate the bundle. Splitting them out keeps them
@@ -66,17 +68,23 @@ export const TerminalArea = memo(function TerminalArea(props: {
   onCloseLogViewer?: () => void;
   floatingTabIds?: string[];
   splitPane?: SplitPane | null;
+  paneZoomed?: boolean;
+  onTogglePaneZoom?: () => void;
   onSplitChange?: (split: SplitPane | null) => void;
   refitTerminal?: (id: string) => void;
   onNotify?: (text: string, tone?: "info" | "error" | "success") => void;
   broadcastInput?: boolean;
   broadcastCount?: number;
+  broadcastTargets?: BatchCommandTarget[];
+  broadcastOutsideScope?: number;
   broadcastExcludedProd?: number;
   broadcastIncludeProd?: boolean;
   onToggleBroadcastIncludeProd?: () => void;
   onToggleBroadcast?: () => void;
   onSendBroadcast?: (command: string) => void;
   watchedTabIds?: string[];
+  shellCommand?: ShellCommand;
+  onRevealCommand?: (id: string, markerId: number) => void;
   onToggleWatchTab?: (tabId: string) => void;
   commands?: types.CommandTemplate[];
   onRunCommand?: (cmd: types.CommandTemplate) => void;
@@ -85,6 +93,7 @@ export const TerminalArea = memo(function TerminalArea(props: {
   executionSummary?: ExecutionSummary | null;
   onDismissExecutionSummary?: () => void;
   onMarkdownDirtyChange?: (id: string, dirty: boolean, save: () => Promise<boolean>) => void;
+  onMarkdownDraftChange?: (id: string, text: string | null, eol: string) => void;
   onDocumentOutlineChange?: (id: string, outline: DocumentOutline | null) => void;
   getDimensions?: (id: string) => { cols: number; rows: number } | null;
   getCurrentDirectory?: (id: string) => { path: string; host?: string } | null;
@@ -93,7 +102,10 @@ export const TerminalArea = memo(function TerminalArea(props: {
   onQuickSplit?: (tabId: string) => void;
 }) {
   const lang = props.language;
-  const inputQueue = props.executionSummary?.source === "batch" || props.executionSummary?.source === "broadcast";
+  const { executionSummary } = props;
+  const [selection, setSelection] = useState<{ summary: ExecutionSummary; command: string }>();
+  const displayedCommand = selection && selection.summary === executionSummary
+    ? selection.command : executionSummary?.command;
   const { onSplitChange, refitTerminal } = props;
   const floatingSet = useMemo(() => new Set(props.floatingTabIds || []), [props.floatingTabIds]);
   const visibleTabs = useMemo(() => props.tabs.filter((tab) => !floatingSet.has(tab.id)), [props.tabs, floatingSet]);
@@ -108,17 +120,17 @@ export const TerminalArea = memo(function TerminalArea(props: {
       .slice(0, 6);
   }, [props.profiles]);
   const active = props.tabs.find((tab) => tab.id === props.activeTab);
+  const watching = !!active && !!props.watchedTabIds?.includes(active.id);
+  const watchLabel = props.shellCommand
+    ? t(lang, watching ? "watchTabDisable" : "watchTabEnable")
+    : t(lang, watching ? "watchQuietDisable" : "watchQuietEnable");
   const [snippetCategory, setSnippetCategory] = useState("");
-  const [ranSnippetId, setRanSnippetId] = useState("");
-  const ranSnippetTimerRef = useRef<number | null>(null);
   const snippetCatsRef = useRef<HTMLDivElement | null>(null);
   const snippetItemsRef = useRef<HTMLDivElement | null>(null);
   const [broadcastDraft, setBroadcastDraft] = useState("");
+  const [showBroadcastTargets, setShowBroadcastTargets] = useState(false);
   const [broadcastHistory, setBroadcastHistory] = useState<string[]>([]);
   const [historyCursor, setHistoryCursor] = useState(-1);
-  useEffect(() => () => {
-    if (ranSnippetTimerRef.current !== null) window.clearTimeout(ranSnippetTimerRef.current);
-  }, []);
   const snippetCategories = useMemo(() => {
     const seen = new Set<string>();
     const list: string[] = [];
@@ -139,7 +151,7 @@ export const TerminalArea = memo(function TerminalArea(props: {
   }, [props.commands, activeSnippetCat]);
   const showSnippetBar = !!(props.snippetBarOpen && active && active.type !== "markdown" && props.commands && props.commands.length > 0);
   const showBroadcastBar = !!(props.broadcastInput && ((props.broadcastCount || 0) > 0 || (props.broadcastExcludedProd || 0) > 0) && props.onSendBroadcast && active && active.type !== "markdown");
-  const hasExecutionSummary = !!props.executionSummary;
+  const hasExecutionSummary = !!executionSummary;
   const hasSnippetCategories = snippetCategories.length > 0;
   useEffect(() => {
     if (!showSnippetBar) return;
@@ -238,7 +250,7 @@ export const TerminalArea = memo(function TerminalArea(props: {
   }, [applyLiveSplit, onSplitChange, refitTerminal]);
 
   const paneIds = splitPaneIds(split);
-  const isSplitVisible = split && paneIds.includes(props.activeTab) && paneIds.every((id) => visibleTabs.some((t) => t.id === id));
+  const isSplitVisible = !props.logViewer && split && paneIds.includes(props.activeTab) && paneIds.every((id) => visibleTabs.some((t) => t.id === id));
   const tracks = (ratio: number) => `minmax(0, ${clampSplitRatio(ratio)}fr) 4px minmax(0, ${1-clampSplitRatio(ratio)}fr)`;
 
   const stageStyle: React.CSSProperties = isSplitVisible
@@ -266,10 +278,10 @@ export const TerminalArea = memo(function TerminalArea(props: {
       {active && active.type !== "markdown" && (active.state === "connecting" || active.state === "reconnecting" || active.state === "restoring") && (
         <div className="terminal-state-banner terminal-state-connecting">
           <span>{active.state === "reconnecting"
-            ? t(lang, "reconnectingTo", { name: active.title })
+            ? t(lang, "reconnectingTo", { name: tabLabel(active) })
             : active.state === "restoring"
-              ? t(lang, "restoringTo", { name: active.title })
-              : t(lang, "connectingTo", { name: active.title })}</span>
+              ? t(lang, "restoringTo", { name: tabLabel(active) })
+              : t(lang, "connectingTo", { name: tabLabel(active) })}</span>
           <button onClick={() => props.onClose(active.id)}>{t(lang, "cancel")}</button>
         </div>
       )}
@@ -279,19 +291,19 @@ export const TerminalArea = memo(function TerminalArea(props: {
           {isHostTerminal(active) && <button onClick={() => props.onReconnect(active)}>{t(lang, "reconnect")}</button>}
         </div>
       )}
-      {props.executionSummary && (
+      {executionSummary && (
         <div
-          key={props.executionSummary.id}
-          className={clsx("exec-result-banner", `exec-result-${props.executionSummary.status}`)}
+          key={executionSummary.id}
+          className={clsx("exec-result-banner", `exec-result-${executionSummary.status}`)}
           role="status"
           aria-live="polite"
         >
           <span className="exec-result-icon" aria-hidden="true">
-            {props.executionSummary.status === "succeeded" ? (
+            {executionSummary.status === "succeeded" ? (
               <CheckCircle2 size={15} />
-            ) : props.executionSummary.status === "queued" ? (
+            ) : executionSummary.status === "queued" ? (
               <SendHorizontal size={15} />
-            ) : props.executionSummary.status === "partial" || props.executionSummary.status === "cancelled" || props.executionSummary.status === "unverified" ? (
+            ) : executionSummary.status === "partial" || executionSummary.status === "cancelled" || executionSummary.status === "unverified" ? (
               <AlertTriangle size={15} />
             ) : (
               <XCircle size={15} />
@@ -300,35 +312,15 @@ export const TerminalArea = memo(function TerminalArea(props: {
           <div className="exec-result-body">
             <div className="exec-result-head">
               <strong className="exec-result-title">
-                {props.executionSummary.status === "queued"
-                  ? t(lang, "inputQueueQueued", {
-                    ok: String(props.executionSummary.targets.filter((item) => item.status === "queued").length),
-                    total: String(props.executionSummary.targets.length),
-                  })
-                  : props.executionSummary.status === "succeeded"
-                  ? t(lang, "execSummaryAllOk", {
-                    ok: String(props.executionSummary.targets.filter((item) => item.status === "succeeded").length),
-                    total: String(props.executionSummary.targets.length),
-                  })
-                  : props.executionSummary.status === "unverified"
-                    ? t(lang, "execSummaryUnverified")
-                  : props.executionSummary.status === "partial"
-                    ? t(lang, inputQueue ? "inputQueuePartial" : "execSummaryPartial", {
-                      ok: String(props.executionSummary.targets.filter((item) => item.status === (inputQueue ? "queued" : "succeeded")).length),
-                      total: String(props.executionSummary.targets.length),
-                      failed: String(props.executionSummary.targets.filter((item) => item.status === "failed").length),
-                    })
-                    : props.executionSummary.status === "cancelled"
-                      ? t(lang, "execSummaryCancelled")
-                      : t(lang, inputQueue ? "inputQueueFailed" : "execSummaryFailed")}
+                {executionSummaryTitle(lang, executionSummary)}
               </strong>
-              <code className="exec-result-cmd" title={props.executionSummary.command}>{props.executionSummary.command}</code>
+              <code className="exec-result-cmd" title={displayedCommand}>{displayedCommand}</code>
             </div>
-            {props.executionSummary.targets.length > 0 && (
+            {executionSummary.targets.length > 0 && (
               <div className="exec-result-targets">
-                {props.executionSummary.targets.map((target) => (
+                {executionSummary.targets.map((target) => (
                   <button
-                    key={target.sessionId}
+                    key={target.activityId || target.sessionId}
                     type="button"
                     className={clsx(
                       "exec-target-pill",
@@ -340,13 +332,16 @@ export const TerminalArea = memo(function TerminalArea(props: {
                           ? "exec-target-cancelled"
                           : "exec-target-fail",
                     )}
-                    title={target.error ? `${target.title}: ${target.error}` : target.title}
-                    onClick={() => props.onActive(target.sessionId)}
+                    title={[target.title, target.command, target.error].filter(Boolean).join(" · ")}
+                    onClick={() => {
+                      if (target.command) setSelection({ summary: executionSummary, command: target.command });
+                      props.onActive(target.sessionId);
+                    }}
                   >
                     <span className="exec-target-mark">
                       {target.status === "succeeded" ? "✓" : target.status === "queued" ? "↑" : target.status === "cancelled" ? "–" : target.status === "unverified" ? "?" : "✕"}
                     </span>
-                    <span>{target.title}</span>
+                    <span>{target.title}{target.command && executionSummary.targets.length > 1 && ` · ${target.command}`}</span>
                   </button>
                 ))}
               </div>
@@ -377,7 +372,7 @@ export const TerminalArea = memo(function TerminalArea(props: {
           const isFloating = floatingSet.has(tab.id);
           const paneIndex = paneIds.indexOf(tab.id);
           const isSplitTab = !!isSplitVisible && paneIndex >= 0;
-          const isActive = props.activeTab === tab.id;
+          const isActive = !props.logViewer && props.activeTab === tab.id;
 
           let hostStyle: React.CSSProperties | undefined;
           let hostClass: string;
@@ -428,6 +423,7 @@ export const TerminalArea = memo(function TerminalArea(props: {
                     onNotify={props.onNotify}
                     onOpenMarkdownFile={props.onOpenMarkdownFile}
                     onDirtyChange={(dirty, save) => props.onMarkdownDirtyChange?.(tab.id, dirty, save)}
+                    onDraftChange={(text, eol) => props.onMarkdownDraftChange?.(tab.id, text, eol)}
                   />
                 </Suspense>
               )}
@@ -465,6 +461,7 @@ export const TerminalArea = memo(function TerminalArea(props: {
         {active && active.type !== "markdown" && !floatingSet.has(active.id) && !props.logViewer && !props.replay && (
           (props.onQuickOpenSftp && !active.local && !isAttachedExecSession(active) && active.state === "connected")
           || (props.onQuickSplit && visibleTabs.filter((tab) => tab.type !== "markdown").length >= 2)
+          || props.onTogglePaneZoom
           || Boolean(props.onToggleWatchTab)
           || (props.onToggleSnippetBar && (props.commands?.length || 0) > 0)
         ) && (
@@ -483,7 +480,7 @@ export const TerminalArea = memo(function TerminalArea(props: {
             {props.onQuickSplit && visibleTabs.filter((tab) => tab.type !== "markdown").length >= 2 && (
               <button
                 type="button"
-                className={clsx("terminal-quick-hud-btn", isSplitVisible && "terminal-quick-hud-btn-active")}
+                className={clsx("terminal-quick-hud-btn", (isSplitVisible || props.paneZoomed) && "terminal-quick-hud-btn-active")}
                 title={t(lang, "quickHudSplit")}
                 aria-label={t(lang, "quickHudSplit")}
                 onClick={() => props.onQuickSplit?.(active.id)}
@@ -491,15 +488,27 @@ export const TerminalArea = memo(function TerminalArea(props: {
                 <Columns2 size={12} />
               </button>
             )}
-            {props.onToggleWatchTab && (
+            {props.onTogglePaneZoom && (
               <button
                 type="button"
-                className={clsx("terminal-quick-hud-btn", props.watchedTabIds?.includes(active.id) && "terminal-quick-hud-btn-active")}
-                title={t(lang, props.watchedTabIds?.includes(active.id) ? "watchTabDisable" : "watchTabEnable")}
-                aria-label={t(lang, props.watchedTabIds?.includes(active.id) ? "watchTabDisable" : "watchTabEnable")}
+                className={clsx("terminal-quick-hud-btn", props.paneZoomed && "terminal-quick-hud-btn-active")}
+                title={t(lang, props.paneZoomed ? "actionRestorePanes" : "actionZoomPane") + " (Ctrl+Shift+Enter)"}
+                aria-label={t(lang, props.paneZoomed ? "actionRestorePanes" : "actionZoomPane")}
+                onClick={props.onTogglePaneZoom}
+              >
+                {props.paneZoomed ? <Minimize2 size={12} /> : <Maximize2 size={12} />}
+              </button>
+            )}
+            {props.onToggleWatchTab && active.state === "connected" && (
+              <button
+                type="button"
+                className={clsx("terminal-quick-hud-btn", watching && "terminal-quick-hud-btn-active")}
+                title={watchLabel}
+                aria-label={watchLabel}
+                aria-pressed={watching}
                 onClick={() => props.onToggleWatchTab?.(active.id)}
               >
-                {props.watchedTabIds?.includes(active.id) ? <BellRing size={12} /> : <Bell size={12} />}
+                {watching ? <BellRing size={12} /> : <Bell size={12} />}
               </button>
             )}
             {props.onToggleSnippetBar && (props.commands?.length || 0) > 0 && (
@@ -620,12 +629,25 @@ export const TerminalArea = memo(function TerminalArea(props: {
           </div>
         )}
       </div>
+      {showBroadcastBar && showBroadcastTargets && !!props.broadcastTargets?.length && (
+        <div className="broadcast-target-list">
+          <strong>{commandTargetCount(lang, props.broadcastTargets)}</strong>
+          {props.broadcastTargets.map(target => (
+            <button key={target.id} type="button" className="mini-btn" onClick={() => props.onActive(target.id)}>
+              {target.title}
+            </button>
+          ))}
+        </div>
+      )}
       {showBroadcastBar && (
         <div className="broadcast-input-bar" role="region" aria-label={t(lang, "broadcastSend")}>
-          <span className="broadcast-input-badge">
+          <button type="button" className="broadcast-input-badge" disabled={!props.broadcastTargets?.length}
+            aria-expanded={showBroadcastTargets} title={t(lang, "broadcastTargetList")}
+            onClick={() => setShowBroadcastTargets(shown => !shown)}>
             <Radio size={12} className="shrink-0" />
             <span>{props.broadcastCount} SSH</span>
-          </span>
+            {!!props.broadcastOutsideScope && <span>{t(lang, "broadcastOutsideScope", { count: String(props.broadcastOutsideScope) })}</span>}
+          </button>
           <input
             className="broadcast-input-field"
             value={broadcastDraft}
@@ -731,17 +753,9 @@ export const TerminalArea = memo(function TerminalArea(props: {
                 className="snippet-chip"
                 disabled={active.state !== "connected"}
                 title={cmd.command}
-                onClick={() => {
-                  props.onRunCommand?.(cmd);
-                  setRanSnippetId(cmd.id);
-                  if (ranSnippetTimerRef.current !== null) window.clearTimeout(ranSnippetTimerRef.current);
-                  ranSnippetTimerRef.current = window.setTimeout(() => {
-                    ranSnippetTimerRef.current = null;
-                    setRanSnippetId("");
-                  }, 900);
-                }}
+                onClick={() => props.onRunCommand?.(cmd)}
               >
-                {ranSnippetId === cmd.id ? <span className="action-feedback-pop"><Check size={10} /></span> : <Zap size={10} className="shrink-0" />}
+                <Zap size={10} className="shrink-0" />
                 <span>{cmd.name}</span>
               </button>
             ))}
@@ -763,6 +777,9 @@ export const TerminalArea = memo(function TerminalArea(props: {
         <TerminalStatusBar
           tabId={active.id}
           tab={active}
+          command={props.shellCommand}
+          onRevealCommand={props.onRevealCommand}
+          onNotify={props.onNotify}
           profile={props.profiles.find((p) => p.id === active.profileId)}
           broadcastInput={props.broadcastInput}
           broadcastCount={props.broadcastCount}

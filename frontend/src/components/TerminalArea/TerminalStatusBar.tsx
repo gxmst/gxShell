@@ -1,11 +1,14 @@
 import { memo, useEffect, useState } from "react";
 import clsx from "clsx";
-import { Folder, Radio, Zap } from "lucide-react";
+import { CheckCircle2, CircleHelp, CircleX, Folder, Radio, Timer, Zap } from "lucide-react";
+import type { ShellCommand } from "../../utils/shellIntegration";
 import type { Tab } from "../../types";
 import type { types } from "../../../wailsjs/go/models";
 import { useSessionMetrics } from "../../hooks/useSessionMetrics";
 import { probeLatency } from "../../utils/format";
+import { isRemoteSession, sessionProfile, sessionTargetLabel } from "../../utils/sessionIdentity";
 import { t } from "../../i18n";
+import { TerminalEncoding } from "./TerminalEncoding";
 
 type Dims = { cols: number; rows: number };
 
@@ -16,6 +19,8 @@ type Dims = { cols: number; rows: number };
 export const TerminalStatusBar = memo(function TerminalStatusBar(props: {
   tabId: string;
   tab: Tab;
+  command?: ShellCommand;
+  onRevealCommand?: (id: string, markerId: number) => void;
   profile?: types.Profile;
   broadcastInput?: boolean;
   broadcastCount?: number;
@@ -23,13 +28,15 @@ export const TerminalStatusBar = memo(function TerminalStatusBar(props: {
   getDimensions?: (id: string) => Dims | null | undefined;
   getCurrentDirectory?: (id: string) => { path: string; host?: string } | null | undefined;
   onOpenCurrentDirectory?: (id: string, path: string) => void;
+  onNotify?: (message: string, tone: "error") => void;
   snippetBarOpen?: boolean;
   onToggleSnippetBar?: () => void;
   language: string;
 }) {
   const { language: propLanguage, tabId: propTabId, getDimensions: propGetDimensions, getCurrentDirectory: propGetCurrentDirectory, tab: propTab, profile: propProfile, onOpenCurrentDirectory: propOnOpenCurrentDirectory, broadcastInput: propBroadcastInput, broadcastCount: propBroadcastCount, sessionCount: propSessionCount, snippetBarOpen: propSnippetBarOpen, onToggleSnippetBar: propOnToggleSnippetBar } = props;
   const lang = propLanguage;
-  const probe = useSessionMetrics(propTab.local ? undefined : propTabId)?.probeHistory?.at(-1);
+  const remoteHost = isRemoteSession(propTab);
+  const probe = useSessionMetrics(remoteHost ? propTabId : undefined)?.probeHistory?.at(-1);
   const [dims, setDims] = useState<Dims | null>(null);
   const [currentDirectory, setCurrentDirectory] = useState("");
 
@@ -58,23 +65,28 @@ export const TerminalStatusBar = memo(function TerminalStatusBar(props: {
     : state === "error" ? t(lang, "terminalStateError")
     : t(lang, "terminalStateDisconnected");
 
-  const target = local
-    ? (propProfile?.name || t(lang, "terminalLocal"))
-    : propProfile
-      ? `${propProfile.username}@${propProfile.host}${propProfile.port && propProfile.port !== 22 ? `:${propProfile.port}` : ""}`
-      : propTab.title;
-
+  const profile = sessionProfile(propTab, propProfile);
+  const target = sessionTargetLabel(propTab, propProfile, lang);
 
   const latencyTone = probe?.state === "reply"
     ? (probe.rttMs < 80 ? "tsb-latency-ok" : probe.rttMs <= 200 ? "tsb-latency-warn" : "tsb-latency-bad")
     : "";
-  const envColor = !local ? (propProfile?.color || "") : "";
+  const envColor = !local ? (profile?.color || "") : "";
+  const command = state === "connected" ? props.command : undefined;
+  const running = command?.finishedAt === undefined;
+  const code = command?.exitCode;
+  const markerId = command?.markerId;
+  const outcome = running ? "running" : code === undefined ? "unknown" : code === 0 ? "success" : "failure";
+  const StatusIcon = running ? Timer : code === undefined ? CircleHelp : code === 0 ? CheckCircle2 : CircleX;
+  const statusLabel = running ? t(lang, "shellRunning")
+    : code === undefined ? t(lang, "shellUnknown") : t(lang, "shellExit", { code: String(code) });
+  const commandLabel = markerId === undefined ? statusLabel : statusLabel + " · " + t(lang, "shellShowOutput");
 
   return (
     <div className="terminal-statusbar" data-state={state}>
-      <span className="tsb-seg tsb-state">
+      <span className="tsb-seg tsb-state" title={stateLabel}>
         <span className="tsb-dot" />
-        {stateLabel}
+        <span>{stateLabel}</span>
       </span>
       <span className="tsb-sep" />
       <span className="tsb-seg tsb-target" title={target}>
@@ -89,7 +101,8 @@ export const TerminalStatusBar = memo(function TerminalStatusBar(props: {
             type="button"
             className="tsb-seg tsb-cwd"
             title={currentDirectory}
-            disabled={local || !propOnOpenCurrentDirectory}
+            aria-label={currentDirectory}
+            disabled={!remoteHost || !propOnOpenCurrentDirectory}
             onClick={() => propOnOpenCurrentDirectory?.(propTabId, currentDirectory)}
           >
             <Folder size={11} />
@@ -98,7 +111,7 @@ export const TerminalStatusBar = memo(function TerminalStatusBar(props: {
         </>
       )}
 
-      {!local && state === "connected" && probe?.state === "reply" && (
+      {remoteHost && probe?.state === "reply" && (
         <>
           <span className="tsb-sep" />
           <span className={clsx("tsb-seg tsb-latency", latencyTone)} title={probe.method.toUpperCase()}>
@@ -109,6 +122,21 @@ export const TerminalStatusBar = memo(function TerminalStatusBar(props: {
 
       <span className="tsb-spacer" />
 
+      {command && (
+        <button
+          type="button"
+          className="tsb-seg tsb-command"
+          data-outcome={outcome}
+          title={commandLabel}
+          aria-label={commandLabel}
+          disabled={markerId === undefined || !props.onRevealCommand}
+          onClick={() => markerId !== undefined && props.onRevealCommand?.(propTabId, markerId)}
+        >
+          <StatusIcon size={12} aria-hidden="true" />
+          <span>{statusLabel}</span>
+        </button>
+      )}
+
       {propOnToggleSnippetBar && (
         <>
           <button
@@ -116,6 +144,7 @@ export const TerminalStatusBar = memo(function TerminalStatusBar(props: {
             className={clsx("tsb-seg tsb-snippet-btn", propSnippetBarOpen && "tsb-snippet-btn-active")}
             onClick={propOnToggleSnippetBar}
             title={t(lang, "snippetsToggleHint")}
+            aria-label={t(lang, "snippetsLabel")}
             aria-pressed={!!propSnippetBarOpen}
           >
             <Zap size={11} />
@@ -135,7 +164,13 @@ export const TerminalStatusBar = memo(function TerminalStatusBar(props: {
         <span className="tsb-seg tsb-dims">{dims.cols}×{dims.rows}</span>
       )}
       <span className="tsb-sep" />
-      <span className="tsb-seg tsb-enc">UTF-8</span>
+      <TerminalEncoding
+        key={propTabId}
+        sessionId={!local && state === "connected" ? propTabId : undefined}
+        encoding={propTab.encoding}
+        language={lang}
+        onNotify={props.onNotify}
+      />
       <span className="tsb-sep" />
       <span className="tsb-seg tsb-sessions" title={t(lang, "activeSessions")}>
         {t(lang, propSessionCount === 1 ? "sessionCountOne" : "sessionCountMany", { count: String(propSessionCount) })}

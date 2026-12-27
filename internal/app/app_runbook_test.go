@@ -13,6 +13,23 @@ import (
 	"gxShell/backend/types"
 )
 
+func TestEmptyRunbookReportReturnsArrays(t *testing.T) {
+	// The webview expects both slices to serialize as arrays, even before
+	// the settings store is ready and when a scan finds no matching lines.
+	app := newProfileTestApp(t)
+	settings := config.DefaultSettings()
+	settings.RunbookDirs = []string{t.TempDir()}
+	if err := app.store.SaveSettings(settings); err != nil {
+		t.Fatal(err)
+	}
+	for _, a := range []*App{{}, app} {
+		report, err := a.SearchRunbookReport("missing")
+		if err != nil || report.Matches == nil || len(report.Matches) != 0 || report.SkippedRoots == nil || len(report.SkippedRoots) != 0 {
+			t.Fatalf("expected empty search arrays, got %#v, %v", report, err)
+		}
+	}
+}
+
 func TestAiExecuteToolsAllowsSearchRunbooksEndToEnd(t *testing.T) {
 	dir := t.TempDir()
 	runbookDir := filepath.Join(dir, "runbooks")
@@ -54,7 +71,7 @@ func TestAiExecuteToolsAllowsSearchRunbooksEndToEnd(t *testing.T) {
 	if strings.HasPrefix(got, "BLOCKED:") {
 		t.Fatalf("search_runbooks was unexpectedly blocked: %s", got)
 	}
-	if !strings.Contains(got, "nginx.md") || !strings.Contains(got, "nginx -t") {
+	if !strings.Contains(got, "nginx.md") || !strings.Contains(got, "nginx -t") || !strings.Contains(got, "Scanned 1 runbook file") {
 		t.Fatalf("expected verbatim runbook match, got: %s", got)
 	}
 	_ = types.AppSettings{}

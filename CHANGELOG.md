@@ -5,6 +5,34 @@ from the version section in this file.
 
 ## [Unreleased]
 
+## [1.9.0] - 2026-12-27
+
+### English
+
+- Upgrading from 1.8.4 also brings a searchable tab picker with a hidden-tab count, clearer Raw CLI results and fixes for Docker terminal disconnects.
+- Filter tabs by server, switch the encoding of a single SSH terminal and watch a command in the background. When the shell reports an exit code, click it to return to the start of the output.
+- Preview batch commands for each terminal and distinguish queued input from confirmed results. Review named steps from local Markdown runbooks, approve them individually and record the outcome in the audit history.
+- Compare file contents in dual-pane SFTP, retry failed transfers and preview conflicts before merging a remote archive into a directory. Narrow panels now have separate sort buttons for name, size and modification time.
+- Protect existing files when transfers resume or multiple windows write to the same destination. Stop an archive merge on disconnect, report partial results and clean up read-only staging directories.
+- Keep the last lines of output when a Windows shell exits. Recheck the SSH target after a pending CLI connection to a previous address finishes. Use an account-private lock for crontab edits.
+- Compare open drafts or saved versions of text documents. Keep edits across SSH reconnects and check the remote file version before saving.
+- Coordinate local terminal input, resizing and shutdown on Windows. Avoid holding the window lock while hiding the main workbench.
+- Check the live session before browsing files in a detached window. Prevent delayed display requests from reopening closed settings and quick-connect windows. Correct the welcome screen's single-click hint and preserve literal dollar signs and braces in translated prompts.
+- In the separately built Android companion, preview and attach to remote tmux sessions, reload systemd services with a status check, and paste manually when the WebView cannot read the clipboard. The host editor now rejects nested jump hosts that would prevent connection and backup import.
+
+### 中文
+
+- 从 1.8.4 升级还可获得带隐藏数量的可搜索标签列表、更清晰的 Raw CLI 执行结果，以及 Docker 终端断线修复。
+- 支持按服务器筛选标签、单独切换某个 SSH 终端的编码，以及在后台关注命令进度。Shell 上报退出码后，点击退出码可跳回输出起点。
+- 批量命令可逐终端预览，区分输入已排队与已确认的执行结果。可从本地 Markdown 运维手册选择具名步骤，逐项审批，并在变更审计中记录复核结论。
+- 双栏 SFTP 支持比对文件内容、重试失败项，远端解压合并前可预览并处理冲突。窄侧栏改用名称、大小和修改时间排序按钮。
+- 修复断点续传和多窗口同时写入可能提前覆盖目标文件的问题。远端解压合并遇到断线会停止并报告已完成和未完成的数量，清理临时目录时可处理只读子目录。
+- 修复 Windows 终端退出时可能丢失最后几行输出的问题。CLI 在旧地址的连接尝试结束后会重新核对 SSH 目标。编辑计划任务时改用当前账号的私有锁目录。
+- 支持比较文档草稿或已保存版本。SSH 重连后保留编辑内容，保存前核对远端文件版本。
+- 修复 Windows 本地终端同时输入、调整大小和关闭时的竞态，降低独立窗口打开时隐藏主窗口卡住的风险。
+- 独立文件窗口先确认会话仍在线，再读取远端目录。修复设置、快速连接窗口关闭后可能再次弹出的问题。修正欢迎页的单击连接提示，保留弹窗中名称和错误信息里的美元符号与花括号。
+- 单独构建的 Android 伴侣支持预览、接入远端 tmux 会话。重载 systemd 服务后会核对执行状态，WebView 无法读取剪贴板时可手动粘贴并确认发送。保存主机时会拦截导致连接和备份导入失败的多级跳板配置。
+
 ## [1.8.6] - 2026-12-23
 
 ### English
@@ -363,8 +391,7 @@ from the version section in this file.
 - 全局搜索覆盖连接、已打开标签、命令和工作区操作；终端搜索增加清晰的匹配计数与导航。
 - 工作区恢复改为显式开关，并增加顶层错误兜底、辅助功能和键盘交互改进。
 
-[1.8.6]: https://github.com/gxmst/gxShell/releases/tag/v1.8.6
-[1.8.5]: https://github.com/gxmst/gxShell/releases/tag/v1.8.5
+[1.9.0]: https://github.com/gxmst/gxShell/releases/tag/v1.9.0
 [1.8.4]: https://github.com/gxmst/gxShell/releases/tag/v1.8.4
 [1.8.3]: https://github.com/gxmst/gxShell/releases/tag/v1.8.3
 [1.6.0]: https://github.com/gxmst/gxShell/releases/tag/v1.6.0

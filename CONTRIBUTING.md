@@ -27,6 +27,11 @@ npm audit --audit-level=moderate
 npm run lint
 npm test
 npm run build   # runs check:i18n, check:version, check:bindings, check:css
+cd ../mobile/web
+npm ci
+npm test
+npm run build   # embeds the mobile UI on the next Go build
+cd ../..
 ```
 
 ```bash

@@ -38,7 +38,9 @@ type Session struct {
 	outputFlow   *termio.OutputFlow
 	outputReader io.ReadCloser
 	outputDone   chan struct{}
+	inputDone    chan struct{}
 	done         chan struct{}
+	resizeMu     sync.Mutex
 	closeOnce    sync.Once
 	mu           sync.RWMutex
 }
@@ -146,35 +148,42 @@ func (m *Manager) ConnectCommand(command string, args []string, label string, st
 		pty.Close()
 		return types.SessionInfo{}, fmt.Errorf("start shell: %w", err)
 	}
-	reader, err := prepareOutputReader(pty)
+	session := &Session{
+		info:       info,
+		pty:        pty,
+		cmd:        cmd,
+		done:       make(chan struct{}),
+		inputDone:  make(chan struct{}),
+		outputDone: make(chan struct{}),
+	}
+	session.outputReader, err = prepareOutputReader(pty)
 	if err != nil {
 		_ = cmd.Process.Kill()
-		closePTY(pty, nil)
+		session.forceClosePTY()
 		go func() { _ = xpty.WaitProcess(context.Background(), cmd) }()
 		return types.SessionInfo{}, fmt.Errorf("prepare pty output: %w", err)
-	}
-
-	session := &Session{
-		info:         info,
-		pty:          pty,
-		cmd:          cmd,
-		done:         make(chan struct{}),
-		outputReader: reader,
-		outputDone:   make(chan struct{}),
 	}
 	if m.outputFlowEnabled.Load() {
 		session.outputFlow = termio.NewOutputFlow(session.done, termio.OutputWindow)
 	}
-	session.writer = termio.NewWriteQueue(session.done, 1024*1024, func(data []byte) error {
-		session.mu.RLock()
-		pty := session.pty
-		session.mu.RUnlock()
-		if pty == nil {
-			return errors.New("local terminal is not writable")
-		}
-		_, writeErr := pty.Write(data)
+	input := io.Writer(pty)
+	if console, ok := pty.(*xpty.ConPty); ok {
+		// os.File keeps the pipe handle valid during Write and supports concurrent Close.
+		input = console.InPipe()
+	}
+	session.writer = termio.NewWriteQueue(session.inputDone, 1024*1024, func(data []byte) error {
+		_, writeErr := input.Write(data)
 		return writeErr
 	}, func(writeErr error) {
+		// A forced disconnect can break the pipe before the input queue stops.
+		select {
+		case <-session.done:
+			return
+		default:
+		}
+		if isConsoleInputEOF(writeErr) {
+			return
+		}
 		m.emitSession("terminal:error", session, map[string]any{
 			"error": "local terminal input failed: " + writeErr.Error(),
 		})
@@ -191,7 +200,7 @@ func (m *Manager) ConnectCommand(command string, args []string, label string, st
 			_ = cmd.Process.Kill()
 		}
 		close(session.done)
-		closePTY(pty, reader)
+		session.forceClosePTY()
 		go func() { _ = xpty.WaitProcess(context.Background(), cmd) }()
 		return types.SessionInfo{}, fmt.Errorf("local terminal limit reached (%d max)", maxLocalSessions)
 	}
@@ -206,7 +215,7 @@ func (m *Manager) ConnectCommand(command string, args []string, label string, st
 	m.emit("terminal:connecting", info)
 	m.emit("terminal:connected", info)
 
-	go m.forwardOutput(session, reader)
+	go m.forwardOutput(session, session.outputReader)
 
 	go func() {
 		defer func() {
@@ -219,7 +228,7 @@ func (m *Manager) ConnectCommand(command string, args []string, label string, st
 		_ = xpty.WaitProcess(context.Background(), cmd)
 		// ConPTY finishes its output when the console closes. The independent
 		// reader remains open until it has delivered that final buffered output.
-		finishPTYOutput(pty)
+		session.finishPTYOutput()
 		<-session.outputDone
 		m.Disconnect(id)
 	}()
@@ -237,27 +246,34 @@ func (m *Manager) Disconnect(id string) error {
 	delete(m.sessions, id)
 	m.mu.Unlock()
 
-	session.closeOnce.Do(func() {
-		session.mu.Lock()
-		close(session.done)
-		cmd, pty, reader := session.cmd, session.pty, session.outputReader
-		if session.info.State != types.SessionError {
-			session.info.State = types.SessionDisconnected
-		}
-		info := session.info
-		session.mu.Unlock()
-		// Closing ConPTY may wait for its output reader. That reader publishes
-		// events under session.mu, so close the handles after releasing the lock.
-		if cmd != nil && cmd.Process != nil {
-			_ = cmd.Process.Kill()
-		}
-		closePTY(pty, reader)
-		if session.outputDone != nil {
-			<-session.outputDone
-		}
-		m.emit("terminal:disconnected", info)
-	})
+	// Only the caller that removed the session can reach this point.
+	close(session.done)
+	session.mu.Lock()
+	if session.info.State != types.SessionError {
+		session.info.State = types.SessionDisconnected
+	}
+	info := session.info
+	session.mu.Unlock()
+	if session.cmd != nil && session.cmd.Process != nil {
+		_ = session.cmd.Process.Kill()
+	}
+	session.forceClosePTY()
+	if session.outputDone != nil {
+		<-session.outputDone
+	}
+	m.emit("terminal:disconnected", info)
 	return nil
+}
+
+// Natural exit and forced disconnect can both reach Close. Stop input and
+// wait for in-flight resizes without holding the output reader's lock.
+func (s *Session) closePTY() {
+	s.closeOnce.Do(func() {
+		s.resizeMu.Lock()
+		close(s.inputDone)
+		s.resizeMu.Unlock()
+		_ = s.pty.Close()
+	})
 }
 
 func (m *Manager) Write(id string, data string) error {
@@ -265,13 +281,12 @@ func (m *Manager) Write(id string, data string) error {
 	if err != nil {
 		return err
 	}
-	session.mu.RLock()
-	writer := session.writer
-	session.mu.RUnlock()
-	if writer == nil {
-		return errors.New("local terminal is not writable")
+	select {
+	case <-session.inputDone:
+		return os.ErrClosed
+	default:
+		return session.writer.Enqueue([]byte(data))
 	}
-	return writer.Enqueue([]byte(data))
 }
 
 func (m *Manager) Resize(id string, cols int, rows int) error {
@@ -279,9 +294,14 @@ func (m *Manager) Resize(id string, cols int, rows int) error {
 	if err != nil {
 		return err
 	}
-	session.mu.RLock()
-	defer session.mu.RUnlock()
-	return session.pty.Resize(cols, rows)
+	session.resizeMu.Lock()
+	defer session.resizeMu.Unlock()
+	select {
+	case <-session.inputDone:
+		return os.ErrClosed
+	default:
+		return session.pty.Resize(cols, rows)
+	}
 }
 
 func (m *Manager) Get(id string) (types.SessionInfo, error) {

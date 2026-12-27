@@ -5,6 +5,7 @@ import { GetLatestMetrics } from "../../../wailsjs/go/app/App";
 import { EventsOn } from "../../../wailsjs/runtime/runtime";
 import type { types } from "../../../wailsjs/go/models";
 import type { Tab } from "../../types";
+import { tabLabel } from "../../utils/sessionIdentity";
 import { probeLatency } from "../../utils/format";
 import { isValidOsType } from "../../utils/serverOs";
 import { ServerOsIcon } from "../common/ServerOsIcon";
@@ -92,24 +93,24 @@ export function FleetOverview({
               >
                 <span className="fleet-card-os-icon" data-os={os}><ServerOsIcon os={os} size={13} /></span>
                 <span className="status-dot connected" />
-                <span className="truncate">{tab.title}</span>
+                <span className="truncate">{tabLabel(tab)}</span>
               </button>
               {probe?.state === "reply" && (
                 <span className="fleet-card-latency">{probeLatency(probe.rttMs)}</span>
               )}
               <div className="fleet-card-actions">
                 {onFocusTab && (
-                  <button type="button" className="mini-btn" onClick={() => onFocusTab(tab.id)} title={t(locale, "fleetFocusTab")} aria-label={`${t(locale, "fleetFocusTab")} ${tab.title}`}>
+                  <button type="button" className="mini-btn" onClick={() => onFocusTab(tab.id)} title={t(locale, "fleetFocusTab")} aria-label={`${t(locale, "fleetFocusTab")} ${tabLabel(tab)}`}>
                     <TerminalSquare size={11} />
                   </button>
                 )}
                 {onOpenSftp && (
-                  <button type="button" className="mini-btn" onClick={() => onOpenSftp(tab)} title={t(locale, "fleetOpenSftp")} aria-label={`${t(locale, "fleetOpenSftp")} ${tab.title}`}>
+                  <button type="button" className="mini-btn" onClick={() => onOpenSftp(tab)} title={t(locale, "fleetOpenSftp")} aria-label={`${t(locale, "fleetOpenSftp")} ${tabLabel(tab)}`}>
                     <FolderOpen size={11} />
                   </button>
                 )}
                 {onOpenMonitor && (
-                  <button type="button" className="mini-btn" onClick={() => onOpenMonitor(tab)} title={t(locale, "fleetOpenMonitor")} aria-label={`${t(locale, "fleetOpenMonitor")} ${tab.title}`}>
+                  <button type="button" className="mini-btn" onClick={() => onOpenMonitor(tab)} title={t(locale, "fleetOpenMonitor")} aria-label={`${t(locale, "fleetOpenMonitor")} ${tabLabel(tab)}`}>
                     <Activity size={11} />
                   </button>
                 )}

@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -18,6 +19,18 @@ import (
 	sshmanager "gxShell/backend/ssh"
 	"gxShell/backend/types"
 )
+
+// Resolve jump hosts before remapping IDs. The derived identity belongs to
+// workspace snapshots, never to the profiles.json written by the import.
+func backupProfileEndpoints(profiles []types.Profile) map[string]string {
+	resolved := slices.Clone(profiles)
+	sshmanager.ResolveProfileEndpoints(resolved)
+	endpoints := make(map[string]string, len(profiles))
+	for _, profile := range resolved {
+		endpoints[profile.ID] = profile.EndpointID
+	}
+	return endpoints
+}
 
 func (a *App) planBackup(payload backupPayload, workspaces, policy string, restoreSettings bool) (*backupPlan, error) {
 	if policy != "keep" && policy != "copy" {
@@ -51,18 +64,22 @@ func (a *App) planBackup(payload backupPayload, workspaces, policy string, resto
 	if err := json.Unmarshal(plan.before["settings.json"], &settings); err != nil {
 		return nil, err
 	}
-	byID, byIdentity := map[string]int{}, map[string]int{}
+	localEndpoints := backupProfileEndpoints(profiles)
+	sourceEndpoints := backupProfileEndpoints(payload.Profiles)
+	byID, byEndpoint := map[string]int{}, map[string]int{}
 	for i, profile := range profiles {
 		byID[profile.ID] = i
-		byIdentity[profileIdentity(profile)] = i
+		byEndpoint[localEndpoints[profile.ID]] = i
+		profiles[i].EndpointID = ""
 	}
 	idMap := map[string]string{}
 	start := len(profiles)
 	for _, profile := range payload.Profiles {
 		oldID := profile.ID
+		profile.EndpointID = sourceEndpoints[oldID]
 		index, conflict := byID[oldID]
 		if !conflict {
-			index, conflict = byIdentity[profileIdentity(profile)]
+			index, conflict = byEndpoint[profile.EndpointID]
 		}
 		if conflict && policy == "keep" {
 			idMap[oldID] = profiles[index].ID
@@ -106,13 +123,8 @@ func (a *App) planBackup(payload backupPayload, workspaces, policy string, resto
 		plan.preview.Profiles++
 		plan.preview.Changes = append(plan.preview.Changes, backupChange{"profile", profile.Name, "add"})
 	}
-	for i := start; i < len(profiles); i++ {
-		profiles[i].ProxyJumpID = idMap[profiles[i].ProxyJumpID]
-	}
-	for i := start; i < len(profiles); i++ {
-		if err := validateProfileProxyJump(profiles[i], profiles); err != nil {
-			return nil, fmt.Errorf("imported jump host for %s: %w", profiles[i].Name, err)
-		}
+	if err := backup.RemapJumpHosts(profiles, start, idMap); err != nil {
+		return nil, err
 	}
 	type commandIdentity struct{ name, category string }
 	commandIDs := make(map[string]bool, len(commands))
@@ -139,6 +151,7 @@ func (a *App) planBackup(payload backupPayload, workspaces, policy string, resto
 		plan.preview.Changes = append(plan.preview.Changes, backupChange{"command", command.Name, "add"})
 	}
 	importedWorkspaces, _ := parseBackupWorkspaces(payload.Workspaces)
+	mergedEndpoints := backupProfileEndpoints(profiles)
 	for _, workspace := range importedWorkspaces {
 		conflict := false
 		for _, existing := range existingWorkspaces {
@@ -180,6 +193,14 @@ func (a *App) planBackup(payload backupPayload, workspaces, policy string, resto
 				mapped := idMap[item.Target]
 				if mapped == "" {
 					return nil, errors.New("workspace references a missing profile")
+				}
+				// Older backups only recorded the source profile. Never silently
+				// rebind a workspace to a different route under the same ID.
+				if item.EndpointID == "" {
+					item.EndpointID = sourceEndpoints[item.Target]
+				}
+				if item.EndpointID != mergedEndpoints[mapped] {
+					plan.preview.Warnings = append(plan.preview.Warnings, "Workspace server changed and will be skipped when opened: "+workspace.Name+" / "+item.Title)
 				}
 				item.Target = mapped
 				item.Key = "p:" + mapped

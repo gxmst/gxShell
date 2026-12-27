@@ -8,6 +8,7 @@ import (
 
 	"gxShell/backend/config"
 	"gxShell/backend/localterm"
+	sshmanager "gxShell/backend/ssh"
 	"gxShell/backend/termio"
 	"gxShell/backend/types"
 )
@@ -24,6 +25,12 @@ func (a *App) ConnectWithSecrets(profileID string, password string, privateKeyPa
 
 // ConnectTerminal opens or restores one independently addressable terminal.
 func (a *App) ConnectTerminal(profileID string, instanceID string, password string, privateKeyPassphrase string, cols int, rows int) (types.SessionInfo, error) {
+	return a.ConnectTerminalAt(profileID, instanceID, "", password, privateKeyPassphrase, cols, rows)
+}
+
+// ConnectTerminalAt binds a delayed connection (e.g. a password prompt or
+// reconnect timer) to the route selected before waiting for user input.
+func (a *App) ConnectTerminalAt(profileID, instanceID, endpointID, password, privateKeyPassphrase string, cols, rows int) (types.SessionInfo, error) {
 	// Check rate limit
 	if err := a.rateLimiter.CheckAndRecord(profileID); err != nil {
 		return types.SessionInfo{}, err
@@ -32,6 +39,9 @@ func (a *App) ConnectTerminal(profileID string, instanceID string, password stri
 	fullProfile, err := a.getProfileForConnect(profileID)
 	if err != nil {
 		return types.SessionInfo{}, err
+	}
+	if endpointID != "" && fullProfile.EndpointID != endpointID {
+		return types.SessionInfo{}, sshmanager.ErrEndpointChanged
 	}
 
 	// Load saved secrets if RememberPassword is enabled
@@ -58,6 +68,9 @@ func (a *App) ConnectTerminal(profileID string, instanceID string, password stri
 	jumpProfile, err := a.connectionJumpProfile(fullProfile.ProxyJumpID)
 	if err != nil {
 		return types.SessionInfo{}, err
+	}
+	if sshmanager.EndpointID(fullProfile, jumpProfile) != fullProfile.EndpointID {
+		return types.SessionInfo{}, sshmanager.ErrEndpointChanged
 	}
 
 	settings, settingsErr := a.store.GetSettings()
@@ -91,7 +104,11 @@ func (a *App) ConnectTerminal(profileID string, instanceID string, password stri
 
 	// Reset rate limiter on successful connection
 	a.rateLimiter.Reset(profileID)
-	a.touchProfile(profileID)
+	if !a.touchProfile(profileID, info.EndpointID) {
+		// Keep the established terminal visible, but skip automatic actions
+		// and tunnel startup for a profile that changed during the handshake.
+		return info, nil
+	}
 
 	// Start monitoring if enabled
 	if settings.MonitorEnabled {
@@ -192,8 +209,15 @@ func (a *App) ReconnectWithSecrets(sessionID string, password string, privateKey
 	if err != nil {
 		return types.SessionInfo{}, err
 	}
+	profile, err := a.GetProfile(old.ProfileID)
+	if err != nil {
+		return types.SessionInfo{}, err
+	}
+	if old.EndpointID != "" && old.EndpointID != profile.EndpointID {
+		return types.SessionInfo{}, sshmanager.ErrEndpointChanged
+	}
 	_ = a.Disconnect(sessionID)
-	return a.ConnectTerminal(old.ProfileID, old.InstanceID, password, privateKeyPassphrase, old.Cols, old.Rows)
+	return a.ConnectTerminalAt(old.ProfileID, old.InstanceID, profile.EndpointID, password, privateKeyPassphrase, old.Cols, old.Rows)
 }
 
 // WriteToTerminal sends data to a terminal session.
@@ -203,6 +227,11 @@ func (a *App) WriteToTerminal(sessionID string, data string) error {
 		return err
 	}
 	return backend.Write(sessionID, data)
+}
+
+// SetTerminalEncoding applies a live override to one SSH terminal.
+func (a *App) SetTerminalEncoding(sessionID, encoding string) error {
+	return a.ssh.SetTerminalEncoding(sessionID, encoding)
 }
 
 // AcknowledgeTerminalOutput releases the renderer's parsed output bytes.
@@ -245,6 +274,34 @@ func (a *App) ListSessions() []types.SessionInfo {
 		sessions = append(sessions, backend.List()...)
 	}
 	return sessions
+}
+
+var errCommandTargetChanged = errors.New("GX_COMMAND_TARGET_CHANGED")
+
+// SendCommandToTerminalAt closes the gap between a profile edit in another
+// window and the workbench receiving the updated list. Write only queues data.
+func (a *App) SendCommandToTerminalAt(sessionID, command string, expected sshmanager.CommandTarget) error {
+	a.profilesMu.Lock()
+	defer a.profilesMu.Unlock()
+	if _, err := a.checkedCommandSession(sessionID, expected); err != nil {
+		return err
+	}
+	return a.SendCommandToTerminal(sessionID, command)
+}
+
+func (a *App) checkedCommandSession(sessionID string, expected sshmanager.CommandTarget) (types.SessionInfo, error) {
+	info, err := a.ssh.Get(sessionID)
+	if err != nil || info.State != types.SessionConnected || info.EndpointID == "" {
+		return types.SessionInfo{}, errors.New("session not connected")
+	}
+	profiles, err := a.store.ListProfiles()
+	if err != nil {
+		return types.SessionInfo{}, err
+	}
+	if expected != sshmanager.CurrentCommandTarget(info, profiles) {
+		return types.SessionInfo{}, errCommandTargetChanged
+	}
+	return info, nil
 }
 
 // SendCommandToTerminal sends a command to a terminal with automatic newline.

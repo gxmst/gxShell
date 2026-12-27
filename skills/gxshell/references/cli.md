@@ -115,9 +115,8 @@ If a command times out, the CLI exits with code `124` and prints a timeout hint.
 
 The CLI does not create a fresh SSH connection for every command when a usable one already exists.
 
-- On `exec`, gxShell first looks for an active connected SSH session for the selected profile.
-- If one exists, the CLI reuses that SSH client.
-- If none exists, gxShell connects through the same `App.Connect` path used by the GUI terminal.
+- On `exec`, gxShell reuses a connected default SSH session only when its profile and route match the requested alias. Independent terminal instances and Docker exec tabs are excluded.
+- If no matching session exists, gxShell requests a connection through the desktop terminal service. If the saved target or jump host changes during connection, check the alias and close the old terminal before reconnecting.
 - The connected session stays open until the user disconnects it, the app exits, the remote closes it, or gxShell reconnects it.
 - Each CLI command runs in its own short-lived SSH exec channel on that SSH client. It is not typed into the interactive terminal shell and should not pollute a visible terminal prompt.
 - `gxshell-cli status` shows active CLI-accessible SSH sessions.

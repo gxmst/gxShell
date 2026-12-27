@@ -4,6 +4,7 @@ import {
   ActionRegistry,
 } from "../actions/actionRegistry";
 import { isImeComposing } from "../utils/ime";
+import { isNonTerminalEditor } from "../utils/terminalInput";
 
 type HotkeyOptions = {
   activeTab: string;
@@ -31,8 +32,7 @@ export function useHotkeys(options: HotkeyOptions) {
       // where Ctrl+F is *supposed* to work. style/base.css draws the same
       // distinction for focus rings.
       const isTerminalInput = !!target?.closest(".xterm");
-      const isEditable = !isTerminalInput
-        && !!target?.closest("input, textarea, select, [contenteditable='true'], [contenteditable='plaintext-only']");
+      const isEditable = isNonTerminalEditor(target);
       const isOverlay = !!target?.closest("[role='dialog'], .ctx-menu, .tab-action-dropdown");
       const opts = optionsRef.current;
       const context: ActionContext = {

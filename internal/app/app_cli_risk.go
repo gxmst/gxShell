@@ -193,8 +193,8 @@ func formatCliLocalFileApproval(info cliLocalFileInfo) string {
 	return result
 }
 
-func (a *App) rememberCliUploadedFile(profileID, remotePath string, info cliLocalFileInfo) {
-	key := cliUploadKey(profileID, remotePath)
+func (a *App) rememberCliUploadedFile(profile types.Profile, remotePath string, info cliLocalFileInfo) {
+	key := cliUploadKey(profile, remotePath)
 	if key == "" {
 		return
 	}
@@ -216,21 +216,22 @@ func (a *App) rememberCliUploadedFile(profileID, remotePath string, info cliLoca
 		delete(a.cliUploads, oldestKey)
 	}
 	a.cliUploads[key] = cliUploadedFile{
-		ProfileID: profileID, RemotePath: path.Clean(remotePath), Size: info.Size,
+		ProfileID: profile.ID, RemotePath: path.Clean(remotePath), Size: info.Size,
 		SHA256: info.SHA256, Preview: info.Preview, Script: info.Script, UploadedAt: time.Now(),
 	}
 }
 
-func cliUploadKey(profileID, remotePath string) string {
-	profileID = strings.TrimSpace(profileID)
+// A saved profile can be redirected to another host or jump route while
+// the CLI daemon is still running. Keep previews specific to the upload.
+func cliUploadKey(profile types.Profile, remotePath string) string {
 	remotePath = strings.TrimSpace(remotePath)
-	if profileID == "" || remotePath == "" {
+	if profile.ID == "" || profile.EndpointID == "" || remotePath == "" {
 		return ""
 	}
-	return profileID + "\x00" + path.Clean(remotePath)
+	return profile.ID + "\x00" + profile.EndpointID + "\x00" + path.Clean(remotePath)
 }
 
-func (a *App) applyCliUploadedFileRisk(profileID, command string, assessment *riskAssessment) []cliUploadedFile {
+func (a *App) applyCliUploadedFileRisk(profile types.Profile, command string, assessment *riskAssessment) []cliUploadedFile {
 	if assessment == nil {
 		return nil
 	}
@@ -242,7 +243,7 @@ func (a *App) applyCliUploadedFileRisk(profileID, command string, assessment *ri
 	matched := make([]cliUploadedFile, 0, 1)
 	seen := map[string]bool{}
 	for _, operand := range commandPathOperands(command) {
-		key := cliUploadKey(profileID, operand)
+		key := cliUploadKey(profile, operand)
 		item, ok := a.cliUploads[key]
 		if !ok || seen[key] {
 			continue

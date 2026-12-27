@@ -200,7 +200,7 @@ func isHex(value string) bool {
 //
 // existing is the size of the part file already on the destination, or -1 when
 // there is none. The returned offset is 0 for "start from the beginning", in
-// which case the caller truncates. total is the source size.
+// which case the caller creates a fresh file. total is the source size.
 //
 // This selects a candidate offset only. The caller must verify its contents
 // against the source before appending, including after an interrupted pipeline.
@@ -221,6 +221,48 @@ func resumeOffset(existing, total int64, sourceKnown bool) int64 {
 	default:
 		return existing
 	}
+}
+
+// A no-replace promotion links the part to the destination before removing
+// its old name. If that removal failed, writing through the part would edit
+// the published file before the next overwrite decision. Always create a new
+// file for a restart, and check even resumable parts for a shortened target.
+func (j *transferJob) preparePart(client *sftp.Client, target string, total int64, canResume bool) (int64, error) {
+	stat, remove, sameFile := os.Lstat, os.Remove, os.SameFile
+	if j.direction == "upload" {
+		stat, remove = client.Lstat, client.Remove
+		// SFTP v3 does not expose inode numbers. Restart conservatively
+		// when the part and target could be two names for the same file.
+		sameFile = func(a, b os.FileInfo) bool {
+			return a.Size() == b.Size() && a.ModTime().Equal(b.ModTime())
+		}
+	}
+	part, err := stat(j.partPath)
+	if os.IsNotExist(err) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	if !part.Mode().IsRegular() {
+		return 0, fmt.Errorf("%w: %s", errInvalidTransferPart, j.partPath)
+	}
+	if offset := resumeOffset(part.Size(), total, canResume); offset > 0 {
+		current, err := stat(target)
+		if os.IsNotExist(err) || err == nil && !sameFile(part, current) {
+			return offset, nil
+		}
+		if err != nil {
+			return 0, err
+		}
+	}
+	if err := j.waitIfPaused(); err != nil {
+		return 0, err
+	}
+	if err := remove(j.partPath); err != nil && !os.IsNotExist(err) {
+		return 0, fmt.Errorf("remove stale transfer part %s: %w", j.partPath, err)
+	}
+	return 0, nil
 }
 
 // localPartPath is the part path for a download, alongside the final file.
@@ -289,6 +331,9 @@ func (m *Manager) removeUnusedPart(partPath, direction string, remove func(strin
 }
 
 func (j *transferJob) remoteIdentity() string {
+	if j.endpointID != "" {
+		return "endpoint:" + j.endpointID
+	}
 	if j.runtimeID != "" {
 		return j.runtimeID
 	}
@@ -356,11 +401,16 @@ type partEntry struct {
 func removableParts(entries []partEntry, base string, keep string, inUse map[string]bool, now time.Time) []string {
 	var remove []string
 	prefix := base + artifactMarker
+	copyPrefix := prefix + "copy-"
 	for _, entry := range entries {
-		if entry.path == keep || !IsTransferArtifact(entry.path) || inUse[entry.path] {
+		// A leftover .bak can be the only copy of the pre-download file
+		// after a crash or failed rollback. Only staging parts are disposable.
+		if entry.path == keep || !strings.HasSuffix(entry.path, partSuffix) || !IsTransferArtifact(entry.path) || inUse[entry.path] {
 			continue
 		}
-		if strings.HasPrefix(entry.path, prefix) {
+		// A remote copy has a random name and no resumable transfer job.
+		// Even for this destination, only sweep it after the usual grace period.
+		if strings.HasPrefix(entry.path, prefix) && !strings.HasPrefix(entry.path, copyPrefix) {
 			remove = append(remove, entry.path)
 			continue
 		}

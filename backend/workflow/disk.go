@@ -10,7 +10,7 @@ import (
 var DiskScopes = []string{"/var/log", "/var/cache", "/var/lib/docker", "/home", "/tmp"}
 
 func (m *Manager) StartDiskDiagnosis(ctx context.Context, sessionID, profileID, target, language string, cfg ai.Config) (Run, error) {
-	return m.start(ctx, sessionID, profileID, target, language, cfg, "disk_diagnosis", "", 0)
+	return m.StartForTarget(ctx, InspectionTarget{SessionID: sessionID, ProfileID: profileID, Target: target}, language, cfg, "disk_diagnosis", "", 0)
 }
 
 func diskUsageCommand(scope string) (string, error) {

@@ -45,14 +45,34 @@ try {
       terminal: { fontFamily: 'Consolas, monospace', fontSize: 14, lineHeight: 1.25, cursorStyle: 'block', cursorBlink: true, themeName: 'Light', backgroundOpacity: 1, scrollbackLines: 5000 },
     };
     let profiles = ['web-01', 'api-01', 'db-01', 'backup-01'].map((id, index) => ({ id, name: index === 0 ? '生产环境 / 华东区域 / primary-database-cluster / maintenance-connection-web-01' : id, group: index < 2 ? 'Production' : 'Infrastructure', host: `${id}.test`, port: 22, username: 'ops', authType: 'agent', rememberPassword: false, favorite: false, tags: [], tunnels: [], cliEnabled: false, autoReconnect: false, description: '', createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(), ...(index === 2 ? { terminal: { ...settings.terminal, themeName: 'Dark', fontSize: 18, backspaceKey: 'ctrl-h', deleteKey: 'del' } } : {}) }));
-    let sessions = profiles.map((p) => ({ id: `session-${p.id}`, profileId: p.id, runtimeId: `profile:${p.id}`, generation: 1, name: p.name, state: 'connected', cols: 80, rows: 24 }));
+    profiles = profiles.map(p => ({ ...p, endpointId: 'endpoint-' + p.id }));
+    let sessions = profiles.map((p) => ({ id: `session-${p.id}`, profileId: p.id, runtimeId: `profile:${p.id}`, generation: 1, name: p.name, state: 'connected', cols: 80, rows: 24, endpointId: p.endpointId, host: p.host, port: p.port, username: p.username }));
+    const source = { rootId: 'root-2', relPath: 'health.md', revision: 'version-a' };
+    const step = { name: '检查主机运行时间', startLine: 3, endLine: 3, command: 'uptime' };
+    let operation;
     const app = {
       GetSettings: () => settings, UpdateSettings: (value) => { settings = value; return value; }, GetVersion: () => '1.8.0', GetStartupFile: () => '',
-      UpdatePreferences: (value) => { settings = { ...settings, ...value }; window.smokeEmit('settings:changed', settings); },
+      UpdatePreferences: (value) => { settings = { ...settings, ...value }; window.smokeEmit('settings:changed', settings); return settings; },
       OpenConnectionWindow: (kind, id) => { window.smokeWindowRequest = { kind, id }; },
       OpenSettingsWindow: () => { window.smokeWindowRequest = { kind: 'settings' }; },
       CloseConnectionWindow: () => { window.smokeWindowClosed = true; },
       ListProfiles: () => profiles, ListCommands: () => [], ListSessions: () => sessions, GetAppInfo: () => ({ dataDir: 'isolated-smoke-data' }),
+      SearchRunbookReport: () => ({ scannedFiles: 500, truncated: true, rootCount: 2, skippedRoots: [], readErrors: 0, omittedHits: 0,
+        matches: [{ ...source, startLine: 1, endLine: 4, excerpt: '1: # 健康检查\n3: uptime' }] }),
+      ReadRunbookDocument: () => ({ steps: [step], excerpt: { startLine: 1, endLine: 4, totalLines: 4, content: '1: # 健康检查\n2: ```sh name="检查主机运行时间"\n3: uptime\n4: ```' } }),
+      ExecuteRunbookStep: request => {
+        window.smokeStep = JSON.parse(JSON.stringify(request));
+        operation = { id: 'audit-runbook', timestamp: new Date().toISOString(), source: 'gui', operation: 'runbook.step',
+          target: step.name, hostLabel: 'api-01', sessionId: request.sessionId, durationMs: 83, outcome: 'success',
+          runbook: { ...source, startLine: 3, endLine: 3, mode: request.mode, exitCode: 0 } };
+        window.smokeEmit('audit:recorded', operation);
+        return { entry: operation, output: 'up 1 day', truncated: false, auditSaved: true };
+      },
+      ReviewRunbookStep: (id, review, note) => {
+        operation = { ...operation, id, runbook: { ...operation.runbook, review, note, reviewedAt: new Date().toISOString() } };
+        window.smokeEmit('audit:recorded', operation);
+        return operation;
+      },
       GetLatestMetrics: (sessionId) => ({
         sessionId, online: true, cpuPercent: 12, memoryPercent: 62, memoryUsedMb: 1211, memoryTotalMb: 1936,
         diskPercent: 38, diskUsed: '7.5 GB', diskTotal: '19.5 GB', latencyMs: 382,
@@ -132,7 +152,64 @@ try {
     }), `Server controls overlap at sidebar width ${width}`);
     await page.screenshot({ path: join(out, `server-actions-${width}.png`), animations: 'disabled' });
   }
-  if (process.argv.includes('--tab-readability')) {
+  if (process.argv.includes('--runbooks')) {
+    await page.setViewportSize({ width: 900, height: 620 });
+    await page.getByRole('separator', { name: '调整侧栏宽度', exact: true }).press('Home');
+    const current = await page.locator('.terminal-stage .terminal-host:not(.terminal-hidden)').getAttribute('data-tab-id');
+    const palette = page.locator('.cmdk-global');
+    const search = palette.getByRole('combobox');
+    await page.keyboard.press('Control+k');
+    await search.fill('runbooks');
+    await search.press('Enter');
+    const modal = page.locator('.runbook-dialog');
+    await modal.getByRole('searchbox').fill('健康检查');
+    await modal.getByRole('searchbox').press('Enter');
+    await modal.locator('.runbook-match').click();
+    assert.equal(await modal.getByRole('combobox', { name: '执行目标' }).inputValue(), current);
+    await modal.getByRole('button', { name: '关闭' }).click();
+    await modal.waitFor({ state: 'detached' });
+    await page.getByRole('button', { name: '折叠侧栏', exact: true }).click();
+    await page.keyboard.press('Control+Shift+F11');
+    await page.locator('.app-shell[data-zen="true"][data-collapsed="true"]').waitFor();
+    await page.keyboard.press('Control+k');
+    await search.fill('命令');
+    await palette.locator('.cmdk-item-title').filter({ hasText: /^命令$/ }).click();
+    const commands = page.locator('.app-shell[data-zen="false"][data-collapsed="false"] .command-panel');
+    const header = commands.locator('.panel-page-header');
+    await header.waitFor();
+    assert(await header.evaluate(node => node.scrollWidth <= node.clientWidth + 1), 'Narrow command header overflows');
+    await commands.getByRole('textbox').fill('健康检查');
+    await commands.getByRole('combobox').selectOption('session-api-01');
+    await commands.getByRole('button', { name: '运维手册', exact: true }).click();
+    await modal.getByText(/搜索范围不完整/).waitFor();
+    await modal.locator('.runbook-match').click();
+    await modal.getByRole('combobox', { name: '具名步骤' }).selectOption('3');
+    assert.equal(await modal.getByRole('combobox', { name: '执行目标' }).inputValue(), 'session-api-01');
+    assert.equal(await page.evaluate(() => window.smokeStep), undefined);
+    assert(await modal.locator('.runbook-body').evaluate(node => node.scrollWidth <= node.clientWidth + 1), 'Runbook preview overflows');
+    await page.screenshot({ path: join(out, 'runbook-preview.png'), animations: 'disabled' });
+    await modal.getByRole('button', { name: /前往审批/ }).click();
+    await modal.getByText('up 1 day').waitFor();
+    assert.deepEqual(await page.evaluate(() => window.smokeStep), {
+      source: { rootId: 'root-2', relPath: 'health.md', revision: 'version-a' }, startLine: 3, sessionId: 'session-api-01',
+      mode: 'exec', target: { endpointId: 'endpoint-api-01', profileEndpointId: 'endpoint-api-01', generation: 1, production: false },
+    });
+    await modal.getByRole('button', { name: '关闭' }).click();
+    await page.getByRole('button', { name: '通知中心' }).click();
+    await page.getByRole('tab', { name: '变更审计' }).click();
+    await page.getByRole('button', { name: '复查步骤' }).click();
+    assert.equal(await modal.getByText('up 1 day').count(), 0);
+    await modal.getByRole('button', { name: '查看原始步骤' }).click();
+    await modal.getByText('uptime', { exact: true }).waitFor();
+    await modal.getByRole('button', { name: '仍需处理' }).click();
+    await modal.getByRole('textbox').fill('需核对运行时间');
+    await modal.getByRole('button', { name: '保存', exact: true }).click();
+    await modal.getByText(/复查已保存/).waitFor();
+    await modal.getByText(/退出码 0/).waitFor();
+    await page.screenshot({ path: join(out, 'runbook-review.png'), animations: 'disabled' });
+    assert.equal(errors.length, 0, errors.join('\n'));
+    console.log(JSON.stringify({ status: 'passed', screenshots: out, checks: ['palette runbooks', 'reveal collapsed tools from Zen mode', 'narrow command header', 'runbook coverage', 'physical SSH target', 'audit review', 'original step'] }));
+  } else if (process.argv.includes('--tab-readability')) {
     const longDocument = 'troubleshooting-production-database-pool.md';
     const shortDocument = 'ops.yml';
     const fixtures = ['部署备注.md', shortDocument, longDocument];
@@ -268,6 +345,16 @@ try {
       await grip.focus(); await page.keyboard.press('Home');
       for (let value = 240; value < width; value += 16) await page.keyboard.press('ArrowRight');
       await page.waitForTimeout(100);
+      if (width < 380) {
+        const sorting = page.getByRole('group', { name: '文件排序' });
+        const widths = await sorting.getByRole('button').evaluateAll(buttons => buttons.map(button => button.clientWidth));
+        assert.equal(widths.length, 3);
+        assert(Math.max(...widths) - Math.min(...widths) <= 1, 'Two-line rows need equal-width sort buttons');
+        const bySize = sorting.getByRole('button', { name: '大小' });
+        await bySize.click();
+        assert.equal(await bySize.getAttribute('aria-pressed'), 'true');
+        await sorting.getByRole('button', { name: '名称' }).click();
+      }
       const name = page.locator('.sftp-file-name').filter({ hasText: '.config' });
       assert(await name.evaluate((node) => node.scrollWidth <= node.clientWidth + 1), `Short filename truncated at ${width}`);
       await page.screenshot({ path: join(out, `sftp-${width}.png`), animations: 'disabled' });
@@ -342,6 +429,36 @@ try {
     return !menu.isConnected;
   }), 'Reduced motion should unmount a menu immediately');
   await page.emulateMedia({ reducedMotion: 'no-preference' });
+  // Exercise the installed xterm parser and the actual scrollback marker.
+  const shellOutput = data => page.evaluate(data => window.smokeEmit('terminal:data', {
+    sessionId: 'session-web-01', data,
+  }), data);
+  await shellOutput('prompt\r\n\x1b]133;C\x07');
+  await page.locator('.tsb-command[data-outcome="running"]').waitFor();
+  await shellOutput('start\r\n' + 'working\r\n'.repeat(150) + '\x1b]133;D;7\x07');
+  const failed = page.locator('.tsb-command[data-outcome="failure"]');
+  await failed.waitFor();
+  assert.equal(await failed.textContent(), '退出码 7');
+  // xterm 6 draws its own scrollbar, independent of DOM scrollTop.
+  const slider = '.terminal-host:not(.terminal-hidden) .xterm .scrollbar.vertical .slider';
+  await page.waitForFunction(selector => document.querySelector(selector)?.offsetTop > 0, slider);
+  await failed.click();
+  await page.waitForFunction(selector => document.querySelector(selector)?.offsetTop === 0, slider);
+  await shellOutput('\x1b]633;C\x07\x1b]633;D\x07');
+  await page.locator('.tsb-command[data-outcome="unknown"]').waitFor();
+  await shellOutput('\x1b]633;C\x07\x1b]633;D;0\x07');
+  await page.locator('.tsb-command[data-outcome="success"]').waitFor();
+  await page.locator('.terminal-host:not(.terminal-hidden) .xterm-helper-textarea').focus();
+  await page.keyboard.press('Control+f');
+  await page.locator('.cmdk-find input').fill('working');
+  await page.keyboard.press('Escape');
+  await page.locator('.terminal-host:not(.terminal-hidden) .xterm-helper-textarea:focus').waitFor({ state: 'attached' });
+  // The zoom shortcut must not submit a pending shell line when the current
+  // terminal has no split. A following ordinary key flushes the input queue.
+  await page.keyboard.press('Control+Shift+Enter');
+  await page.keyboard.press('s');
+  await page.waitForFunction(() => window.smokeWrites.some(write => write.data.includes('s')));
+  assert.deepEqual(await page.evaluate(() => window.smokeWrites.splice(0)), [{ id: 'session-web-01', data: 's' }]);
   await page.locator('.tab-tools-toggle').click();
   await page.getByRole('menuitem', { name: '四分屏' }).click();
   await page.waitForFunction(() => document.querySelectorAll('.terminal-split-pane .xterm').length === 4, null, { timeout: 30000 });
@@ -350,6 +467,51 @@ try {
   });
   await emit();
   await page.waitForTimeout(250);
+
+  // Both terminals already own a live xterm. Type immediately after each
+  // switch so a delayed focus transfer cannot send the first key to its peer.
+  const paneInput = (id) => page.locator(`.terminal-split-pane[data-tab-id="${id}"] .xterm-helper-textarea`);
+  await paneInput('session-api-01').focus();
+  await paneInput('session-web-01').focus();
+  await page.evaluate(() => { window.smokeWrites = []; });
+  for (const [id, data] of [['session-api-01', 'a'], ['session-web-01', 'w']]) {
+    await page.keyboard.press('Control+Shift+e');
+    await page.keyboard.press(data);
+    await page.waitForFunction(() => window.smokeWrites.length > 0, null, { timeout: 5000 });
+    assert.deepEqual(await page.evaluate(() => window.smokeWrites.splice(0)), [{ id, data }]);
+    assert.equal(await page.locator('.terminal-split-active').getAttribute('data-tab-id'), id);
+  }
+
+  const columns = page.getByRole('separator', { name: '调整窗格宽高', exact: true });
+  const rows = page.getByRole('separator', { name: '调整窗格高度', exact: true });
+  const paneLayout = () => page.locator('.terminal-split-pane').evaluateAll(nodes => nodes.map(node => ({
+    id: node.dataset.tabId, column: node.style.gridColumn, row: node.style.gridRow,
+    width: node.clientWidth, height: node.clientHeight,
+  })));
+  const original = await paneLayout();
+  for (let i = 0; i < 3; i++) await columns.press('ArrowRight');
+  await rows.press('ArrowDown');
+  assert.equal(await columns.getAttribute('aria-valuenow'), '65');
+  assert.equal(await rows.getAttribute('aria-valuenow'), '55');
+  const adjusted = await paneLayout();
+  assert.equal(adjusted.length, 4);
+  assert(adjusted[0].width > original[0].width && adjusted[0].height > original[0].height);
+  await paneInput('session-web-01').focus();
+  await page.keyboard.press('Control+Shift+Enter');
+  const restore = page.getByRole('button', { name: '还原分屏', exact: true });
+  await restore.waitFor();
+  assert.equal(await page.locator('.terminal-host:not(.terminal-hidden)').getAttribute('data-tab-id'), 'session-web-01');
+  assert.equal(await page.locator('.terminal-host .xterm').count(), 4, 'Zooming discarded an existing terminal');
+  await restore.click();
+  await rows.waitFor();
+  assert.deepEqual(await paneLayout(), adjusted, 'Restoring zoom changed the split layout');
+  assert.equal(await columns.getAttribute('aria-valuenow'), '65');
+  assert.equal(await rows.getAttribute('aria-valuenow'), '55');
+  for (let i = 0; i < 3; i++) await columns.press('ArrowLeft');
+  await rows.press('ArrowUp');
+  assert.deepEqual(await paneLayout(), original);
+  assert.deepEqual(await page.evaluate(() => window.smokeWrites), [], 'The zoom shortcut wrote to the terminal');
+
   // Recreate the previous width transition in-page, then compare the shipped
   // layout. Count geometry changes instead of imposing machine-specific FPS.
   const measureCollapse = (legacy) => page.evaluate(async (legacy) => {
@@ -417,11 +579,13 @@ try {
   await page.keyboard.press('Escape');
   await page.setViewportSize({ width: 1440, height: 960 });
   await page.locator('[data-tab-id="session-db-01"] .xterm-helper-textarea').focus();
-  await page.waitForTimeout(200);
   await page.keyboard.type('pwd');
-  await page.waitForFunction(() => window.smokeWrites.length > 0, undefined, { timeout: 5000 });
-  assert(await page.evaluate(() => window.smokeWrites.filter((write) => write.id === 'session-db-01').map((write) => write.data).join('').includes('pwd')), JSON.stringify(await page.evaluate(() => window.smokeWrites)));
-  await page.evaluate(() => { window.smokeWrites = []; });
+  // The input queue can flush between any two key events. Wait for all
+  // three characters, then verify the exact bytes and every destination.
+  await page.waitForFunction(() => window.smokeWrites.map(write => write.data).join('').length >= 3, null, { timeout: 5000 });
+  const typed = await page.evaluate(() => window.smokeWrites.splice(0));
+  assert.equal(typed.map(write => write.data).join(''), 'pwd');
+  assert(typed.every(write => write.id === 'session-db-01'), JSON.stringify(typed));
   await page.keyboard.press('Backspace');
   await page.keyboard.press('Delete');
   await page.waitForFunction(() => window.smokeWrites.map((write) => write.data).join('') === '\x08\x7f', null, { timeout: 30000 });
@@ -726,7 +890,20 @@ try {
   await backupDialog.waitFor({ state: 'hidden' });
   assert.equal(await page.evaluate(() => window.smokeBackups.filter((item) => item.action === 'apply').length), 1);
   assert.deepEqual(errors, []);
-  console.log(JSON.stringify({ status: 'passed', mode: production ? 'production' : 'development', screenshots: out, sidebarPerformance, workerFrames, viewports: ['1440x960', '900x700', '900x260', '540x720'], checks: ['four nonblank terminal panes', 'per-pane input routing', 'physical Backspace and Delete', 'per-server broadcast key mapping', 'document focus and shared sidebar geometry', '5001 sibling files paged with full-folder filtering and reveal', 'JSONC format/save preserves comments and numeric precision', '5 MB NDJSON worker formatting and save validation', 'preferred width after viewport changes', 'long-title search and complete names', 'IME-safe tab picker with keyboard navigation and short-window bounds', 'bounded terminal geometry changes on collapse', 'workspace persistence', 'atomic batch UI', 'highlight settings', 'opt-in log retention and saved limits', 'masked backup passphrases', 'localized export omission summary', 'AI configuration comparison before import', 'backup preview and explicit apply', 'close gate during import'] }));
+  console.log(JSON.stringify({
+    status: 'passed', mode: production ? 'production' : 'development', screenshots: out,
+    sidebarPerformance, workerFrames, viewports: ['1440x960', '900x700', '900x260', '540x720'],
+    checks: [
+      'four nonblank terminal panes', 'per-pane input routing', 'physical Backspace and Delete', 'per-server broadcast key mapping',
+      'immediate input on last-used pane switches', 'zoom shortcut guarded in a single pane', 'zoom and restore four panes at custom ratios',
+      'document focus and shared sidebar geometry', '5001 sibling files paged with full-folder filtering and reveal',
+      'JSONC format/save preserves comments and numeric precision', '5 MB NDJSON worker formatting and save validation',
+      'preferred width after viewport changes', 'long-title search and complete names', 'IME-safe tab picker with keyboard navigation and short-window bounds',
+      'bounded terminal geometry changes on collapse', 'workspace persistence', 'atomic batch UI', 'highlight settings',
+      'opt-in log retention and saved limits', 'masked backup passphrases', 'localized export omission summary',
+      'AI configuration comparison before import', 'backup preview and explicit apply', 'close gate during import',
+    ],
+  }));
   }
 } catch (error) {
   if (page && !page.isClosed()) {

@@ -22,8 +22,6 @@ export type CommandContext = {
   cwd?: string;
 };
 
-const MUSTACHE_RE = /\{\{([A-Za-z0-9_.-]+)(?::([^}]*))?\}\}/g;
-const ANGLE_RE = /<([A-Za-z0-9_.-]+)>/g;
 const COMBINED_RE = /\{\{([A-Za-z0-9_.-]+)(?::([^}]*))?\}\}|<([A-Za-z0-9_.-]+)>/g;
 
 const VARS_STORAGE_KEY = "gx:cmdVars:v1";
@@ -31,35 +29,39 @@ const MAX_REMEMBERED_VARS = 64;
 
 const CONTEXT_KEYS = new Set(["host", "user", "port", "name", "cwd"]);
 
-// resolveCommandContext substitutes built-in {{host}} / {{user}} / {{port}} /
-// {{name}} / {{cwd}} tokens when the target session supplies a non-empty value.
-// Tokens with no context value remain intact so the user is prompted instead.
-export function resolveCommandContext(command: string, context?: CommandContext): string {
-  if (!context) return command;
-  return command.replace(MUSTACHE_RE, (whole, rawName: string, defaultVal?: string) => {
-    const key = rawName.toLowerCase();
-    if (!CONTEXT_KEYS.has(key)) return whole;
-    const value = context[key as keyof CommandContext];
-    if (value !== undefined && String(value).trim() !== "") {
-      return String(value).replace(/[\r\n]+/g, " ");
-    }
-    return defaultVal !== undefined ? whole : whole;
-  });
+export function contextValue(context: CommandContext | undefined, name: string): string | undefined {
+  const key = name.toLowerCase();
+  if (!CONTEXT_KEYS.has(key)) return;
+  const value = context?.[key as keyof CommandContext];
+  return value?.trim() ? value.replace(/[\r\n]+/g, " ") : undefined;
+}
+
+export function usesCommandDirectory(command: string): boolean {
+  return extractPlaceholderSpecs(command, "context").some(spec => spec.name === "cwd");
 }
 
 // extractPlaceholderSpecs returns unique placeholder descriptors in order of
 // first appearance, preserving the first non-empty default value if provided.
-export function extractPlaceholderSpecs(command: string): CommandPlaceholder[] {
+export function extractPlaceholderSpecs(command: string, scope: "all" | "context" | "shared" = "all", resolved?: CommandContext): CommandPlaceholder[] {
   const indexByName = new Map<string, number>();
   const specs: CommandPlaceholder[] = [];
   COMBINED_RE.lastIndex = 0;
   let m: RegExpExecArray | null;
   while ((m = COMBINED_RE.exec(command)) !== null) {
-    const name = m[1] || m[3];
+    const rawName = m[1] || m[3];
+    const name = scope === "context" ? rawName.toLowerCase() : rawName;
     const defaultValue = m[1] !== undefined ? m[2] : undefined;
     if (!name) continue;
+    const contextual = !!m[1] && CONTEXT_KEYS.has(name.toLowerCase());
+    if (contextual && contextValue(resolved, name) !== undefined) continue;
+    if (scope !== "all" && (scope === "context") !== contextual) continue;
     const existingIdx = indexByName.get(name);
     if (existingIdx !== undefined) {
+      if (scope === "context") {
+        // A missing value needs an input if any occurrence has no fallback.
+        if (!defaultValue) delete specs[existingIdx].defaultValue;
+        continue;
+      }
       if (specs[existingIdx].defaultValue === undefined && defaultValue !== undefined) {
         specs[existingIdx].defaultValue = defaultValue;
       }
@@ -81,19 +83,27 @@ export function extractPlaceholders(command: string): string[] {
 // with values[name] (falling back to the inline default when values[name] is
 // missing or blank). CR/LF characters are stripped so a pasted multi-line value
 // cannot silently inject extra shell commands.
-export function fillPlaceholders(command: string, values: Record<string, string>): string {
+export function fillPlaceholders(command: string, values: Record<string, string>, context?: CommandContext, mode: "single" | "batch" = "single"): string {
   const sanitize = (raw: string) => raw.replace(/[\r\n]+/g, " ");
-  const withMustache = command.replace(MUSTACHE_RE, (whole, name: string, defaultVal?: string) => {
-    const provided = values[name];
-    if (provided !== undefined && provided !== "") return sanitize(provided);
-    if (defaultVal !== undefined && defaultVal !== "") return sanitize(defaultVal);
-    return whole;
+  // Resolve once so a directory or a user value that looks like another
+  // placeholder is preserved literally. Legacy <name> is always user input.
+  return command.replace(COMBINED_RE, (whole, builtin: string | undefined, defaultVal: string | undefined, legacy: string) => {
+    const name = builtin || legacy;
+    if (context && builtin && CONTEXT_KEYS.has(builtin.toLowerCase())) {
+      const resolved = contextValue(context, builtin);
+      if (resolved !== undefined) return resolved;
+      // A batch has per-terminal overrides. A shared <host> must never
+      // supply a missing {{host}} on some other terminal.
+      if (mode === "batch") return defaultVal ? sanitize(defaultVal) : whole;
+    }
+    const provided = Object.hasOwn(values, name) && values[name];
+    return provided ? sanitize(provided) : defaultVal ? sanitize(defaultVal) : whole;
   });
-  return withMustache.replace(ANGLE_RE, (whole, name: string) => {
-    const provided = values[name];
-    if (provided === undefined || provided === "") return whole;
-    return sanitize(provided);
-  });
+}
+
+export function initialCommandValues(specs: CommandPlaceholder[]): Record<string, string> {
+  const saved = loadRememberedVars();
+  return Object.fromEntries(specs.map(({ name, defaultValue }) => [name, (Object.hasOwn(saved, name) && saved[name]) || defaultValue || ""]));
 }
 
 export function loadRememberedVars(): Record<string, string> {

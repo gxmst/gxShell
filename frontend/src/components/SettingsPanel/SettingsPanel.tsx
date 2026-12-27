@@ -14,7 +14,7 @@ import { HighlightRulesEditor } from "./HighlightRulesEditor";
 import { SessionLogFields, SessionLogRetentionFields } from "./SessionLogFields";
 import { TerminalCompatibilityFields } from "./TerminalCompatibilityFields";
 import { highlightRuleError } from "../../utils/highlight";
-import { useSettingsDraft } from "./useSettingsDraft";
+import { useSettingsDraft, type SaveSettings } from "./useSettingsDraft";
 import { useActiveIndicator } from "../../hooks/useActiveIndicator";
 import "../../styles/settings.css";
 
@@ -85,7 +85,7 @@ export function SettingsPanel({
 }: {
   settings: types.AppSettings;
   language: string;
-  onSave: (settings: types.AppSettings) => void | Promise<void>;
+  onSave: SaveSettings;
   onOpenData: () => void;
   dataDir: string;
   onNotify?: (text: string, tone?: "info" | "error" | "success") => void;
@@ -96,7 +96,7 @@ export function SettingsPanel({
   initialCategory?: SettingsCategory;
 }) {
   const lang = language;
-  const { draft, setDraft, dirty, discard, conflicts, resolve } = useSettingsDraft(settings);
+  const { draft, setDraft, dirty, discard, conflicts, resolve, save, saving } = useSettingsDraft(settings);
   const [category, setCategory] = useState<SettingsCategory>(initialCategory);
   const [settingsQuery, setSettingsQuery] = useState("");
   const [searchMatchCount, setSearchMatchCount] = useState<number | null>(null);
@@ -139,15 +139,15 @@ export function SettingsPanel({
     </div>
   );
 
-  // Resolves to whether the write actually landed, so the unsaved-changes
-  // prompt can keep itself open on failure instead of discarding the edits.
+  // The close prompt may leave only when the write succeeded and no edits
+  // made during the write still need saving.
   const commit = useCallback(async () => {
     if (!dirty) return true;
     if (conflictMessage) { onNotify?.(conflictMessage, "error"); return false; }
     const ruleError = (draft.highlightRules || []).map((rule) => highlightRuleError(rule, lang)).find(Boolean);
     if (ruleError) { onNotify?.(ruleError, "error"); return false; }
     try {
-      await onSave(normalizedDraft);
+      if (!await save(normalizedDraft, onSave)) return false;
       setSavedFeedback(true);
       if (savedFeedbackTimerRef.current !== null) window.clearTimeout(savedFeedbackTimerRef.current);
       savedFeedbackTimerRef.current = window.setTimeout(() => {
@@ -159,7 +159,7 @@ export function SettingsPanel({
       onNotify?.(String(err), "error");
       return false;
     }
-  }, [conflictMessage, dirty, draft.highlightRules, lang, normalizedDraft, onSave, onNotify]);
+  }, [conflictMessage, dirty, draft.highlightRules, lang, normalizedDraft, onSave, onNotify, save]);
 
   // Publish the dirty state upward so closing or switching the drawer can stop
   // and ask instead of silently dropping the edits. The save closure is passed
@@ -699,11 +699,11 @@ export function SettingsPanel({
             </div>
             <div className="settings-footer-actions">
               {dirty && (
-                <button type="button" className="btn-secondary" onClick={discard}>
+                <button type="button" className="btn-secondary" disabled={saving} onClick={discard}>
                   <RotateCcw size={12} /> {t(lang, "discardNoSave")}
                 </button>
               )}
-              <button type="button" className={dirty ? "btn-primary settings-save settings-save-dirty" : "btn-primary settings-save"} disabled={!dirty || !!conflictMessage} onClick={() => void commit()} title="Ctrl+S">
+              <button type="button" className={dirty ? "btn-primary settings-save settings-save-dirty" : "btn-primary settings-save"} disabled={!dirty || saving || !!conflictMessage} onClick={() => void commit()} title="Ctrl+S">
                 {savedFeedback && !dirty ? <span className="action-feedback-pop"><Check size={12} /></span> : <Save size={12} />} {dirty ? t(lang, "saveChanges") : t(lang, "save")}
               </button>
             </div>
@@ -726,7 +726,7 @@ export function SettingsPanel({
                 : t(lang, "settingsHeroHint")}
             </div>
           </div>
-          <button className={dirty ? "btn-primary settings-save settings-save-dirty" : "btn-primary settings-save"} disabled={!dirty || !!conflictMessage} onClick={() => void commit()} title="Ctrl+S">
+          <button className={dirty ? "btn-primary settings-save settings-save-dirty" : "btn-primary settings-save"} disabled={!dirty || saving || !!conflictMessage} onClick={() => void commit()} title="Ctrl+S">
             {savedFeedback && !dirty ? <span className="action-feedback-pop"><Check size={12} /></span> : <Save size={12} />} {dirty ? t(lang, "saveChanges") : t(lang, "save")}
           </button>
         </div>

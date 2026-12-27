@@ -8,7 +8,19 @@ const locales: Record<string, Record<LangKey, string>> = { en, "zh-CN": zhCN };
 export function t(locale: string, key: LangKey, params?: Record<string, string>): string {
   const text = locales[locale]?.[key] || locales["en"]?.[key] || key;
   if (!params) return text;
-  return Object.entries(params).reduce((acc, [k, v]) => acc.replace(`{${k}}`, v), text);
+  // Substitute once so values such as "$&" or "{name}" stay literal.
+  return text.replace(/\{([A-Za-z0-9_]+)\}/g, (placeholder, name: string) => params[name] ?? placeholder);
+}
+
+const paletteGroups = new Map<string, LangKey>([
+  ["Connections", "paletteConnections"], ["Sessions", "openTabs"], ["Tabs", "openTabs"],
+  ["Commands", "paletteCommands"], ["Terminal", "settingsTerminal"], ["Layout", "paletteLayout"],
+  ["Theme", "theme"], ["Workspace", "workspacesTitle"], ["area", "palettePanel"],
+]);
+
+export function paletteGroupLabel(locale: string, group: string) {
+  const key = paletteGroups.get(group);
+  return key ? t(locale, key) : group;
 }
 
 export function navLabel(key: string, locale: string): string {

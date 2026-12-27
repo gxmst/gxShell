@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { Pencil, Play, Plus, Trash2, Zap } from "lucide-react";
-import { api, type CommandTemplate, type Profile, type SessionInfo } from "../api";
+import { api, matchesProfile, sessionAddress, sessionKey, type CommandTarget, type CommandTemplate, type Profile, type SessionInfo } from "../api";
 import { extractCommandVars, isDestructiveCommand, substituteCommandVars } from "../commandVars";
 import { t, type Locale } from "../i18n";
 import { ConfirmSheet, errorText, Sheet, type Notify } from "./UI";
@@ -11,7 +11,7 @@ type Props = {
   commands: CommandTemplate[];
   locale: Locale;
   notify: Notify;
-  onRun: (command: string) => Promise<void>;
+  onRun: (command: string, target: CommandTarget) => Promise<void>;
   onCommandsChanged?: () => Promise<void>;
 };
 
@@ -55,24 +55,37 @@ export function Commands(props: Props) {
 }
 
 function RunSheet({ item, session, profile, locale, onRun, close }: Props & { item: CommandTemplate; close: () => void }) {
-  const context = { name: session.name, host: profile?.host, user: profile?.username, port: profile?.port };
+  const current = profile && matchesProfile(session, profile) ? profile : undefined;
+  const production = (current ? current.color : session.color)?.toLowerCase() === "red";
+  const [preview] = useState(() => ({
+    session,
+    context: {
+      name: session.name, host: session.host || current?.host, user: session.username || current?.username,
+      port: session.port || current?.port || (session.host ? 22 : undefined),
+    },
+    target: { endpointId: session.endpointId, generation: session.generation, profileEndpointId: profile?.endpointId || "", production },
+  }));
+  const stale = session.state !== "connected" || sessionKey(session) !== sessionKey(preview.session)
+    || (profile?.endpointId || "") !== preview.target.profileEndpointId || production !== preview.target.production;
+  const address = sessionAddress(preview.session);
+  const context = preview.context;
   const fields = extractCommandVars(item.command, context);
   const [values, setValues] = useState<Record<string, string>>(() => Object.fromEntries(fields.map(v => [v.name, v.defaultValue])));
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const command = substituteCommandVars(item.command, values, context);
-  const risky = profile?.color === "red" && isDestructiveCommand(command);
+  const risky = preview.target.production && isDestructiveCommand(command);
   const run = async () => {
-    if (busy) return;
+    if (busy || stale) return;
     setBusy(true);
     try {
-      await onRun(command);
+      await onRun(command, preview.target);
       close();
     } catch (err) { setError(errorText(err)); }
     finally { setBusy(false); }
   };
   return <Sheet title={risky ? t(locale, "prodWarnTitle") : item.name} locale={locale} onClose={close} busy={busy}>
-    <p className="path">{t(locale, "target")} · {session.name}{profile && " · " + profile.username + "@" + profile.host}</p>
+    <p className="path">{[t(locale, "target"), preview.session.name, address].filter(Boolean).join(" · ")}</p>
     {!!fields.length && <fieldset disabled={busy}>
       {fields.map(field => <label key={field.name} className="field">{field.name}
         <input className="input" autoCorrect="off" autoCapitalize="none" value={values[field.name] ?? ""}
@@ -81,11 +94,11 @@ function RunSheet({ item, session, profile, locale, onRun, close }: Props & { it
     </fieldset>}
     {risky && <p className="notice danger">{t(locale, "prodWarnDesc")}</p>}
     <pre className="code-preview">{command}</pre>
-    {error && <p className="notice danger" role="alert">{error}</p>}
+    {(stale || error) && <p className="notice danger" role="alert">{stale ? t(locale, "commandTargetChanged") : error}</p>}
     <footer className="sheet-actions">
       <button className="btn" disabled={busy} onClick={close}>{t(locale, "cancel")}</button>
       <button className={risky ? "btn btn-danger" : "btn btn-primary"} onClick={run}
-        disabled={busy || fields.some(f => !values[f.name]?.trim() && !f.defaultValue)}>
+        disabled={busy || stale || fields.some(f => !values[f.name]?.trim() && !f.defaultValue)}>
         <Play size={15} />{t(locale, "runCommand")}
       </button>
     </footer>

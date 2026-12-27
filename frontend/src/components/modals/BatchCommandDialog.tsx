@@ -1,14 +1,16 @@
 import clsx from "clsx";
-import { AlignLeft, List, Radio, Repeat2, Send, ShieldAlert, Square, Timer } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
-import type { BatchCommandOptions } from "../../utils/batchCommand";
+import { AlignLeft, Check, List, Radio, Repeat2, Send, ShieldAlert, Square, Timer } from "lucide-react";
+import { useLayoutEffect, useMemo, useRef, useState } from "react";
+import { commandHostKey, commandTargetCount, sameBatchTarget, type BatchCommandOptions, type BatchCommandTarget } from "../../utils/batchCommand";
+import { contextValue, extractPlaceholderSpecs, fillPlaceholders, initialCommandValues, saveRememberedVars } from "../../utils/commandVars";
+import { isProdProfile } from "../../utils/prodGuard";
 import { t } from "../../i18n";
-import { DialogHeader, ModalShell } from "./ModalShell";
+import { DialogHeader, Label, ModalShell } from "./ModalShell";
 
 export type BatchCommandRequest = {
   commandName: string;
   command: string;
-  targets: Array<{ id: string; title: string; color?: string }>;
+  targets: BatchCommandTarget[];
 };
 
 export function BatchCommandDialog(props: {
@@ -18,59 +20,67 @@ export function BatchCommandDialog(props: {
   sent: number;
   total: number;
   onClose: () => void;
-  onStart: (options: BatchCommandOptions, selectedTargetIds: string[]) => void;
+  onStart: (options: BatchCommandOptions, commands: ReadonlyMap<string, string>) => void;
   onStop: () => void;
 }) {
   const lang = props.language;
   const [mode, setMode] = useState<BatchCommandOptions["mode"]>("whole");
   const [intervalMs, setIntervalMs] = useState(300);
   const [repeat, setRepeat] = useState(1);
+  const { command, targets } = props.request;
+  const shared = useMemo(() => extractPlaceholderSpecs(command, "shared"), [command]);
+  const contextual = useMemo(() => extractPlaceholderSpecs(command, "context"), [command]);
+  const [values, setValues] = useState(() => initialCommandValues(shared));
+  const [overrides, setOverrides] = useState<Record<string, Record<string, string>>>({});
   // Production (red-tagged) hosts are excluded by default so batch commands
   // never hit production silently.
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set(
-    props.request.targets.filter((target) => target.color !== "red").map((target) => target.id),
+    props.request.targets.filter((target) => !isProdProfile(target)).map((target) => target.id),
   ));
-  const seenTargetIdsRef = useRef<Set<string>>(new Set(props.request.targets.map((target) => target.id)));
-  useEffect(() => {
-    const alive = new Set(props.request.targets.map((target) => target.id));
-    setSelectedIds((prev) => {
-      const next = new Set<string>();
-      let changed = false;
-      for (const id of prev) {
-        if (alive.has(id)) next.add(id);
-        else changed = true;
-      }
-      for (const target of props.request.targets) {
-        if (!seenTargetIdsRef.current.has(target.id) && target.color !== "red") {
-          next.add(target.id);
-          changed = true;
-        }
-      }
-      return changed ? next : prev;
+  const previousTargets = useRef(props.request.targets);
+  useLayoutEffect(() => {
+    if (previousTargets.current === props.request.targets) return;
+    const previous = new Map(previousTargets.current.map(target => [target.id, target]));
+    previousTargets.current = props.request.targets;
+    // Keep only choices for unchanged targets. New or reclassified sessions
+    // need a fresh selection before they can receive the command.
+    const retained = props.request.targets.filter(target => {
+      const prior = previous.get(target.id);
+      return prior && sameBatchTarget(prior, target) && prior.context?.cwd === target.context?.cwd;
     });
-    seenTargetIdsRef.current = alive;
+    setSelectedIds(selected => new Set(retained.filter(target => selected.has(target.id)).map(target => target.id)));
+    setOverrides(current => Object.fromEntries(retained.map(target => [target.id, current[target.id] || {}])));
   }, [props.request.targets]);
-  const targetKeySet = useMemo(() => new Set(props.request.targets.map((target) => target.id)), [props.request.targets]);
-  const activeSelectedIds = useMemo(
-    () => props.request.targets.filter((target) => selectedIds.has(target.id)).map((target) => target.id),
-    [props.request.targets, selectedIds],
-  );
-  const selectedProdCount = useMemo(
-    () => props.request.targets.filter((target) => target.color === "red" && selectedIds.has(target.id)).length,
-    [props.request.targets, selectedIds],
-  );
-  const excludedProdCount = useMemo(
-    () => props.request.targets.filter((target) => target.color === "red" && !selectedIds.has(target.id)).length,
-    [props.request.targets, selectedIds],
-  );
+  const selected = targets.filter(target => selectedIds.has(target.id));
+  const selectedProdCount = selected.filter(isProdProfile).length;
+  const excludedProdCount = targets.filter(isProdProfile).length - selectedProdCount;
   const toggleTarget = (id: string) => {
-    if (props.running || !targetKeySet.has(id)) return;
     setSelectedIds((prev) => {
       const next = new Set(prev);
       if (next.has(id)) next.delete(id);
       else next.add(id);
       return next;
     });
+  };
+  const groups = new Map<string, BatchCommandTarget[]>();
+  const previews = new Map<string, string>();
+  const missing = new Map<string, string[]>();
+  for (const target of targets) {
+    const key = commandHostKey(target);
+    const group = groups.get(key) || [];
+    group.push(target);
+    groups.set(key, group);
+    const fields = contextual.filter(spec => !contextValue(target.context, spec.name) && !spec.defaultValue);
+    missing.set(target.id, fields.map(spec => spec.name));
+    previews.set(target.id, fillPlaceholders(command, values, { ...target.context, ...overrides[target.id] }, "batch"));
+  }
+  const ready = !!command.trim() && selected.length > 0 && shared.every(spec => values[spec.name]?.trim())
+    && selected.every(target => missing.get(target.id)?.every(name => overrides[target.id]?.[name]?.trim()));
+  const start = () => {
+    if (!ready || props.running) return;
+    if (shared.length) saveRememberedVars(values);
+    const commands = new Map(selected.map(target => [target.id, previews.get(target.id)!]));
+    props.onStart({ mode, intervalMs, repeat }, commands);
   };
   const progress = props.total > 0 ? Math.min(100, (props.sent / props.total) * 100) : 0;
 
@@ -80,33 +90,61 @@ export function BatchCommandDialog(props: {
         <DialogHeader
           icon={<Radio size={15} />}
           title={t(lang, "batchCommandTitle")}
-          description={`${props.request.commandName} · ${t(lang, activeSelectedIds.length === 1 ? "sessionCountOne" : "sessionCountMany", { count: String(activeSelectedIds.length) })}`}
+          description={props.request.commandName + " · " + commandTargetCount(lang, selected)}
         />
-
-        <pre className="batch-command-preview">{props.request.command}</pre>
+        {shared.length > 0 && (
+          <div className="batch-command-fields">
+            {shared.map(spec => (
+              <Label key={spec.name} text={spec.name}>
+                <input className="input" disabled={props.running} value={values[spec.name]} placeholder={spec.defaultValue}
+                  onChange={event => setValues({ ...values, [spec.name]: event.target.value })} />
+              </Label>
+            ))}
+          </div>
+        )}
+        {!contextual.length && <pre className="batch-command-preview">{fillPlaceholders(command, values)}</pre>}
 
         <div className="batch-command-targets" aria-label={t(lang, "batchCommandTargets")}>
-          {props.request.targets.map((target) => {
-            const isProd = target.color === "red";
-            const checked = selectedIds.has(target.id);
+          {Array.from(groups, ([key, members]) => {
+            const { user, host, port, name } = members[0].context || {};
+            const address = host ? (user ? user + "@" : "") + host + (port && port !== "22" ? ":" + port : "") : name;
+            const sends = members.filter(target => selectedIds.has(target.id)).length * Math.max(1, Math.min(20, Math.floor(repeat)));
             return (
-              <button
-                key={target.id}
-                type="button"
-                aria-pressed={checked}
-                disabled={props.running}
-                title={target.id}
-                onClick={() => toggleTarget(target.id)}
-                className={clsx(
-                  "batch-target-toggle",
-                  checked && "batch-target-selected",
-                  isProd && "batch-target-prod",
+              <section className="batch-host" key={key} aria-label={address}>
+                {(address || sends > 1) && (
+                  <div className="batch-host-heading">
+                    <strong>{address}</strong>
+                    {sends > 1 && <small>{t(lang, "batchHostSends", { count: String(sends) })}</small>}
+                  </div>
                 )}
-              >
-                {isProd && <span className="batch-target-prod-dot" aria-hidden="true" />}
-                <span>{target.title}</span>
-                {isProd && <em className="batch-target-prod-tag">PROD</em>}
-              </button>
+                {members.map(target => {
+                  const isProd = isProdProfile(target);
+                  const checked = selectedIds.has(target.id);
+                  return (
+                    <div key={target.id} className={clsx("batch-target", contextual.length > 0 && "batch-target-preview")}>
+                      <button
+                        type="button"
+                        aria-pressed={checked}
+                        disabled={props.running}
+                        title={target.title}
+                        onClick={() => toggleTarget(target.id)}
+                        className={clsx("batch-target-toggle", checked && "batch-target-selected", isProd && "batch-target-prod")}
+                      >
+                        {checked && <Check size={11} aria-hidden="true" />}
+                        <span>{target.title}</span>
+                        {isProd && <em className="batch-target-prod-tag">PROD</em>}
+                      </button>
+                      {contextual.length > 0 && <code>{previews.get(target.id)}</code>}
+                      {checked && missing.get(target.id)?.map(field => (
+                        <Label key={field} text={target.title + " · " + field}>
+                          <input className="input" value={overrides[target.id]?.[field] || ""} disabled={props.running}
+                            onChange={event => setOverrides({ ...overrides, [target.id]: { ...overrides[target.id], [field]: event.target.value } })} />
+                        </Label>
+                      ))}
+                    </div>
+                  );
+                })}
+              </section>
             );
           })}
         </div>
@@ -140,7 +178,7 @@ export function BatchCommandDialog(props: {
 
         <div className="dialog-footer">
           <button className="btn-secondary" onClick={props.running ? props.onStop : props.onClose}>{props.running ? <Square size={12} /> : null}{props.running ? t(lang, "stop") : t(lang, "cancel")}</button>
-          <button className={selectedProdCount > 0 ? "btn-danger" : "btn-primary"} disabled={props.running || activeSelectedIds.length === 0 || !props.request.command} onClick={() => props.onStart({ mode, intervalMs, repeat }, activeSelectedIds)}><Send size={13} /> {t(lang, "batchCommandConfirm")}</button>
+          <button className={selectedProdCount > 0 ? "btn-danger" : "btn-primary"} disabled={props.running || !ready} onClick={start}><Send size={13} /> {t(lang, "batchCommandConfirm")}</button>
         </div>
       </div>
     </ModalShell>

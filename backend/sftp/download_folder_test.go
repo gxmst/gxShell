@@ -9,7 +9,6 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
-	"sync/atomic"
 	"testing"
 
 	"gxShell/backend/types"
@@ -213,20 +212,39 @@ func TestDownloadFolderPreservesDistinctNamesOnLinux(t *testing.T) {
 }
 
 // folderDownloadListHook fails the listing of one remote directory, which is
-// what a server does for a directory the login user cannot read. It stays
-// disarmed while the test builds the tree, because MkdirAll stats the paths it
-// creates.
+// what a server does for a directory the login user cannot read. Stat still
+// succeeds, so the walker has already entered the directory when listing fails.
 type folderDownloadListHook struct {
-	base   sftp.FileLister
-	failOn string
-	armed  *atomic.Bool
+	base    sftp.FileLister
+	failOn  string
+	listErr error
 }
 
 func (l folderDownloadListHook) Filelist(request *sftp.Request) (sftp.ListerAt, error) {
-	if l.armed != nil && l.armed.Load() && request.Filepath == l.failOn {
-		return nil, os.ErrPermission
+	if request.Method == "List" && request.Filepath == l.failOn {
+		return nil, l.listErr
 	}
 	return l.base.Filelist(request)
+}
+
+func TestDownloadFolderFailsOnLostConnectionDuringListing(t *testing.T) {
+	for _, failure := range []error{sftp.ErrSSHFxConnectionLost, sftp.ErrSSHFxNoConnection} {
+		t.Run(failure.Error(), func(t *testing.T) {
+			handlers := sftp.InMemHandler()
+			handlers.FileList = folderDownloadListHook{base: handlers.FileList, failOn: "/source", listErr: failure}
+			m, client := newTransferTestManager(t, handlers)
+			if err := client.Mkdir("/source"); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := m.DownloadFolder("test", "/source", t.TempDir()); err == nil || !strings.Contains(err.Error(), "/source") {
+				t.Fatalf("expected a failed directory listing with its path, got %v", err)
+			}
+			events := m.TransferSnapshot().Events
+			if len(events) != 1 || events[0]["status"] != "failed" || m.cache["test"] != nil {
+				t.Fatalf("lost connection retained as a healthy transfer: %v", events)
+			}
+		})
+	}
 }
 
 // A backup of /etc/nginx that silently omits sites-enabled is not a backup.
@@ -277,9 +295,8 @@ func TestDownloadFolderReportsSkippedSymlinks(t *testing.T) {
 // One unreadable directory used to fail the whole download, and the error did
 // not even say which one it was.
 func TestDownloadFolderKeepsGoingPastAnUnreadableDirectory(t *testing.T) {
-	armed := &atomic.Bool{}
 	handlers := sftp.InMemHandler()
-	handlers.FileList = folderDownloadListHook{base: handlers.FileList, failOn: "/source/secret", armed: armed}
+	handlers.FileList = folderDownloadListHook{base: handlers.FileList, failOn: "/source/secret", listErr: os.ErrPermission}
 	m, client := newTransferTestManager(t, handlers)
 	if err := client.MkdirAll("/source"); err != nil {
 		t.Fatal(err)
@@ -289,7 +306,6 @@ func TestDownloadFolderKeepsGoingPastAnUnreadableDirectory(t *testing.T) {
 	}
 	putTransferTestFile(t, client, "/source/secret/hidden.txt", []byte("hidden"))
 	putTransferTestFile(t, client, "/source/public.txt", []byte("public"))
-	armed.Store(true)
 
 	destination := t.TempDir()
 	result, err := m.DownloadFolder("test", "/source", destination)

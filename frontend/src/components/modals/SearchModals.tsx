@@ -12,7 +12,7 @@ import {
   Zap,
 } from "lucide-react";
 import type { GlobalSearchResult } from "../../types";
-import { t, type LangKey } from "../../i18n";
+import { paletteGroupLabel, t, type LangKey } from "../../i18n";
 import {
   createPaletteIndex,
   parsePaletteQuery,
@@ -59,12 +59,6 @@ const scopes: { mode: PaletteMode; prefix: string; label: LangKey }[] = [
   { mode: "sessions", prefix: "@", label: "openTabs" },
   { mode: "commands", prefix: ">", label: "paletteCommands" },
 ];
-
-const groupLabels = new Map<string, LangKey>([
-  ["Connections", "paletteConnections"], ["Sessions", "openTabs"], ["Tabs", "openTabs"],
-  ["Commands", "paletteCommands"], ["Terminal", "settingsTerminal"], ["Layout", "paletteLayout"],
-  ["Theme", "theme"], ["Workspace", "workspacesTitle"], ["area", "palettePanel"],
-]);
 
 function resultKey(item: PaletteResultLike) {
   return item.mruKey || `${item.type}:${item.title}:${item.subtitle || ""}`;
@@ -214,7 +208,6 @@ export function GlobalSearchModal({
           <div className="cmdk-list" role="listbox" id={listId} aria-label={t(locale, "search")}>
             {matches.slice(first, first + pageSize).map(({ result: item, highlights, group }, offset) => {
               const index = first + offset;
-              const label = groupLabels.get(group);
               return (
                 <button
                   key={resultKey(item)}
@@ -238,7 +231,7 @@ export function GlobalSearchModal({
                     {item.subtitle && <span className="cmdk-item-sub" title={item.subtitle}>{item.subtitle}</span>}
                   </span>
                   <span className="cmdk-item-meta">
-                    <span className="cmdk-item-kind">{label ? t(locale, label) : group}</span>
+                    <span className="cmdk-item-kind">{paletteGroupLabel(locale, group)}</span>
                     {item.defaultShortcuts?.[0] && (
                       <kbd className="cmdk-item-shortcut">{item.defaultShortcuts[0]}</kbd>
                     )}

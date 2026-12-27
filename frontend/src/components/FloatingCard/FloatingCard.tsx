@@ -3,6 +3,7 @@ import { createPortal } from "react-dom";
 import { X } from "lucide-react";
 import { isImeComposing } from "../../utils/ime";
 import { hasActiveOverlay } from "../../utils/overlayManager";
+import "../../styles/floating-card.css";
 
 // Open cards, oldest first. Every card listens for Escape on document, so an
 // order is needed: without one a single Escape closed all of them at once.

@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { SendCommandToTerminal } from "../../wailsjs/go/app/App";
+import type { types } from "../../wailsjs/go/models";
 import type { Tab } from "../types";
 import type { LangKey } from "../i18n";
-import type { ExecutionSummary } from "../utils/batchCommand";
+import { sameBatchTargets, type BatchCommandTarget, type ExecutionSummary } from "../utils/batchCommand";
+import { isProdProfile } from "../utils/prodGuard";
 import { isRemoteSession } from "../utils/sessionIdentity";
+import { commandTarget, sendCheckedCommand } from "../utils/terminalCommand";
 
 export function useTerminalBroadcast(
   tabs: Tab[],
@@ -11,55 +13,42 @@ export function useTerminalBroadcast(
   notify: (message: string, tone: "error" | "success") => void,
   tr: (key: LangKey, params?: Record<string, string>) => string,
   onSummary?: (summary: ExecutionSummary) => void,
-  prodProfileIds?: Set<string>,
+  profiles?: ReadonlyMap<string, types.Profile>,
 ) {
   const [requested, setRequested] = useState(false);
-  const [includeProd, setIncludeProd] = useState(false);
+  const [approvedProd, setApprovedProd] = useState<BatchCommandTarget[]>([]);
   const connectedSshTabs = useMemo(() => tabs.filter(isRemoteSession), [tabs]);
-  const titleByIdRef = useRef<Map<string, string>>(new Map());
-  titleByIdRef.current = new Map(connectedSshTabs.map(tab => [tab.id, tab.title]));
-  const eligibleTabs = useMemo(() => {
+  const batchTargets = useMemo(() => connectedSshTabs.map(tab => commandTarget(tab, profiles?.get(tab.profileId))), [connectedSshTabs, profiles]);
+  const eligible = useMemo(() => {
     const floating = new Set(detached);
-    return connectedSshTabs.filter(tab => !floating.has(tab.id));
-  }, [connectedSshTabs, detached]);
-  const prodTabs = useMemo(
-    () => prodProfileIds ? eligibleTabs.filter(tab => prodProfileIds.has(tab.profileId)) : [],
-    [eligibleTabs, prodProfileIds],
-  );
-  const excludedProdCount = includeProd ? 0 : prodTabs.length;
-  const targets = useMemo(() => {
-    if (includeProd || !prodProfileIds || prodProfileIds.size === 0) {
-      return eligibleTabs.map(tab => tab.id);
-    }
-    return eligibleTabs.filter(tab => !prodProfileIds.has(tab.profileId)).map(tab => tab.id);
-  }, [eligibleTabs, includeProd, prodProfileIds]);
-  const available = eligibleTabs.length >= 2;
+    return batchTargets.filter(target => !floating.has(target.id));
+  }, [batchTargets, detached]);
+  const production = useMemo(() => eligible.filter(isProdProfile), [eligible]);
+  // A prior opt-in cannot cover a new or reclassified production session.
+  const includeProd = approvedProd.length > 0 && sameBatchTargets(approvedProd, production);
+  const excludedProdCount = includeProd ? 0 : production.length;
+  const selected = useMemo(() => includeProd ? eligible : eligible.filter(target => !isProdProfile(target)), [eligible, includeProd]);
+  const targets = useMemo(() => selected.map(target => target.id), [selected]);
+  const available = eligible.length >= 2;
   const broadcastInput = requested && available;
   // Long-lived xterm handlers and the command bar must use the same snapshot.
-  const broadcastRef = useRef({ enabled: broadcastInput, targets });
-  broadcastRef.current = { enabled: broadcastInput, targets };
+  const broadcastRef = useRef({ enabled: broadcastInput, targets, selected });
+  broadcastRef.current = { enabled: broadcastInput, targets, selected };
   const onSummaryRef = useRef(onSummary);
   onSummaryRef.current = onSummary;
   useEffect(() => {
-    if (!available) {
-      setRequested(false);
-      setIncludeProd(false);
-    }
-  }, [available]);
-  useEffect(() => {
-    if (!requested) setIncludeProd(false);
-  }, [requested]);
+    if (!available) setRequested(false);
+    if (approvedProd.length && (!broadcastInput || !includeProd)) setApprovedProd([]);
+  }, [available, approvedProd, broadcastInput, includeProd]);
 
   const handleToggleBroadcast = useCallback(() => setRequested(value => available && !value), [available]);
-  const toggleIncludeProd = useCallback(() => setIncludeProd(value => !value), []);
+  const toggleIncludeProd = useCallback(() => setApprovedProd(includeProd ? [] : production), [includeProd, production]);
   const handleSendBroadcast = useCallback(async (command: string) => {
     const current = broadcastRef.current;
     if (!current.enabled || current.targets.length === 0) return;
-    const snapshotTargets = [...current.targets];
-    const results = await Promise.allSettled(snapshotTargets.map(id => SendCommandToTerminal(id, command)));
-    const targetOutcomes = snapshotTargets.map((id, idx) => {
+    const results = await Promise.allSettled(current.selected.map(target => sendCheckedCommand(target, command, tr)));
+    const targetOutcomes = current.selected.map(({ id, title }, idx) => {
       const res = results[idx];
-      const title = titleByIdRef.current.get(id) || id;
       return res.status === "fulfilled"
         ? { sessionId: id, title, status: "queued" as const }
         : { sessionId: id, title, status: "failed" as const, error: String(res.reason) };
@@ -86,8 +75,10 @@ export function useTerminalBroadcast(
 
   return {
     connectedSshTabs,
+    batchTargets,
+    broadcastTargets: selected,
     connectedSshCount: targets.length,
-    prodCount: prodTabs.length,
+    prodCount: production.length,
     excludedProdCount,
     includeProd,
     toggleIncludeProd,

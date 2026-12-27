@@ -3,6 +3,7 @@
 package localterm
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -34,24 +35,30 @@ func prepareOutputReader(pty xpty.Pty) (io.ReadCloser, error) {
 	return reader, nil
 }
 
-func finishPTYOutput(pty xpty.Pty) {
+// With ReleasePseudoConsole the last attached process can close the input pipe
+// while its final output is still draining. The original shell may exit earlier
+// than its children, so keep forwarding input until the pipe itself closes.
+func isConsoleInputEOF(err error) bool {
+	return releasePseudoConsole.Find() == nil && (errors.Is(err, windows.ERROR_NO_DATA) ||
+		errors.Is(err, windows.ERROR_BROKEN_PIPE) || errors.Is(err, windows.ERROR_PIPE_NOT_CONNECTED))
+}
+
+func (s *Session) finishPTYOutput() {
 	// Older Windows versions flush synchronously during ClosePseudoConsole.
 	// Keep the duplicate output handle open so the reader can drain to EOF.
 	if releasePseudoConsole.Find() != nil {
-		_ = pty.Close()
+		s.closePTY()
 	}
 }
 
-func closePTY(pty xpty.Pty, reader io.Closer) {
-	if reader != nil {
-		_ = reader.Close()
+func (s *Session) forceClosePTY() {
+	if s.outputReader != nil {
+		_ = s.outputReader.Close()
 	}
-	if console, ok := pty.(*xpty.ConPty); ok {
+	if console, ok := s.pty.(*xpty.ConPty); ok {
 		// Forced close must break the output pipe before ClosePseudoConsole,
 		// which can otherwise wait on a renderer that has stopped consuming.
 		_ = console.OutPipe().Close()
 	}
-	if pty != nil {
-		_ = pty.Close()
-	}
+	s.closePTY()
 }

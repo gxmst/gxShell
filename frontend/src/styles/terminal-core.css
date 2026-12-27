@@ -43,12 +43,13 @@
 /* ── Terminal status bar ──────────────────────────────── */
 
 .terminal-statusbar {
+  container: terminal-status / inline-size;
   display: flex;
   flex: 0 0 auto;
   align-items: center;
-  gap: 8px;
+  gap: clamp(4px, 1vw, 8px);
   height: 26px;
-  padding: 0 12px;
+  padding: 0 clamp(5px, 1.25vw, 12px);
   border-top: 1px solid color-mix(in srgb, var(--border) 82%, transparent);
   background: var(--panel);
   color: var(--muted);
@@ -114,6 +115,8 @@
 }
 
 .tsb-cwd {
+  flex-shrink: 1;
+  min-width: 22px;
   max-width: min(34vw, 360px);
   padding: 1px 4px;
   border: 0;
@@ -143,6 +146,22 @@
 .tsb-spacer {
   flex: 1 1 0;
   min-width: 8px;
+}
+
+.tsb-command {
+  background: transparent;
+  color: var(--muted);
+  border: 0;
+  font: inherit;
+}
+
+.tsb-command[data-outcome="failure"] { color: var(--bad); }
+.tsb-command[data-outcome="success"] { color: var(--ok); }
+.tsb-command[data-outcome="running"] { color: var(--accent); }
+
+.tsb-command:not(:disabled):hover {
+  background: var(--panel-raised);
+  cursor: pointer;
 }
 
 .tsb-sep {
@@ -201,4 +220,52 @@
 .tsb-dims,
 .tsb-enc {
   font-family: var(--font-mono);
+}
+
+select.tsb-enc {
+  field-sizing: content;
+  border: 0;
+  color: inherit;
+  background: var(--panel);
+  cursor: pointer;
+}
+
+select.tsb-enc:hover {
+  background: var(--panel-raised);
+  color: var(--text);
+}
+
+/* The sidebar and tools drawer can leave a narrow terminal even on a large
+   display. Keep the active address and encoding accessible in that space. */
+@container terminal-status (max-width: 700px) {
+  .tsb-sep,
+  .tsb-sessions { display: none; }
+
+  .tsb-snippet-btn span { display: none; }
+}
+
+@container terminal-status (max-width: 540px) {
+  .tsb-dims,
+  .tsb-cwd span { display: none; }
+
+  .tsb-spacer { display: none; }
+  .tsb-enc { margin-left: auto; }
+}
+
+@container terminal-status (max-width: 450px) {
+  .tsb-command span,
+  .tsb-latency { display: none; }
+}
+
+@container terminal-status (max-width: 350px) {
+  .tsb-state > span:last-child { display: none; }
+  .terminal-statusbar .tsb-snippet-btn { padding-inline: 3px; }
+}
+
+@container terminal-status (max-width: 250px) {
+  .tsb-enc { max-width: 38cqw; }
+}
+
+@container terminal-status (max-width: 210px) {
+  .tsb-cwd { display: none; }
 }

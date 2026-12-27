@@ -9,13 +9,12 @@ CLI executable, SSH profiles or credentials.
 
 ## Install once on a new computer / 新电脑安装一次
 
-From the repository root, or the root of a future release that includes this
-skill, ask your agent:
+From the repository root or the extracted Windows ZIP, ask your agent to install the skill.
 
 > Install the gxshell skill from skills/gxshell for Claude Code (or Codex).
 > Read skills/README.md and use scripts/install-skill.ps1.
 
-从仓库根目录，或将来包含 Skill 的发布包根目录，可以直接对 Agent 说：
+在仓库根目录或 Windows 发布包解压目录中，可以让 Agent 安装 Skill。
 
 > 这里的 skills/gxshell 是 gxShell Skill，请按 skills/README.md 给 Claude Code
 > （或 Codex）安装，用 scripts/install-skill.ps1。

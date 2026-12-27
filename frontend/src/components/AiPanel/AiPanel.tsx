@@ -4,7 +4,7 @@ import { types } from "../../../wailsjs/go/models";
 import { AiChat, AiContinueChat, AiExecuteTools, CancelAiChat, GetAiConfig, GetAiUsage, ListAiModels, ResetAiUsage, SaveAiConfig } from "../../../wailsjs/go/app/App";
 import { EventsOn } from "../../../wailsjs/runtime/runtime";
 import { t } from "../../i18n";
-import type { Tab, Toast } from "../../types";
+import type { RunbookLaunch, Tab, Toast } from "../../types";
 import { writeClipboardText } from "../../utils/clipboard";
 import { MarkdownContent } from "./AiMarkdown";
 import { InspectionPanel } from "./InspectionPanel";
@@ -133,7 +133,7 @@ function toApiMessages(messages: ChatMsg[]): types.AiMessage[] {
   return result;
 }
 
-function ToolCallBlock({ tc, result, onApprove, onReject, lang, disabled, disabledHint, targetLabel }: {
+function ToolCallBlock({ tc, result, onApprove, onReject, lang, disabled, disabledHint, targetLabel, onOpenRunbooks }: {
   tc: ToolCallData;
   result?: ToolResultData;
   onApprove: () => void;
@@ -142,6 +142,7 @@ function ToolCallBlock({ tc, result, onApprove, onReject, lang, disabled, disabl
   disabled: boolean;
   disabledHint: string;
   targetLabel: string;
+  onOpenRunbooks?: (query: string) => void;
 }) {
   const [rejecting, setRejecting] = useState(false);
   const [reason, setReason] = useState("");
@@ -167,6 +168,8 @@ function ToolCallBlock({ tc, result, onApprove, onReject, lang, disabled, disabl
         ? <div className="ai-tool-call-status">{t(lang, "aiToolRejected")}</div>
         : <pre className="ai-tool-call-result">{result.content.length > 2000 ? result.content.slice(0, 2000) + "\n... (truncated)" : result.content}</pre>
       )}
+      {isRunbookSearch && result?.executed && !result.rejected && onOpenRunbooks &&
+        <button className="btn-secondary" onClick={() => onOpenRunbooks(cmdText)}>{t(lang, "runbookTitle")}</button>}
       {result?.executing && <div className="ai-tool-call-status">{t(lang, "aiToolRunning")}</div>}
       {!result?.executed && !result?.executing && (
         <div className="ai-tool-call-actions">
@@ -189,6 +192,7 @@ function ToolCallBlock({ tc, result, onApprove, onReject, lang, disabled, disabl
 }
 
 export function AiPanel(props: {
+  onOpenRunbooks?: (launch: RunbookLaunch) => void;
   locale: string;
   onNotify: (text: string, tone?: Toast["tone"]) => void;
   getTerminalLines: (id: string, lineCount: number) => string;
@@ -823,7 +827,7 @@ export function AiPanel(props: {
         <div className="inspection-report-scroll"><InspectionStats locale={lang} onError={(message) => onNotifyRef.current(message, "error")} /><InspectionEvaluation locale={lang} onError={(message) => onNotifyRef.current(message, "error")} /></div>
       </ModalShell>}
 
-      {mode === "inspection" ? <InspectionPanel locale={lang} tabs={propTabs} activeTabId={propActiveTabId} onNotify={propOnNotify} /> : <>
+      {mode === "inspection" ? <InspectionPanel locale={lang} tabs={propTabs} activeTabId={propActiveTabId} onNotify={propOnNotify} onOpenRunbooks={props.onOpenRunbooks} /> : <>
       <div className="ai-messages" ref={scrollRef}>
         {messages.length === 0 && (
           <div className="ai-empty">
@@ -871,6 +875,7 @@ export function AiPanel(props: {
                           disabled={!targetConnected}
                           disabledHint={t(lang, "aiTargetDisconnected")}
                           targetLabel={targetLabel}
+                          onOpenRunbooks={props.onOpenRunbooks && (query => props.onOpenRunbooks?.({ query, sessionId: boundTerminalSessionId }))}
                         />
                       ))}
                     </>

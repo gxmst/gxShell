@@ -1,8 +1,8 @@
 package config
 
 import (
+	"bytes"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -112,9 +112,6 @@ func (s *Store) readJSON(name string, value any) error {
 	if err != nil {
 		return err
 	}
-	if len(data) == 0 {
-		return errors.New("empty config file: " + name)
-	}
 	if err := json.Unmarshal(data, value); err != nil {
 		s.mu.Lock()
 		defer s.mu.Unlock()
@@ -172,16 +169,43 @@ func (s *Store) writeJSON(name string, value any) error {
 	return renameErr
 }
 
+// CleanupBackups removes old plaintext left by a completed secret migration.
+// Unrelated backups, including commands.json.bak, may still be needed on first read.
 func (s *Store) CleanupBackups() {
-	entries, err := os.ReadDir(s.dir)
-	if err != nil {
-		return
-	}
-	for _, entry := range entries {
-		if strings.HasSuffix(entry.Name(), ".bak") {
-			_ = os.Remove(filepath.Join(s.dir, entry.Name()))
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, name := range []string{"profiles.json", "settings.json"} {
+		current, ok := s.cachedBytesLocked(name)
+		if !ok || hasLegacySecrets(name, current) {
+			continue
+		}
+		path := filepath.Join(s.dir, name)
+		backup, err := os.ReadFile(path + ".bak")
+		if err != nil || !hasLegacySecrets(name, backup) {
+			continue
+		}
+		// A recovery read can populate the cache even if repairing the file failed.
+		if data, err := os.ReadFile(path); err == nil && bytes.Equal(data, current) {
+			_ = os.Remove(path + ".bak")
 		}
 	}
+}
+
+func hasLegacySecrets(name string, data []byte) bool {
+	if name == "settings.json" {
+		var settings types.AppSettings
+		return json.Unmarshal(data, &settings) == nil && settings.Ai.APIKey != ""
+	}
+	var profiles []types.Profile
+	if json.Unmarshal(data, &profiles) != nil {
+		return false
+	}
+	for _, profile := range profiles {
+		if profile.Password != "" || profile.PrivateKeyPassphrase != "" {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Store) ListProfiles() ([]types.Profile, error) {
@@ -199,6 +223,7 @@ func (s *Store) SaveProfiles(profiles []types.Profile) error {
 // should use SaveProfiles so credentials are never persisted to profiles.json.
 func (s *Store) SaveProfilesPreservingSecrets(profiles []types.Profile, preserveSecretIDs map[string]bool) error {
 	for i := range profiles {
+		profiles[i].EndpointID = ""
 		if preserveSecretIDs != nil && preserveSecretIDs[profiles[i].ID] {
 			continue
 		}

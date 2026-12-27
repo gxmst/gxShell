@@ -129,11 +129,25 @@ func TestCliNeverChoosesContainerAsHost(t *testing.T) {
 		{ID: "exec-child", ProfileID: "one", State: types.SessionConnected},
 		{ID: "parent", ProfileID: "one", State: types.SessionConnected},
 	}
-	if got := chooseConnectedCliSession("one", "exec-child", sessions); got != "parent" {
+	if got := chooseConnectedCliSession("one", "", "exec-child", sessions); got != "parent" {
 		t.Fatalf("unexpected CLI session %q", got)
 	}
-	if got := chooseConnectedCliSession("one", "", sessions[:1]); got != "" {
+	if got := chooseConnectedCliSession("one", "", "", sessions[:1]); got != "" {
 		t.Fatalf("unexpected fallback %q", got)
+	}
+}
+
+func TestCliDoesNotReusePreviousEndpointOrAnotherInstance(t *testing.T) {
+	sessions := []types.SessionInfo{
+		{ID: "old", ProfileID: "db", EndpointID: "a", State: types.SessionConnected},
+		{ID: "another", ProfileID: "db", EndpointID: "b", InstanceID: "extra", State: types.SessionConnected},
+		{ID: "current", ProfileID: "db", EndpointID: "b", State: types.SessionConnected},
+	}
+	if got := chooseConnectedCliSession("db", "b", "old", sessions[:2]); got != "" {
+		t.Fatalf("reused stale target %q", got)
+	}
+	if got := chooseConnectedCliSession("db", "b", "old", sessions); got != "current" {
+		t.Fatalf("selected %q, want current", got)
 	}
 }
 
@@ -143,14 +157,14 @@ func TestChooseConnectedCliSessionKeepsPreferredSession(t *testing.T) {
 		{ID: "session-a", ProfileID: "profile-1", State: types.SessionConnected},
 		{ID: "session-other", ProfileID: "profile-2", State: types.SessionConnected},
 	}
-	if got := chooseConnectedCliSession("profile-1", "session-a", sessions); got != "session-a" {
+	if got := chooseConnectedCliSession("profile-1", "", "session-a", sessions); got != "session-a" {
 		t.Fatalf("preferred session = %q, want session-a", got)
 	}
-	if got := chooseConnectedCliSession("profile-1", "missing", sessions); got != "session-b" {
+	if got := chooseConnectedCliSession("profile-1", "", "missing", sessions); got != "session-b" {
 		t.Fatalf("fallback session = %q, want session-b", got)
 	}
 	sessions[1].State = types.SessionDisconnected
-	if got := chooseConnectedCliSession("profile-1", "session-a", sessions); got != "session-b" {
+	if got := chooseConnectedCliSession("profile-1", "", "session-a", sessions); got != "session-b" {
 		t.Fatalf("stale preferred fallback = %q, want session-b", got)
 	}
 }

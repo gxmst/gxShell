@@ -74,7 +74,7 @@ export function CliApprovalPanel({ request, locale, onResolve, standalone = fals
   const [selected, setSelected] = useState<Set<string>>(
     () => new Set(items.map((item) => item.id)),
   );
-  const [collapsed, setCollapsed] = useState<Record<GroupKey, boolean>>({ ...DEFAULT_COLLAPSED });
+  const [collapsed, setCollapsed] = useState<Record<GroupKey, boolean>>({ ...DEFAULT_COLLAPSED, readonly: request.source !== "runbook" });
 
   // The key handler is registered once and reads the live selection through a
   // ref, so pressing Enter always resolves against what is on screen now.
@@ -173,8 +173,8 @@ export function CliApprovalPanel({ request, locale, onResolve, standalone = fals
           <span className="cli-panel-icon"><ShieldAlert size={17} /></span>
           <div className="cli-panel-heading">
             <strong>{t(locale, "approvalPanelTitle")}</strong>
-            <small>
-              {request.source === "ai" ? t(locale, "approvalPanelSourceAi") : t(locale, "approvalPanelSourceCli")}
+            <small title={request.server}>
+              {request.source === "runbook" ? t(locale, "runbookTitle") : request.source === "ai" ? t(locale, "approvalPanelSourceAi") : t(locale, "approvalPanelSourceCli")}
               {request.server ? ` · ${request.server}` : ""}
             </small>
           </div>

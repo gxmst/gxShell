@@ -19,6 +19,7 @@ const (
 	remoteBackupLimit     = 20
 	remoteArchiveTimeout  = 2 * time.Minute
 	remoteArchiveMaxBytes = 64 * 1024
+	extractConflictExit   = 73
 )
 
 // WriteRemoteTextFileWithBackup behaves identically to WriteRemoteTextFile and
@@ -212,30 +213,89 @@ func buildRemoteCompressCommand(baseDir string, names []string, archiveName stri
 	return dest, cmd, nil
 }
 
-func buildRemoteExtractCommand(archivePath, targetDir string) (string, error) {
-	cleanArchive := cleanRemoteMarkdownPath(archivePath)
-	cleanTarget := cleanRemoteMarkdownPath(targetDir)
-	if cleanArchive == "" || cleanArchive == "." {
+func remoteArchiveExtractor(archivePath string) (string, error) {
+	// SFTP paths use forward slashes. Backslashes can be part of a filename.
+	cleanArchive := path.Clean(archivePath)
+	if cleanArchive == "." || cleanArchive == "/" || strings.ContainsRune(cleanArchive, 0) {
 		return "", errors.New("archive path is required")
 	}
-	if cleanTarget == "" || cleanTarget == "." {
-		cleanTarget = path.Dir(cleanArchive)
-	}
 	lower := strings.ToLower(cleanArchive)
+	var extract string
+	// Feed tar via stdin so colons in the basename stay literal too.
 	switch {
 	case strings.HasSuffix(lower, ".tar.gz"), strings.HasSuffix(lower, ".tgz"):
-		return fmt.Sprintf("tar -xzf %s -C %s", singleQuote(cleanArchive), singleQuote(cleanTarget)), nil
+		extract = `tar -kxzf - -C "$stage" <"$archive"`
 	case strings.HasSuffix(lower, ".tar.bz2"), strings.HasSuffix(lower, ".tbz2"):
-		return fmt.Sprintf("tar -xjf %s -C %s", singleQuote(cleanArchive), singleQuote(cleanTarget)), nil
+		extract = `tar -kxjf - -C "$stage" <"$archive"`
 	case strings.HasSuffix(lower, ".tar.xz"), strings.HasSuffix(lower, ".txz"):
-		return fmt.Sprintf("tar -xJf %s -C %s", singleQuote(cleanArchive), singleQuote(cleanTarget)), nil
+		extract = `tar -kxJf - -C "$stage" <"$archive"`
 	case strings.HasSuffix(lower, ".tar"):
-		return fmt.Sprintf("tar -xf %s -C %s", singleQuote(cleanArchive), singleQuote(cleanTarget)), nil
+		extract = `tar -kxf - -C "$stage" <"$archive"`
 	case strings.HasSuffix(lower, ".zip"):
-		return fmt.Sprintf("unzip -o %s -d %s", singleQuote(cleanArchive), singleQuote(cleanTarget)), nil
+		// Info-ZIP expands wildcards in its archive argument and tries an
+		// extra .zip suffix for missing files. Give it a literal, private name
+		// outside the extracted tree, even when parent paths contain brackets.
+		// With -n, Info-ZIP silently skips duplicate entries and exits 0.
+		// Decline every prompt via EOF so a partial archive fails instead.
+		extract = `case "$archive" in /*) ;; *) archive=$PWD/$archive ;; esac
+ln -s -- "$archive" "$work/input.zip" || exit 1
+(CDPATH= cd -- "$work" && UNZIP= UNZIPOPT= unzip -q input.zip -d files </dev/null)`
 	default:
 		return "", fmt.Errorf("unsupported archive format: %s", path.Base(cleanArchive))
 	}
+	return extract, nil
+}
+
+// Tar and unzip can restore read-only directories. On failure, grant the
+// owner access to directories in the private tree only. Keep find's default
+// physical traversal so links (including input.zip) are never followed.
+const removeArchiveWorkspace = `rm -rf -- "$work" 2>/dev/null || {
+    case "$work" in /*) ;; *) work="./$work" ;; esac
+    find "$work" -type d -exec chmod u+rwx -- {} \; 2>/dev/null
+    rm -rf -- "$work"
+}`
+
+// The trap belongs only to a workspace created successfully by this call.
+func prepareArchiveWorkspace(archive, work string) string {
+	return fmt.Sprintf(`archive=%s
+work=%s
+stage="$work/files"
+[ -f "$archive" ] || { echo "selected archive is no longer available" >&2; exit 1; }
+umask 077
+mkdir -- "$work" || exit 1
+trap %s EXIT
+trap 'exit 1' HUP INT TERM
+mkdir -- "$stage" || exit 1`, singleQuote(archive), singleQuote(work), singleQuote(removeArchiveWorkspace))
+}
+
+func buildRemoteExtractCommand(archivePath, targetDir string) (string, error) {
+	cleanArchive := path.Clean(archivePath)
+	cleanTarget := path.Clean(targetDir)
+	if cleanTarget == "." || cleanTarget == "/" || cleanTarget == ".." || cleanTarget == cleanArchive {
+		return "", extractTargetExists(cleanTarget)
+	}
+	extract, err := remoteArchiveExtractor(cleanArchive)
+	if err != nil {
+		return "", err
+	}
+	// Publish a completed sibling directory only. mv -n may exit successfully
+	// after skipping an existing target; -T also prevents nesting inside it.
+	work := path.Join(path.Dir(cleanTarget), ".gxshell-"+types.NewID("extract")+".tmp")
+	return fmt.Sprintf(`target=%s
+check_target() {
+    if [ -e "$target" ] || [ -L "$target" ]; then exit %d; fi
+}
+check_target
+%s
+%s || exit 1
+mv -nT -- "$stage" "$target" || { check_target; exit 1; }
+if [ -d "$stage" ]; then check_target; exit 1; fi
+[ -d "$target" ] && [ ! -L "$target" ] || { echo "could not verify extracted directory" >&2; exit 1; }
+exit 0`, singleQuote(cleanTarget), extractConflictExit, prepareArchiveWorkspace(cleanArchive, work), extract), nil
+}
+
+func extractTargetExists(target string) error {
+	return fmt.Errorf("GX_EXTRACT_EXISTS: choose a new directory, destination already exists: %s", target)
 }
 
 // CompressRemoteEntries creates a `.tar.gz` archive on the remote host from
@@ -272,14 +332,14 @@ func (a *App) CompressRemoteEntries(sessionID, baseDir string, names []string, a
 	return dest, nil
 }
 
-// ExtractRemoteArchive extracts a `.tar.gz`, `.tgz`, `.tar.bz2`, `.tar.xz`,
-// `.tar`, or `.zip` archive into targetDir on the remote host.
+// ExtractRemoteArchive publishes a tar or zip archive in a new remote
+// directory. Existing files and directories are never merged or replaced.
 func (a *App) ExtractRemoteArchive(sessionID, archivePath, targetDir string) error {
 	cmd, err := buildRemoteExtractCommand(archivePath, targetDir)
 	if err != nil {
 		return err
 	}
-	audit := a.beginChangeAudit("sftp.extract", archivePath, sessionID, nil)
+	audit := a.beginChangeAudit("sftp.extract", archivePath, sessionID, logger.LogFields{"destination": targetDir})
 	ctx, cancel := context.WithTimeout(context.Background(), remoteArchiveTimeout)
 	defer cancel()
 	res, err := a.ssh.ExecuteCommandResult(ctx, sessionID, cmd, remoteArchiveTimeout, remoteArchiveMaxBytes)
@@ -290,6 +350,11 @@ func (a *App) ExtractRemoteArchive(sessionID, archivePath, targetDir string) err
 	if res.Unverified() {
 		audit.finish(nil, false, "remote exit status unknown")
 		return errors.New("could not verify archive extraction")
+	}
+	if res.ExitCode == extractConflictExit {
+		err = extractTargetExists(targetDir)
+		audit.finish(err, false, "")
+		return err
 	}
 	if res.ExitCode != 0 {
 		execErr := fmt.Errorf("extract failed (exit %d): %s", res.ExitCode, strings.TrimSpace(res.Stderr+res.Output))

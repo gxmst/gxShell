@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { EventsOn } from "../../wailsjs/runtime/runtime";
-import { Connect, ConnectTerminal, ConnectQuick, ConnectWithSecrets, ConnectLocal, ConnectLocalShell, Disconnect, ListSessions, Reconnect, ReconnectWithSecrets, StopMonitor } from "../../wailsjs/go/app/App";
+import { Connect, ConnectTerminal, ConnectTerminalAt, ConnectQuick, ConnectWithSecrets, ConnectLocal, ConnectLocalShell, Disconnect, ListSessions, Reconnect, ReconnectWithSecrets, StopMonitor } from "../../wailsjs/go/app/App";
 import { types } from "../../wailsjs/go/models";
 import type { SecretRequest, Tab } from "../types";
 import { needsSecret, tabTitle } from "../utils/format";
-import { isAttachedExecSession, isHostTerminal, sameTerminal, terminalKey } from "../utils/sessionIdentity";
+import { isAttachedExecSession, isHostTerminal, matchesEndpoint, sameLiveSession, sameTerminal, terminalKey, workbenchTabKey } from "../utils/sessionIdentity";
 import { t, type LangKey } from "../i18n";
+import { orderTabs } from "../components/TabBar/tabLayout";
 
 type UseSessionsOptions = {
   profiles: types.Profile[];
@@ -16,6 +17,9 @@ type UseSessionsOptions = {
   language?: string;
   beforeCloseTab?: (tab: Tab) => boolean | Promise<boolean>;
   onSessionReplaced?: (oldID: string, newID: string) => void;
+  floatingTabIds?: readonly string[];
+  isTabInScope?: (tab: Tab) => boolean;
+  onSelectExisting?: (id: string) => void;
 };
 
 const isSessionNotFoundError = (err: unknown) => String(err).toLowerCase().includes("session not found");
@@ -35,6 +39,7 @@ const isPermanentConnectError = (message: string) => {
     "no supported methods remain",
     "permission denied",
     "no such host",                // DNS
+    "ssh target changed",
   ].some((marker) => text.includes(marker));
 };
 
@@ -53,6 +58,12 @@ type RuntimeEvent = {
   sessionId?: string;
   runtimeId?: string;
   generation?: number;
+};
+
+// Once removed, an ID cannot claim another reply. A replacement already has
+// an owner, whereas an explicit close may leave a new session unclaimed.
+type SessionUpdate = Partial<Pick<Tab, "state" | "error" | "encoding">> & {
+  removed?: "closed" | "replaced";
 };
 
 type ClosedTabRecord = {
@@ -86,29 +97,52 @@ const rememberRuntimeGeneration = (generations: Map<string, number>, runtimeID: 
 
 // Only the fields the backend actually reported are returned, so spreading the
 // result onto an existing tab can never blank out an identity it already has.
-const runtimeFields = (info: types.SessionInfo): Pick<Partial<Tab>, "runtimeId" | "connectionGeneration" | "instanceId"> => {
+const runtimeFields = (info: types.SessionInfo) => {
   const generation = Number(info.generation || 0);
   const runtimeId = info.runtimeId || (info.profileId ? `profile:${terminalKey(info.profileId, info.instanceId)}` : "");
   return {
     instanceId: info.instanceId || "",
+    ...(info.encoding ? { encoding: info.encoding } : {}),
+    ...(info.endpointId ? { endpointId: info.endpointId } : {}),
+    ...(info.host ? { host: info.host, port: info.port, username: info.username, connectedName: info.name, connectedColor: info.color } : {}),
     ...(runtimeId ? { runtimeId } : {}),
     ...(generation > 0 ? { connectionGeneration: generation } : {}),
   };
 };
 
+// A connect reply can arrive after the connected event and a user-selected
+// encoding. Only a snapshot for a different physical ID can reset the codec.
+function mergeRuntime(tab: Tab, runtime: ReturnType<typeof runtimeFields>) {
+  return { ...tab, ...runtime, encoding: tab.encoding ?? runtime.encoding };
+}
+
+function sessionTitle(profile: types.Profile | undefined, info: types.SessionInfo) {
+  return tabTitle(profile && matchesEndpoint(info, profile) ? profile : undefined, info.name || info.host);
+}
+
+function connectSaved(profile: Pick<types.Profile, "id" | "endpointId">, instanceId = "", secrets?: { password: string; passphrase: string }) {
+  const { password = "", passphrase = "" } = secrets || {};
+  if (profile.endpointId) return ConnectTerminalAt(profile.id, instanceId, profile.endpointId, password, passphrase, 120, 36);
+  if (instanceId) return ConnectTerminal(profile.id, instanceId, password, passphrase, 120, 36);
+  return secrets ? ConnectWithSecrets(profile.id, password, passphrase, 120, 36) : Connect(profile.id, 120, 36);
+}
+
 function replaceSessionTabs(items: Tab[], oldID: string, info: types.SessionInfo, title: string): Tab[] {
   const runtime = runtimeFields(info);
+  const original = items.find(tab => tab.id === oldID);
+  const encoding = items.find(tab => tab.id === info.id)?.encoding ?? info.encoding;
   return items.filter((tab) => tab.id !== info.id || tab.id === oldID).map((tab) => {
     if (tab.type === "markdown" && tab.remoteSessionId === oldID) {
+      if ((tab.endpointId || original?.endpointId) !== info.endpointId) return tab;
       return { ...tab, ...runtime, profileId: info.profileId, remoteSessionId: info.id };
     }
     return tab.id === oldID
-      ? { ...tab, id: info.id, ...runtime, profileId: info.profileId, title: tab.customTitle ? tab.title : title, state: info.state, error: undefined }
+      ? { ...tab, workbenchId: workbenchTabKey(tab), id: info.id, ...runtime, encoding, profileId: info.profileId, title: tab.customTitle ? tab.title : title, state: info.state, error: info.error }
       : tab;
   });
 }
 
-type WorkspaceConnection = { profileId: string; instanceId?: string };
+type WorkspaceConnection = { profileId: string; instanceId?: string; endpointId?: string };
 
 const readWorkspaceProfiles = (): { items: WorkspaceConnection[]; activeProfileId: string } => {
   try {
@@ -117,7 +151,7 @@ const readWorkspaceProfiles = (): { items: WorkspaceConnection[]; activeProfileI
     for (const value of Array.isArray(parsed) ? parsed.slice(0, 20) : []) {
       const item = typeof value === "string" ? { profileId: value } : value;
       if (!item || typeof item.profileId !== "string" || !item.profileId || item.profileId.length > 256 || (item.instanceId !== undefined && (typeof item.instanceId !== "string" || !/^[a-zA-Z0-9-]{0,64}$/.test(item.instanceId)))) continue;
-      if (!items.some((prior) => sameTerminal(prior, item.profileId, item.instanceId))) items.push({ profileId: item.profileId, instanceId: item.instanceId });
+      if (!items.some((prior) => sameTerminal(prior, item.profileId, item.instanceId))) items.push({ profileId: item.profileId, instanceId: item.instanceId, endpointId: item.endpointId });
     }
     return { items, activeProfileId: localStorage.getItem("gx:workspaceActiveProfile") || "" };
   } catch {
@@ -138,7 +172,24 @@ export async function restoreProfilesInBatches<T>(
 
 export function useSessions(options: UseSessionsOptions) {
   const [tabs, setTabs] = useState<Tab[]>([]);
-  const [activeTab, setActiveTabState] = useState("");
+  const [selectedId, setActiveTabState] = useState("");
+  const floatingTabIds = useRef(options.floatingTabIds);
+  floatingTabIds.current = options.floatingTabIds;
+  const isTabInScope = useRef(options.isTabInScope);
+  isTabInScope.current = options.isTabInScope;
+  const isVisibleTab = useCallback((tab: Tab) =>
+    !floatingTabIds.current?.includes(tab.id) && isTabInScope.current?.(tab) !== false, []);
+  // Hydration and window ownership can change in the same render. Never expose
+  // a hidden ID to workbench actions, even before the first effect runs.
+  const activeTab = useMemo(() => {
+    const floating = options.floatingTabIds;
+    if (!floating && !options.isTabInScope) return selectedId;
+    // An explicit selection outside the filter lets App reveal that host.
+    if (!floating?.includes(selectedId) && tabs.some(tab => tab.id === selectedId)) return selectedId;
+    const mainTabs = orderTabs(tabs.filter(tab => !floating?.includes(tab.id)));
+    const scopedTab = options.isTabInScope && mainTabs.find(options.isTabInScope);
+    return scopedTab?.id || mainTabs[0]?.id || "";
+  }, [options.floatingTabIds, options.isTabInScope, selectedId, tabs]);
   const focusRevision = useRef(0);
   const beginFocusRequest = useCallback(() => ++focusRevision.current, []);
   const isFocusRequestCurrent = useCallback((revision: number) => focusRevision.current === revision, []);
@@ -146,6 +197,8 @@ export function useSessions(options: UseSessionsOptions) {
     focusRevision.current += 1;
     setActiveTabState(value);
   }, []);
+  const selectExisting = useRef(options.onSelectExisting ?? setActiveTab);
+  selectExisting.current = options.onSelectExisting ?? setActiveTab;
   const finishFocusRequest = useCallback((id: string, revision: number) => {
     setActiveTabState((current) => focusRevision.current === revision ? id : current);
   }, []);
@@ -186,16 +239,42 @@ export function useSessions(options: UseSessionsOptions) {
   disposeTerminalRef.current = options.disposeTerminal;
   const onSessionReplaced = useRef(options.onSessionReplaced);
   onSessionReplaced.current = options.onSessionReplaced;
+  // Events can precede the Wails reply that first supplies a session ID.
+  // Retain changes only for the lifetime of each outstanding snapshot.
+  const pendingSnapshots = useRef(new Set<Map<string, SessionUpdate>>());
+  const recordSessionUpdate = useCallback((id: string, update: SessionUpdate) => {
+    for (const changes of pendingSnapshots.current) {
+      const previous = changes.get(id);
+      if (!previous?.removed) changes.set(id, { ...previous, ...update });
+    }
+  }, []);
   const replaceTerminal = useCallback((oldID: string, newID: string) => {
     if (oldID === newID) return;
+    recordSessionUpdate(oldID, { removed: "replaced" });
     disposeTerminalRef.current(oldID);
     onSessionReplaced.current?.(oldID, newID);
-  }, []);
+  }, [recordSessionUpdate]);
   const profilesRef = useRef(options.profiles);
   profilesRef.current = options.profiles;
 
   const tabsRef = useRef(tabs);
   tabsRef.current = tabs;
+
+  // Keep the last color assigned to this endpoint if the profile is later
+  // removed or redirected. A new server's color cannot relabel the old one.
+  useEffect(() => {
+    const byId = new Map(options.profiles.map(profile => [profile.id, profile]));
+    setTabs(current => {
+      let changed = false;
+      const next = current.map(tab => {
+        const profile = byId.get(tab.profileId);
+        if (!tab.endpointId || !profile || !matchesEndpoint(tab, profile) || profile.color === tab.connectedColor) return tab;
+        changed = true;
+        return { ...tab, connectedColor: profile.color };
+      });
+      return changed ? next : current;
+    });
+  }, [options.profiles]);
 
   // One-off quick connections intentionally never reach profiles.json. Keep
   // their connection material in renderer memory so a tab can still be
@@ -227,7 +306,7 @@ export function useSessions(options: UseSessionsOptions) {
   // user-closed tab (tab gone, record present: honor the close, disconnect the
   // unclaimed replacement) from a session this renderer never showed (reload
   // race: keep the session visible rather than killing live CLI work).
-  const recoveringTabs = useRef<Set<string>>(new Set());
+  const recoveringTabs = useRef(new Map<string, "open" | "closed">());
   const scheduleAutoReconnectRef = useRef<(tabId: string) => void>(() => undefined);
 
   const clearAutoReconnect = useCallback((tabId: string) => {
@@ -265,7 +344,7 @@ export function useSessions(options: UseSessionsOptions) {
       const profile = profilesRef.current.find((item) => item.id === info.profileId) || quickProfiles.current.get(info.profileId);
       setTabs((items) => items.some((tab) => tab.id === info.id)
         ? items
-        : [...items, { id: info.id, ...runtime, profileId: info.profileId, title: tabTitle(profile, info.name), state: "connecting" }]);
+        : [...items, { id: info.id, ...runtime, profileId: info.profileId, title: sessionTitle(profile, info), state: "connecting" }]);
       const preserveActiveTab = preserveFocusProfiles.current.has(key);
       const revision = connectionFocus.current.get(key);
       if (preserveActiveTab) setActiveTabState((current) => current || info.id);
@@ -274,21 +353,30 @@ export function useSessions(options: UseSessionsOptions) {
     });
     const offConnected = EventsOn("terminal:connected", (info: types.SessionInfo) => {
       if (!acceptRuntimeEvent(info)) return;
+      // An attached channel connects once. Its initial reply owns the tab,
+      // and a delayed connected event must never revive an exited command.
+      if (isAttachedExecSession(info)) return;
       const runtime = rememberSessionInfo(info);
       connectingSessionProfiles.current.delete(info.id);
-      setTabs((items) => items.map((tab) => tab.id === info.id ? { ...tab, ...runtime, state: "connected", error: undefined } : tab));
+      // A disconnected physical session never connects again. A reconnect
+      // receives a new ID, even when the saved profile stays the same.
+      setTabs(items => items.map(tab => tab.id === info.id && (tab.state === "connecting" || tab.state === "connected" || tab.state === "restoring")
+        ? { ...mergeRuntime(tab, runtime), state: "connected", error: undefined }
+        : tab));
       // No toast for the ordinary outcome: the tab's own state is the feedback,
       // and App records every connection state change in the activity history
       // already. Failures still toast, from terminal:error below.
     });
     const offDisconnected = EventsOn("terminal:disconnected", (info: types.SessionInfo) => {
       if (!acceptRuntimeEvent(info)) return;
+      recordSessionUpdate(info.id, { state: "disconnected" });
       connectingSessionProfiles.current.delete(info.id);
       setTabs((items) => items.map((tab) => tab.id === info.id ? { ...tab, state: "disconnected" } : tab));
       scheduleAutoReconnectRef.current(info.id);
     });
     const offError = EventsOn("terminal:error", (payload: { sessionId: string; error: string; runtimeId?: string; generation?: number }) => {
       if (!acceptRuntimeEvent(payload)) return;
+      recordSessionUpdate(payload.sessionId, { state: "error", error: payload.error });
       const failedTab = tabsRef.current.find((tab) => tab.id === payload.sessionId);
       const failedProfileId = failedTab?.profileId || connectingSessionProfiles.current.get(payload.sessionId);
       if (failedProfileId && !isAttachedExecSession(failedTab)) {
@@ -299,17 +387,22 @@ export function useSessions(options: UseSessionsOptions) {
       notifyRef.current(payload.error, "error");
       scheduleAutoReconnectRef.current(payload.sessionId);
     });
+    const offEncoding = EventsOn("terminal:encoding", (payload: RuntimeEvent & { sessionId: string; encoding: string }) => {
+      if (!acceptRuntimeEvent(payload)) return;
+      recordSessionUpdate(payload.sessionId, { encoding: payload.encoding });
+      setTabs((items) => items.map((tab) => tab.id === payload.sessionId ? { ...tab, encoding: payload.encoding } : tab));
+    });
     const offCliSession = EventsOn("terminal:cli-session", (info: types.SessionInfo) => {
       if (!info?.id || !acceptRuntimeEvent(info)) return;
       const runtime = rememberSessionInfo(info);
       const profile = profilesRef.current.find((item) => item.id === info.profileId) || quickProfiles.current.get(info.profileId);
-      const title = tabTitle(profile, info.name);
+      const title = sessionTitle(profile, info);
       setTabs((items) => {
         const existing = items.find((tab) => tab.id === info.id);
         if (existing) {
           if (existing.profileId === info.profileId && existing.title === title && existing.state === info.state && !existing.error) return items;
           return items.map((tab) => tab.id === info.id
-            ? { ...tab, ...runtime, profileId: info.profileId, title: tab.customTitle ? tab.title : title, state: info.state, error: undefined }
+            ? { ...mergeRuntime(tab, runtime), profileId: info.profileId, title: tab.customTitle ? tab.title : title, state: info.state, error: undefined }
             : tab);
         }
         return [...items, { id: info.id, ...runtime, profileId: info.profileId, title, state: info.state }];
@@ -328,7 +421,7 @@ export function useSessions(options: UseSessionsOptions) {
       // Record that this renderer showed a live tab for the reconnect — see
       // recoveringTabs above for how the replaced handler consumes it.
       if (tabsRef.current.some((tab) => tab.id === payload.sessionId)) {
-        recoveringTabs.current.add(payload.sessionId);
+        recoveringTabs.current.set(payload.sessionId, "open");
       }
       setTabs((items) => items.map((tab) => tab.id === payload.sessionId
         ? { ...tab, state: "reconnecting", error: undefined }
@@ -340,26 +433,22 @@ export function useSessions(options: UseSessionsOptions) {
       const runtime = rememberSessionInfo(info);
       clearAutoReconnect(payload.oldSessionId);
       userClosing.current.delete(payload.oldSessionId);
-      // This renderer showed the old tab as reconnecting and it is gone now:
-      // the user closed it while the backend owned the reconnect. Honor the
-      // close instead of resurrecting the tab, and disconnect the replacement
-      // unless another tab already claimed it. Without that recoveringTabs
-      // record the old id never had a tab here — a renderer reload, most
-      // likely — and the session must stay visible.
-      if (recoveringTabs.current.delete(payload.oldSessionId)
-        && !tabsRef.current.some((tab) => tab.id === payload.oldSessionId)
-        && !tabsRef.current.some((tab) => tab.id === info.id)) {
-        void Disconnect(info.id).catch(() => undefined);
+      // A closing tab may still be visible while its monitor is stopping.
+      const recovery = recoveringTabs.current.get(payload.oldSessionId);
+      recoveringTabs.current.delete(payload.oldSessionId);
+      if (recovery === "closed" || (recovery === "open" && !tabsRef.current.some(tab => tab.id === payload.oldSessionId))) {
+        if (!tabsRef.current.some(tab => tab.id === info.id)) void Disconnect(info.id).catch(() => undefined);
         return;
       }
       replaceTerminal(payload.oldSessionId, info.id);
       const profile = profilesRef.current.find((item) => item.id === info.profileId);
       setTabs((items) => {
         const oldTab = items.find((tab) => tab.id === payload.oldSessionId);
-        const replaced = replaceSessionTabs(items, payload.oldSessionId, info, tabTitle(profile, info.name));
+        const replaced = replaceSessionTabs(items, payload.oldSessionId, info, sessionTitle(profile, info));
         if (!oldTab) {
           return [...replaced, {
-            id: info.id, ...runtime, profileId: info.profileId, title: tabTitle(profile, info.name), state: info.state,
+            id: info.id, ...runtime, encoding: items.find(tab => tab.id === info.id)?.encoding ?? info.encoding,
+            profileId: info.profileId, title: sessionTitle(profile, info), state: info.state,
           }];
         }
         return replaced;
@@ -367,21 +456,24 @@ export function useSessions(options: UseSessionsOptions) {
       setActiveTabState((current) => current === payload.oldSessionId ? info.id : current);
     });
     return () => {
-      offConnecting(); offConnected(); offDisconnected(); offError(); offCliSession(); offCliSessionRecovering(); offCliSessionReplaced();
+      offConnecting(); offConnected(); offDisconnected(); offError(); offEncoding(); offCliSession(); offCliSessionRecovering(); offCliSessionReplaced();
     };
-  }, [acceptRuntimeEvent, clearAutoReconnect, rememberSessionInfo, finishFocusRequest, setActiveTab, replaceTerminal]);
+  }, [acceptRuntimeEvent, clearAutoReconnect, rememberSessionInfo, finishFocusRequest, setActiveTab, replaceTerminal, recordSessionUpdate]);
 
   // A renderer reload should not make still-running backend sessions vanish.
   // Hydrate the tab strip from the authoritative managers, while merging with
   // any CLI/session events that arrived during startup.
   useEffect(() => {
     let cancelled = false;
+    const snapshots = pendingSnapshots.current;
+    const changes = new Map<string, SessionUpdate>();
+    snapshots.add(changes);
     ListSessions().then((items) => {
       if (cancelled || !items?.length) return;
+      const available = items.filter(info => info?.id && !changes.get(info.id)?.removed && acceptRuntimeEvent(info));
       setTabs((current) => {
         const byID = new Map(current.map((tab) => [tab.id, tab]));
-        for (const info of items) {
-          if (!info?.id) continue;
+        for (const info of available) {
           const profile = profilesRef.current.find((item) => item.id === info.profileId) || quickProfiles.current.get(info.profileId);
           const prior = byID.get(info.id);
           const runtime = rememberSessionInfo(info);
@@ -390,29 +482,48 @@ export function useSessions(options: UseSessionsOptions) {
             id: info.id,
             ...runtime,
             profileId: info.profileId || "",
-            title: prior?.title || (isAttachedExecSession(info) ? info.name : tabTitle(profile, info.name)),
+            title: prior?.title || (isAttachedExecSession(info) ? info.name : sessionTitle(profile, info)),
             state: info.state,
             local: !info.profileId,
             type: !info.profileId ? "local" : "ssh",
             error: info.error || undefined,
+            ...changes.get(info.id),
           });
         }
         return Array.from(byID.values());
       });
-      setActiveTabState((current) => current || items[0]?.id || "");
+      const firstVisible = available.find(info => !floatingTabIds.current?.includes(info.id));
+      setActiveTabState((current) => current || firstVisible?.id || "");
     }).catch((err) => notifyRef.current(String(err), "error"))
-      .finally(() => { if (!cancelled) setSessionsHydrated(true); });
-    return () => { cancelled = true; };
-  }, [rememberSessionInfo]);
+      .finally(() => {
+        snapshots.delete(changes);
+        if (!cancelled) setSessionsHydrated(true);
+      });
+    return () => {
+      cancelled = true;
+      snapshots.delete(changes);
+    };
+  }, [acceptRuntimeEvent, rememberSessionInfo]);
 
   const appendSession = useCallback(async (profile: types.Profile, info: types.SessionInfo, sessionOptions: SessionOpenOptions = {}) => {
     const runtime = rememberSessionInfo(info);
     const key = terminalKey(profile.id, info.instanceId);
     const restore = pendingRestoreMetadata.current.get(key);
     pendingRestoreMetadata.current.delete(key);
-    setTabs((items) => items.some((tab) => tab.id === info.id)
-      ? items.map((tab) => tab.id === info.id ? { ...tab, ...runtime, profileId: info.profileId, title: restore?.customTitle ? restore.title : (tab.customTitle ? tab.title : tabTitle(profile, info.name)), customTitle: restore?.customTitle || tab.customTitle, pinned: restore?.pinned || tab.pinned, state: info.state, error: undefined } : tab)
-      : [...items, { id: info.id, ...runtime, profileId: info.profileId, title: restore?.customTitle ? restore.title : tabTitle(profile, info.name), customTitle: restore?.customTitle, pinned: restore?.pinned, state: info.state }]);
+    setTabs(items => {
+      const existing = items.find(tab => tab.id === info.id);
+      const tab: Tab = {
+        ...(existing ? mergeRuntime(existing, runtime) : runtime),
+        id: info.id,
+        profileId: info.profileId,
+        title: restore?.customTitle ? restore.title : existing?.customTitle ? existing.title : sessionTitle(profile, info),
+        customTitle: restore?.customTitle || existing?.customTitle,
+        pinned: restore?.pinned || existing?.pinned,
+        state: existing?.state === "reconnecting" ? existing.state : info.state,
+        error: info.error,
+      };
+      return existing ? items.map(item => item.id === info.id ? tab : item) : [...items, tab];
+    });
     if (sessionOptions.preserveActiveTab) setActiveTabState((current) => current || info.id);
     else if (sessionOptions.focusRevision !== undefined) finishFocusRequest(info.id, sessionOptions.focusRevision);
     else setActiveTab(info.id);
@@ -428,14 +539,35 @@ export function useSessions(options: UseSessionsOptions) {
   // newly-created backend session running without a renderer owner. If the new
   // id is already represented by another tab, that tab owns the session and it
   // must not be disconnected here.
-  const discardUnclaimedSession = useCallback((oldID: string, info: types.SessionInfo) => {
-    const currentTabs = tabsRef.current;
-    if (currentTabs.some((item) => item.id === oldID)) return true;
-    if (info.id && !currentTabs.some((item) => item.id === info.id) && !creatingProfiles.current.has(terminalKey(info.profileId, info.instanceId))) {
+  const disconnectUnclaimed = useCallback((info: types.SessionInfo) => {
+    if (info.id && !tabsRef.current.some(item => item.id === info.id) && !creatingProfiles.current.has(terminalKey(info.profileId, info.instanceId))) {
       void Disconnect(info.id).catch(() => undefined);
     }
-    return false;
   }, []);
+
+  // The RPC returns a snapshot from the handshake. An exit, encoding change,
+  // or explicit close can arrive while the backend finishes startup actions.
+  const requestSession = useCallback(async (open: () => Promise<types.SessionInfo>, oldID?: string) => {
+    const changes = new Map<string, SessionUpdate>();
+    pendingSnapshots.current.add(changes);
+    try {
+      const info = await open();
+      const update = changes.get(info.id);
+      if (update?.removed || !acceptRuntimeEvent(info)) {
+        const staleID = oldID || info.id;
+        setTabs(items => items.map(tab => tab.id === staleID && isSessionBusy(tab.state) ? { ...tab, state: "disconnected" } : tab));
+        return null;
+      }
+      const removed = oldID && changes.get(oldID)?.removed;
+      if (removed) {
+        if (removed === "closed" && !update?.state) disconnectUnclaimed(info);
+        return null;
+      }
+      return update ? new types.SessionInfo({ ...info, ...update }) : info;
+    } finally {
+      pendingSnapshots.current.delete(changes);
+    }
+  }, [acceptRuntimeEvent, disconnectUnclaimed]);
 
   const openSession = useCallback(async (profile: types.Profile, password: string, passphrase: string, sessionOptions: SessionOpenOptions = {}) => {
     const request = { ...sessionOptions, focusRevision: sessionOptions.preserveActiveTab ? undefined : sessionOptions.focusRevision ?? beginFocusRequest() };
@@ -445,22 +577,24 @@ export function useSessions(options: UseSessionsOptions) {
     if (sessionOptions.preserveActiveTab) preserveFocusProfiles.current.add(key);
     if (request.focusRevision !== undefined) connectionFocus.current.set(key, request.focusRevision);
     try {
-      const info = request.instanceId
-        ? await ConnectTerminal(profile.id, request.instanceId, password, passphrase, 120, 36)
-        : profile.rememberPassword
-        ? await Connect(profile.id, 120, 36)
-        : await ConnectWithSecrets(profile.id, password, passphrase, 120, 36);
+      const secrets = profile.rememberPassword && !password && !passphrase ? undefined : { password, passphrase };
+      const info = await requestSession(() => connectSaved(profile, request.instanceId, secrets));
+      if (!info) {
+        pendingRestoreMetadata.current.delete(key);
+        return "";
+      }
       await appendSession(profile, info, request);
-      return info.id;
+      return info.state === "connected" ? info.id : "";
     } finally {
       creatingProfiles.current.delete(key);
       preserveFocusProfiles.current.delete(key);
       connectionFocus.current.delete(key);
     }
-  }, [appendSession, beginFocusRequest, tr]);
+  }, [appendSession, beginFocusRequest, requestSession, tr]);
 
   const connectWorkspaceProfile = useCallback(async (profile: types.Profile, password = "", passphrase = "", instanceId = "") => {
     const existing = tabsRef.current.find((tab) => sameTerminal(tab, profile.id, instanceId) && isSessionBusy(tab.state));
+    if (existing && !matchesEndpoint(existing, profile)) throw new Error(tr("sessionTargetChanged"));
     if (existing) return existing.id;
     if (creatingProfiles.current.has(terminalKey(profile.id, instanceId))) throw new Error(tr("connectionInProgress", { name: profile.name || profile.host }));
     return openSession(profile, password, passphrase, { preserveActiveTab: true, instanceId });
@@ -473,7 +607,11 @@ export function useSessions(options: UseSessionsOptions) {
     }
     const existing = tabsRef.current.find((tab) => sameTerminal(tab, profile.id, sessionOptions.instanceId) && isSessionBusy(tab.state));
     if (existing) {
-      if (!sessionOptions.preserveActiveTab) setActiveTab(existing.id);
+      if (!matchesEndpoint(existing, profile)) {
+        notifyRef.current(tr("sessionTargetChanged"), "error");
+        return;
+      }
+      if (!sessionOptions.preserveActiveTab) selectExisting.current(existing.id);
       notifyRef.current(tr(existing.state !== "connected" ? "connectionInProgress" : "alreadyConnected", { name: existing.title }), "info");
       return;
     }
@@ -495,7 +633,7 @@ export function useSessions(options: UseSessionsOptions) {
         notifyRef.current(`${profile.name || profile.host}: ${String(err)}`, "error");
       }
     }
-  }, [openSession, setActiveTab, tr]);
+  }, [openSession, tr]);
 
   useEffect(() => {
     if (!sessionsHydrated || workspaceRestoreStarted.current || options.restoreWorkspace === undefined) return;
@@ -511,7 +649,7 @@ export function useSessions(options: UseSessionsOptions) {
     workspaceRestoreStarted.current = true;
     const matched = workspaceProfiles.current.items.flatMap((item) => {
       const profile = options.profiles.find((profile) => profile.id === item.profileId);
-      return profile ? [{ profile, instanceId: item.instanceId }] : [];
+      return profile && (!item.endpointId || item.endpointId === profile.endpointId) ? [{ profile, instanceId: item.instanceId }] : [];
     });
     const alreadyLive = new Set(tabsRef.current
       .filter((tab) => isHostTerminal(tab) && isSessionBusy(tab.state))
@@ -538,14 +676,17 @@ export function useSessions(options: UseSessionsOptions) {
     const activeProfileId = pendingWorkspaceActiveProfile.current;
     pendingWorkspaceActiveProfile.current = "";
     const restoredActive = tabs.find((tab) => isHostTerminal(tab) && terminalKey(tab.profileId, tab.instanceId) === activeProfileId && tab.state === "connected");
-    if (restoredActive) restoreActiveTab(restoredActive.id);
+    if (restoredActive && !floatingTabIds.current?.includes(restoredActive.id)) restoreActiveTab(restoredActive.id);
   }, [workspaceRestoreReady, tabs, restoreActiveTab]);
 
   useEffect(() => {
     if (!workspaceRestoreReady || options.restoreWorkspace !== true) return;
-    const savedProfiles = new Set(options.profiles.map((profile) => profile.id));
-    const open = tabs.filter((tab) => isHostTerminal(tab) && savedProfiles.has(tab.profileId) && isSessionBusy(tab.state));
-    const ids = open.map((tab) => tab.instanceId ? { profileId: tab.profileId, instanceId: tab.instanceId } : tab.profileId);
+    const savedProfiles = new Map(options.profiles.map((profile) => [profile.id, profile]));
+    const open = tabs.filter((tab) => {
+      const profile = savedProfiles.get(tab.profileId);
+      return isHostTerminal(tab) && profile && matchesEndpoint(tab, profile) && isSessionBusy(tab.state);
+    });
+    const ids = open.map((tab) => tab.instanceId || tab.endpointId ? { profileId: tab.profileId, instanceId: tab.instanceId, endpointId: tab.endpointId } : tab.profileId);
     const active = open.find((tab) => tab.id === activeTab);
     try {
       localStorage.setItem("gx:workspaceProfiles", JSON.stringify(ids));
@@ -557,11 +698,12 @@ export function useSessions(options: UseSessionsOptions) {
     if (creatingProfiles.current.has(terminalKey(profile.id, instanceId))) return;
     const existing = tabsRef.current.find((tab) => sameTerminal(tab, profile.id, instanceId) && isSessionBusy(tab.state));
     if (existing) {
-      setActiveTab(existing.id);
+      if (!matchesEndpoint(existing, profile)) throw new Error(tr("sessionTargetChanged"));
+      selectExisting.current(existing.id);
       return;
     }
     await openSession(profile, password, passphrase, { instanceId });
-  }, [openSession, setActiveTab]);
+  }, [openSession, tr]);
 
   const connectQuick = useCallback(async (input: types.Profile) => {
     const revision = beginFocusRequest();
@@ -576,11 +718,12 @@ export function useSessions(options: UseSessionsOptions) {
     connectionFocus.current.set(profile.id, revision);
     notifyRef.current(tr("connectingTo", { name: profile.name || profile.host }), "info");
     try {
-      const info = await ConnectQuick(profile, 120, 36);
-      rememberSessionInfo(info);
+      const info = await requestSession(() => ConnectQuick(profile, 120, 36), staleTab?.id);
+      if (!info) return;
       if (staleTab) {
+        rememberSessionInfo(info);
         replaceTerminal(staleTab.id, info.id);
-        setTabs((items) => replaceSessionTabs(items, staleTab.id, info, tabTitle(profile, info.name)));
+        setTabs((items) => replaceSessionTabs(items, staleTab.id, info, sessionTitle(profile, info)));
         finishFocusRequest(info.id, revision);
       } else {
         await appendSession(profile, info, { focusRevision: revision });
@@ -589,13 +732,16 @@ export function useSessions(options: UseSessionsOptions) {
       creatingProfiles.current.delete(profile.id);
       connectionFocus.current.delete(profile.id);
     }
-  }, [appendSession, rememberSessionInfo, beginFocusRequest, finishFocusRequest, replaceTerminal, tr]);
+  }, [appendSession, rememberSessionInfo, beginFocusRequest, finishFocusRequest, replaceTerminal, requestSession, tr]);
 
   const replaceReconnectedTab = useCallback((oldID: string, info: types.SessionInfo) => {
     // A reconnect answered with the same session id means the backend reused a
     // healthy transport. Tearing the xterm down in that case would throw away
     // the scrollback of a connection that never actually changed.
-    if (!discardUnclaimedSession(oldID, info)) return false;
+    if (!tabsRef.current.some(item => item.id === oldID)) {
+      disconnectUnclaimed(info);
+      return false;
+    }
     replaceTerminal(oldID, info.id);
     const profile = profilesRef.current.find((item) => item.id === info.profileId);
     rememberSessionInfo(info);
@@ -604,50 +750,67 @@ export function useSessions(options: UseSessionsOptions) {
       // reuses a healthy session for the same profile. Drop that tab rather
       // than producing two tabs with one session id: the survivor adopts the
       // session's terminal, which is keyed by id.
-      return replaceSessionTabs(items, oldID, info, tabTitle(profile, info.name));
+      return replaceSessionTabs(items, oldID, info, sessionTitle(profile, info));
     });
     setActiveTabState((current) => current === oldID ? info.id : current);
     return true;
-  }, [discardUnclaimedSession, rememberSessionInfo, replaceTerminal]);
+  }, [disconnectUnclaimed, rememberSessionInfo, replaceTerminal]);
 
-  const connectLocal = useCallback(async () => {
+  const openLocal = useCallback(async (shellId?: string, restore?: Tab) => {
     const revision = beginFocusRequest();
-    notifyRef.current(tr("openingLocalTerminal"), "info");
-    const info = await ConnectLocal(120, 36);
+    if (!restore) notifyRef.current(tr("openingLocalTerminal"), "info");
+    const info = await requestSession(() => shellId === undefined ? ConnectLocal(120, 36) : ConnectLocalShell(shellId, 120, 36));
+    if (!info) return false;
     const runtime = rememberSessionInfo(info);
-    setTabs((items) => [...items, { id: info.id, ...runtime, profileId: "", title: info.name || "Local Terminal", state: info.state, local: true }]);
+    setTabs(items => items.some(tab => tab.id === info.id) ? items : [...items, {
+      id: info.id, ...runtime, profileId: "", local: true, state: info.state, error: info.error,
+      title: restore?.customTitle ? restore.title : info.name || "Local Terminal",
+      customTitle: restore?.customTitle, pinned: restore?.pinned,
+    }]);
     finishFocusRequest(info.id, revision);
-  }, [rememberSessionInfo, beginFocusRequest, finishFocusRequest, tr]);
+    return true;
+  }, [rememberSessionInfo, beginFocusRequest, finishFocusRequest, requestSession, tr]);
 
-  const connectLocalShell = useCallback(async (shellId: string) => {
-    const revision = beginFocusRequest();
-    notifyRef.current(tr("openingLocalTerminal"), "info");
-    const info = await ConnectLocalShell(shellId, 120, 36);
-    const runtime = rememberSessionInfo(info);
-    setTabs((items) => [...items, { id: info.id, ...runtime, profileId: "", title: info.name || "Local Terminal", state: info.state, local: true }]);
-    finishFocusRequest(info.id, revision);
-  }, [rememberSessionInfo, beginFocusRequest, finishFocusRequest, tr]);
+  const connectLocal = useCallback(async () => { await openLocal(); }, [openLocal]);
+  const connectLocalShell = useCallback(async (shellId: string) => { await openLocal(shellId); }, [openLocal]);
 
-  const attachExternalSession = useCallback((info: types.SessionInfo) => {
+  const openAttachedSession = useCallback(async (parent: Tab, open: () => Promise<types.SessionInfo>) => {
     const revision = beginFocusRequest();
+    const changes = new Map<string, SessionUpdate>();
+    pendingSnapshots.current.add(changes);
+    let info: types.SessionInfo;
+    try {
+      info = await open();
+    } finally {
+      pendingSnapshots.current.delete(changes);
+    }
+    const childUpdate = changes.get(info.id);
+    if (childUpdate?.removed) return;
+    const parentUpdate = changes.get(parent.id);
+    const current = tabsRef.current.find(tab => tab.id === parent.id);
+    if (parentUpdate?.removed || parentUpdate?.state || userClosing.current.has(parent.id) || !sameLiveSession(parent, current)) {
+      // The backend also closes child channels on parent disconnect. Drop
+      // unclaimed output even if the child already exited on the server.
+      if (!tabsRef.current.some(tab => tab.id === info.id)) {
+        if (!childUpdate?.state) await Disconnect(info.id).catch(() => undefined);
+        disposeTerminalRef.current(info.id);
+      }
+      return;
+    }
     const runtime = rememberSessionInfo(info);
     setTabs((items) => items.some((tab) => tab.id === info.id)
       ? items
-      : [...items, { id: info.id, ...runtime, profileId: info.profileId || "", title: info.name || info.id, state: info.state }]);
-    finishFocusRequest(info.id, revision);
+      : [...items, { id: info.id, ...runtime, profileId: info.profileId || "", title: info.name || info.id, state: info.state, ...childUpdate }]);
+    if (activeTabRef.current === parent.id) finishFocusRequest(info.id, revision);
   }, [rememberSessionInfo, beginFocusRequest, finishFocusRequest]);
 
   const reopenClosedTab = useCallback(async () => {
     const record = closedTabs.current[0];
     if (!record) return false;
-    const revision = beginFocusRequest();
     const tab = record.tab;
     if (tab.local) {
       try {
-        const info = await ConnectLocal(120, 36);
-        const runtime = rememberSessionInfo(info);
-        setTabs((items) => [...items, { id: info.id, ...runtime, profileId: "", title: tab.customTitle ? tab.title : (info.name || "Local Terminal"), customTitle: tab.customTitle, pinned: tab.pinned, state: info.state, local: true }]);
-        finishFocusRequest(info.id, revision);
+        if (!await openLocal(undefined, tab)) return false;
         const index = closedTabs.current.indexOf(record);
         if (index >= 0) closedTabs.current.splice(index, 1);
         setClosedTabCount(closedTabs.current.length);
@@ -658,6 +821,7 @@ export function useSessions(options: UseSessionsOptions) {
       }
     }
 
+    const revision = beginFocusRequest();
     const profile = profilesRef.current.find((item) => item.id === tab.profileId);
     const quickProfile = record.quickProfile;
     if (!profile && !quickProfile) {
@@ -665,6 +829,10 @@ export function useSessions(options: UseSessionsOptions) {
       return false;
     }
     const target = quickProfile || profile!;
+    if (!quickProfile && !matchesEndpoint(tab, target)) {
+      notifyRef.current(tr("sessionTargetChanged"), "error");
+      return false;
+    }
     pendingRestoreMetadata.current.set(terminalKey(target.id, tab.instanceId), { title: tab.title, customTitle: tab.customTitle, pinned: tab.pinned, closedRecord: record });
     if (quickProfile) quickProfiles.current.set(target.id, new types.Profile(quickProfile));
     if (!quickProfile && needsSecret(target)) {
@@ -673,10 +841,14 @@ export function useSessions(options: UseSessionsOptions) {
     }
     try {
       if (quickProfile) {
-        const info = await ConnectQuick(target, 120, 36);
+        const info = await requestSession(() => ConnectQuick(target, 120, 36));
+        if (!info) {
+          pendingRestoreMetadata.current.delete(terminalKey(target.id, tab.instanceId));
+          return false;
+        }
         await appendSession(target, info, { focusRevision: revision });
       } else {
-        await openSession(target, "", "", { focusRevision: revision, instanceId: tab.instanceId });
+        return !!await openSession(target, "", "", { focusRevision: revision, instanceId: tab.instanceId });
       }
       return true;
     } catch (err) {
@@ -684,7 +856,29 @@ export function useSessions(options: UseSessionsOptions) {
       notifyRef.current(String(err), "error");
       return false;
     }
-  }, [appendSession, openSession, rememberSessionInfo, beginFocusRequest, finishFocusRequest, tr]);
+  }, [appendSession, openSession, openLocal, requestSession, beginFocusRequest, tr]);
+
+  const reconnectSaved = useCallback(async (
+    id: string,
+    profile: Pick<types.Profile, "id" | "endpointId">,
+    instanceId?: string,
+    secrets?: { password: string; passphrase: string },
+  ) => {
+    userClosing.current.add(id);
+    try {
+      const info = await requestSession(async () => {
+        try {
+          return await (secrets ? ReconnectWithSecrets(id, secrets.password, secrets.passphrase) : Reconnect(id));
+        } catch (err) {
+          if (!isSessionNotFoundError(err)) throw err;
+          return connectSaved(profile, instanceId, secrets);
+        }
+      }, id);
+      if (info && replaceReconnectedTab(id, info)) await reloadRef.current();
+    } finally {
+      userClosing.current.delete(id);
+    }
+  }, [replaceReconnectedTab, requestSession]);
 
   const reconnectTab = useCallback(async (tab: Tab, { preserveActiveTab = false } = {}) => {
     if (tab.type === "markdown" || isAttachedExecSession(tab)) return;
@@ -706,23 +900,26 @@ export function useSessions(options: UseSessionsOptions) {
         // session and only replay its post-connect actions. The saved-profile
         // path below gets this for free from the backend's Reconnect.
         userClosing.current.add(tab.id);
-        try {
-          await Disconnect(tab.id);
-        } catch {
-          // Already gone; the connect below is exactly the right recovery.
-        }
-        const info = await ConnectQuick(quickProfile, 120, 36);
-        userClosing.current.delete(tab.id);
-        replaceReconnectedTab(tab.id, info);
+        const info = await requestSession(async () => {
+          await Disconnect(tab.id).catch(() => undefined);
+          return ConnectQuick(quickProfile, 120, 36);
+        }, tab.id);
+        if (info) replaceReconnectedTab(tab.id, info);
       } catch (err) {
-        userClosing.current.delete(tab.id);
         const message = String(err);
         setTabs((items) => items.map((item) => item.id === tab.id ? { ...item, state: "error", error: message } : item));
         notifyRef.current(tr("reconnectFailed", { name: tab.title, message }), "error");
+      } finally {
+        userClosing.current.delete(tab.id);
       }
       return;
     }
     const profile = profilesRef.current.find((item) => item.id === tab.profileId);
+    if (profile && !matchesEndpoint(tab, profile)) {
+      if (tab.state === "reconnecting") setTabs(items => items.map(item => item.id === tab.id ? { ...item, state: "disconnected" } : item));
+      notifyRef.current(tr("sessionTargetChanged"), "error");
+      return;
+    }
     if (profile && needsSecret(profile)) {
       setSecretRequest({ profile, mode: "reconnect", sessionId: tab.id, instanceId: tab.instanceId, preserveActiveTab });
       return;
@@ -730,29 +927,21 @@ export function useSessions(options: UseSessionsOptions) {
     notifyRef.current(tr("reconnectingTo", { name: tab.title }), "info");
     setTabs((items) => items.map((item) => item.id === tab.id ? { ...item, state: "reconnecting", error: undefined } : item));
     try {
-      let info: types.SessionInfo;
-      try {
-        userClosing.current.add(tab.id);
-        info = await Reconnect(tab.id);
-      } catch (err) {
-        userClosing.current.delete(tab.id);
-        if (!isSessionNotFoundError(err)) throw err;
-        info = tab.instanceId
-          ? await ConnectTerminal(tab.profileId, tab.instanceId, "", "", 120, 36)
-          : await Connect(profile?.id || tab.profileId, 120, 36);
-      }
-      userClosing.current.delete(tab.id);
-      replaceReconnectedTab(tab.id, info);
-      await reloadRef.current();
+      await reconnectSaved(tab.id, { id: tab.profileId, endpointId: tab.endpointId || profile?.endpointId }, tab.instanceId);
     } catch (err) {
-      userClosing.current.delete(tab.id);
       const message = String(err);
       setTabs((items) => items.map((item) => item.id === tab.id ? { ...item, state: "error", error: message } : item));
       notifyRef.current(tr("reconnectFailed", { name: tab.title, message }), "error");
     }
-  }, [connectLocal, replaceReconnectedTab, clearAutoReconnect, setActiveTab, tr]);
+  }, [connectLocal, reconnectSaved, replaceReconnectedTab, requestSession, clearAutoReconnect, setActiveTab, tr]);
 
   const submitSecret = useCallback(async (request: SecretRequest, password: string, passphrase: string) => {
+    const current = profilesRef.current.find(item => item.id === request.profile.id);
+    if (request.profile.endpointId && current?.endpointId !== request.profile.endpointId) {
+      pendingRestoreMetadata.current.delete(terminalKey(request.profile.id, request.instanceId));
+      notifyRef.current(tr("sessionTargetChanged"), "error");
+      return;
+    }
     if (request.mode === "connect") {
       await openSession(request.profile, password, passphrase, { instanceId: request.instanceId });
       return;
@@ -760,26 +949,12 @@ export function useSessions(options: UseSessionsOptions) {
     if (!request.sessionId) return;
     if (!request.preserveActiveTab) setActiveTab(request.sessionId);
     try {
-      let info: types.SessionInfo;
-      try {
-        userClosing.current.add(request.sessionId);
-        info = await ReconnectWithSecrets(request.sessionId, password, passphrase);
-      } catch (err) {
-        userClosing.current.delete(request.sessionId);
-        if (!isSessionNotFoundError(err)) throw err;
-        info = request.instanceId
-          ? await ConnectTerminal(request.profile.id, request.instanceId, password, passphrase, 120, 36)
-          : await ConnectWithSecrets(request.profile.id, password, passphrase, 120, 36);
-      }
-      userClosing.current.delete(request.sessionId);
-      replaceReconnectedTab(request.sessionId, info);
-      await reloadRef.current();
+      await reconnectSaved(request.sessionId, request.profile, request.instanceId, { password, passphrase });
     } catch (err) {
-      userClosing.current.delete(request.sessionId);
       notifyRef.current(tr("reconnectFailed", { name: request.profile.name || request.profile.host, message: String(err) }), "error");
       throw err;
     }
-  }, [openSession, replaceReconnectedTab, setActiveTab, tr]);
+  }, [openSession, reconnectSaved, setActiveTab, tr]);
 
   const cancelSecretRequest = useCallback(() => {
     const request = secretRequest;
@@ -816,7 +991,7 @@ export function useSessions(options: UseSessionsOptions) {
     const profile = profilesRef.current.find((item) => item.id === tab.profileId);
     // Only silently reconnect profiles that can connect without prompting for a
     // secret; anything needing a password is left for the user to reconnect.
-    if (!profile || !profile.autoReconnect || needsSecret(profile)) return;
+    if (!profile || !profile.autoReconnect || needsSecret(profile) || !matchesEndpoint(tab, profile)) return;
 
     const prior = autoReconnect.current[tabId]?.attempts ?? 0;
     if (prior >= AUTO_RECONNECT_MAX) {
@@ -840,7 +1015,7 @@ export function useSessions(options: UseSessionsOptions) {
       // The tab may have been closed while we waited.
       const currentTab = tabsRef.current.find((item) => item.id === tabId);
       const currentProfile = profilesRef.current.find((item) => item.id === tab.profileId);
-      if (!currentTab || currentTab.state === "connected" || !currentProfile || !currentProfile.autoReconnect || needsSecret(currentProfile)) {
+      if (!currentTab || currentTab.state === "connected" || !currentProfile || !currentProfile.autoReconnect || needsSecret(currentProfile) || !matchesEndpoint(currentTab, currentProfile)) {
         clearAutoReconnect(tabId);
         setTabs((items) => items.map((item) => item.id === tabId && item.state === "reconnecting" ? { ...item, state: "disconnected" } : item));
         return;
@@ -853,16 +1028,21 @@ export function useSessions(options: UseSessionsOptions) {
       attemptState.inFlight = true;
       attemptState.attempts = attempt + 1;
       try {
-        const info = tab.instanceId
-          ? await ConnectTerminal(currentProfile.id, tab.instanceId, "", "", 120, 36)
-          : await Connect(currentProfile.id, 120, 36);
+        const info = await requestSession(() => connectSaved(currentProfile, tab.instanceId));
+        if (!info) {
+          if (autoReconnect.current[tabId] === attemptState) {
+            clearAutoReconnect(tabId);
+            setTabs(items => items.map(item => item.id === tabId && item.state === "reconnecting" ? { ...item, state: "disconnected" } : item));
+          }
+          return;
+        }
         if (autoReconnect.current[tabId] !== attemptState) {
           // A closing tab stays mounted during backend cleanup, but can no
           // longer claim the replacement. Other consumers may still own it.
-          const owned = tabsRef.current.some((item) => item.id === info.id || (!attemptState.cancelledByClose && item.id === tabId));
-          if (!owned && !creatingProfiles.current.has(terminalKey(info.profileId, info.instanceId))) void Disconnect(info.id).catch(() => undefined);
+          if (attemptState.cancelledByClose || !tabsRef.current.some(item => item.id === tabId)) disconnectUnclaimed(info);
           return;
         }
+        if (info.state !== "connected") throw new Error(info.error || tr("targetSessionDisconnected"));
         // Keep the old screen during backoff. Manual and automatic reconnects
         // transfer window ownership only after the new session is available.
         const replaced = replaceReconnectedTab(tabId, info);
@@ -890,7 +1070,7 @@ export function useSessions(options: UseSessionsOptions) {
     }, delay);
 
     autoReconnect.current[tabId] = { attempts: attempt, timer };
-  }, [clearAutoReconnect, replaceReconnectedTab, tr]);
+  }, [clearAutoReconnect, disconnectUnclaimed, replaceReconnectedTab, requestSession, tr]);
 
   scheduleAutoReconnectRef.current = scheduleAutoReconnect;
 
@@ -916,34 +1096,50 @@ export function useSessions(options: UseSessionsOptions) {
   const reorderTabs = useCallback((draggedId: string, targetId: string) => {
     if (draggedId === targetId) return;
     setTabs((items) => {
-      const from = items.findIndex((tab) => tab.id === draggedId);
-      const to = items.findIndex((tab) => tab.id === targetId);
-      if (from < 0 || to < 0 || from === to) return items;
-      if (!!items[from].pinned !== !!items[to].pinned) return items;
-      const next = [...items];
-      const [moved] = next.splice(from, 1);
-      next.splice(to, 0, moved);
-      return next;
+      const dragged = items.find(tab => tab.id === draggedId);
+      if (!dragged) return items;
+      // A drag changes only this lane's visible slots. Hidden and detached
+      // tabs must return to their old positions when the filter is cleared.
+      const inLane = (tab: Tab) => !!tab.pinned === !!dragged.pinned && isVisibleTab(tab);
+      const lane = items.filter(inLane);
+      const from = lane.indexOf(dragged);
+      const to = lane.findIndex(tab => tab.id === targetId);
+      if (from < 0 || to < 0) return items;
+      lane.splice(from, 1);
+      lane.splice(to, 0, dragged);
+      let next = 0;
+      return items.map(tab => inLane(tab) ? lane[next++] : tab);
     });
-  }, []);
+  }, [isVisibleTab]);
 
   const closeTab = useCallback((id: string, skipConfirm = false, closeOptions?: { preservePinned?: boolean }): Promise<boolean> => {
     const requested = tabsRef.current.find((item) => item.id === id);
-    const findRequested = () => tabsRef.current.find((item) => item.id === id || (requested?.type !== "markdown" && requested?.runtimeId && item.type !== "markdown" && item.runtimeId === requested.runtimeId));
+    if (!requested || !isVisibleTab(requested)) return Promise.resolve(true);
+    // A tab can leave the current host filter or move to a native window
+    // while this request is queued or awaiting confirmation.
+    const findRequested = () => {
+      const current = tabsRef.current;
+      let tab = current.find(item => item.id === id);
+      if (!tab && isHostTerminal(requested)) {
+        tab = current.find(item => item.workbenchId === workbenchTabKey(requested) && item.endpointId === requested.endpointId);
+      }
+      if (!tab || !isVisibleTab(tab) || (closeOptions?.preservePinned && tab.pinned)) return;
+      return tab;
+    };
     const close = async () => {
       let tab = findRequested();
-      if (!tab || (closeOptions?.preservePinned && tab.pinned)) return true;
-      const isMarkdown = tab?.type === "markdown";
+      if (!tab) return true;
       const beforeCloseTab = beforeCloseTabRef.current;
-      if (!skipConfirm && tab && beforeCloseTab && !(await beforeCloseTab(tab))) {
+      if (!skipConfirm && beforeCloseTab && !(await beforeCloseTab(tab))) {
         // The user cancelled the confirmation. Report that nothing was closed so
         // callers do not run their own post-close cleanup for a live tab.
         return false;
       }
       tab = findRequested();
-      if (!tab || (closeOptions?.preservePinned && tab.pinned)) return true;
+      if (!tab) return true;
       id = tab.id;
-      if (tab.type !== "markdown" && !isAttachedExecSession(tab)) {
+      const isMarkdown = tab.type === "markdown";
+      if (!isMarkdown && !isAttachedExecSession(tab)) {
         const quickProfile = tab.profileId ? quickProfiles.current.get(tab.profileId) : undefined;
         closedTabs.current = [{ tab: { ...tab }, quickProfile: quickProfile ? new types.Profile(quickProfile) : undefined }, ...closedTabs.current].slice(0, 20);
         setClosedTabCount(closedTabs.current.length);
@@ -951,6 +1147,8 @@ export function useSessions(options: UseSessionsOptions) {
       // Mark this id as intentionally closing so the resulting
       // terminal:disconnected event does not schedule an auto-reconnect, and
       // cancel any reconnect already pending for it.
+      recordSessionUpdate(id, { removed: "closed" });
+      if (recoveringTabs.current.has(id)) recoveringTabs.current.set(id, "closed");
       userClosing.current.add(id);
       const pending = autoReconnect.current[id];
       if (pending) {
@@ -959,8 +1157,9 @@ export function useSessions(options: UseSessionsOptions) {
         delete autoReconnect.current[id];
       }
       if (!isMarkdown) {
-        await StopMonitor(id).catch(() => undefined);
-        await Disconnect(id).catch(() => undefined);
+        // Dispatch both before another window can take ownership. The SSH
+        // close callback also stops the monitor, so their order is immaterial.
+        await Promise.allSettled([StopMonitor(id), Disconnect(id)]);
         disposeTerminalRef.current(id);
       }
       if (tab?.profileId && quickProfiles.current.has(tab.profileId)) {
@@ -968,13 +1167,16 @@ export function useSessions(options: UseSessionsOptions) {
         if (!otherQuickTab) quickProfiles.current.delete(tab.profileId);
       }
       setTabs((items) => {
-        const closingIndex = items.findIndex((tab) => tab.id === id);
-        const next = items.filter((tab) => tab.id !== id);
         if (activeTabRef.current === id) {
-          const neighborIndex = Math.max(0, Math.min(closingIndex, next.length - 1));
-          setActiveTab(next[neighborIndex]?.id || "");
+          const main = orderTabs(items.filter(tab => !floatingTabIds.current?.includes(tab.id)));
+          const visible = main.filter(isVisibleTab);
+          const index = visible.findIndex(tab => tab.id === id);
+          if (index >= 0) {
+            const next = visible[index + 1] || visible[index - 1] || main.find(tab => tab.id !== id);
+            setActiveTab(next?.id || "");
+          }
         }
-        return next;
+        return items.filter((tab) => tab.id !== id);
       });
       return true;
     };
@@ -990,17 +1192,17 @@ export function useSessions(options: UseSessionsOptions) {
     });
     closeQueue.current = result;
     return result;
-  }, [setActiveTab]);
+  }, [isVisibleTab, recordSessionUpdate, setActiveTab]);
 
   const closeTabs = useCallback(async (ids: string[]): Promise<boolean> => {
     if (bulkClosing.current) return false;
     bulkClosing.current = true;
     setClosingTabs(true);
     try {
-      // Snapshot targets at invocation; never include tabs opened mid-batch.
-      for (const id of [...new Set(ids)]) {
-        const tab = tabsRef.current.find((item) => item.id === id);
-        if (!tab || tab.pinned) continue;
+      // A later scope change may protect a tab, never add a new target.
+      const eligible = new Set(tabsRef.current.filter(tab => isVisibleTab(tab) && !tab.pinned).map(tab => tab.id));
+      for (const id of new Set(ids)) {
+        if (!eligible.has(id)) continue;
         if (!(await closeTab(id, false, { preservePinned: true }))) return false;
       }
       return true;
@@ -1011,10 +1213,11 @@ export function useSessions(options: UseSessionsOptions) {
       bulkClosing.current = false;
       setClosingTabs(false);
     }
-  }, [closeTab]);
+  }, [closeTab, isVisibleTab]);
 
   return {
     tabs,
+    sessionsHydrated,
     setTabs,
     activeTab,
     active,
@@ -1032,7 +1235,7 @@ export function useSessions(options: UseSessionsOptions) {
     connectQuick,
     connectLocal,
     connectLocalShell,
-    attachExternalSession,
+    openAttachedSession,
     reconnectTab,
     reorderTabs,
     submitSecret,

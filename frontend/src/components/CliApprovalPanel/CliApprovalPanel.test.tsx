@@ -20,6 +20,12 @@ function request(overrides: Partial<CliApprovalPanelRequest> = {}): CliApprovalP
 }
 
 describe("CliApprovalPanel", () => {
+  it("shows even a read-only runbook command in full before approval", () => {
+    render(<CliApprovalPanel request={request({ source: "runbook" })} locale="en" onResolve={vi.fn()} />);
+    expect(screen.getByText(/Runbooks · prod-web/)).toBeInTheDocument();
+    expect(screen.getByText("uptime")).toBeInTheDocument();
+  });
+
   it("requires an explicit decision after an independent window takes focus", () => {
     const decide = vi.fn();
     render(<CliApprovalPanel standalone request={request()} locale="en" onResolve={decide}/>);

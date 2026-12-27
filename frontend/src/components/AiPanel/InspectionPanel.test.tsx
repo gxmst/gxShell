@@ -1,6 +1,7 @@
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { InspectionPanel } from "./InspectionPanel";
+import { InspectionComparison } from "./InspectionComparison";
 import type { InspectionRun } from "../../../wailsjs/go/workflow";
 import { ListAiInspections, StartAiInspection, StartAiServiceDiagnosis, StartAiDiskDiagnosis, ExportAiInspection, CancelAiInspection } from "../../../wailsjs/go/app/App";
 
@@ -33,6 +34,28 @@ beforeEach(() => {
 });
 
 describe("inspection tasks", () => {
+  it("offers reports from the same SSH route and legacy reports from the same session", () => {
+    const current = { ...run("current", "completed"), sshEndpointId: "route-a" };
+    const previous = { ...run("older", "completed"), createdAt: "2026-11-05T00:00:00Z" };
+    const history = [
+      { ...previous, id: "redirected", sshEndpointId: "route-b" },
+      { ...previous, id: "same-host", sshEndpointId: "route-a", sessionId: "old-session" },
+      { ...previous, id: "legacy-other", sessionId: "old-session" },
+      previous,
+    ];
+    render(<InspectionComparison run={current} history={history} locale="en" onUpdated={vi.fn()} onError={vi.fn()} />);
+    expect(screen.getAllByRole("option").map((option) => option.getAttribute("value"))).toEqual(["same-host", "older"]);
+  });
+
+  it("links a manual search to the inspected connection even when another tab is active", async () => {
+    const open = vi.fn();
+    vi.mocked(ListAiInspections).mockResolvedValue([{ ...run("case-a", "completed"), workflow: "service_diagnosis", service: "nginx" }]);
+    render(<InspectionPanel locale="en" tabs={tabs} activeTabId="ssh-b" onNotify={vi.fn()} onOpenRunbooks={open} />);
+    fireEvent.change(screen.getByRole("combobox", { name: "Inspection server" }), { target: { value: "ssh-a" } });
+    fireEvent.click(await screen.findByRole("button", { name: "Runbooks" }));
+    expect(open).toHaveBeenCalledWith({ query: "nginx", sessionId: "ssh-a", inspectionId: "case-a" });
+  });
+
   it("starts disk diagnosis against the selected SSH session", async () => {
     vi.mocked(StartAiDiskDiagnosis).mockResolvedValue({ ...run("disk"), workflow: "disk_diagnosis" });
     render(<InspectionPanel locale="en" tabs={tabs} activeTabId="ssh-a" onNotify={vi.fn()} />);

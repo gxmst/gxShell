@@ -39,7 +39,9 @@ jobs:
           # 22 keeps CI off the edge of their engine ranges.
           node-version: 22
           cache: npm
-          cache-dependency-path: frontend/package-lock.json
+          cache-dependency-path: |
+            frontend/package-lock.json
+            mobile/web/package-lock.json
 
       - name: Install frontend dependencies
         working-directory: frontend
@@ -63,14 +65,27 @@ jobs:
         working-directory: frontend
         run: npm run build
 
+      # The embedded core shares SSH, SFTP and terminal code with desktop.
+      - name: Install mobile web dependencies
+        working-directory: mobile/web
+        run: npm ci
+
+      - name: Test mobile web
+        working-directory: mobile/web
+        run: npm test
+
+      - name: Build embedded mobile web UI
+        working-directory: mobile/web
+        run: npm run build
+
       - name: Go test
         # -race: the backend is goroutine-heavy (SSH sessions, tunnels,
         # terminal IO pumping, reconnect generations) and data races here
         # surface as rare user-visible corruption, not compile errors.
-        run: go test -race . ./backend/... ./cmd/... ./internal/...
+        run: go test -race . ./backend/... ./cmd/... ./internal/... ./mobile/...
 
       - name: Go vet
-        run: go vet . ./backend/... ./cmd/... ./internal/...
+        run: go vet . ./backend/... ./cmd/... ./internal/... ./mobile/...
 
       # govulncheck reports only vulnerabilities reachable from this code, so
       # it stays quiet until a shipped call path is actually affected.

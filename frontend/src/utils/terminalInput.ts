@@ -1,7 +1,14 @@
+import type { Terminal } from "@xterm/xterm";
 import type { types } from "../../wailsjs/go/models";
 import { isImeComposing } from "./ime";
 
 export type TerminalCompatibilityKey = "Backspace" | "Delete";
+
+// The terminal's own textarea must still receive terminal shortcuts and focus.
+export function isNonTerminalEditor(target: Element | null): boolean {
+  return !!target?.closest("input, textarea, select, [contenteditable='true'], [contenteditable='plaintext-only']")
+    && !target.closest(".xterm");
+}
 
 export function terminalCompatibilityKey(event: KeyboardEvent): TerminalCompatibilityKey | null {
   if (event.type !== "keydown" || isImeComposing(event)
@@ -15,15 +22,19 @@ export function terminalKeyData(key: TerminalCompatibilityKey, settings?: types.
   return settings?.deleteKey === "del" ? "\x7f" : "\x1b[3~";
 }
 
-// Bridge messages stay well below the backend's 1 MiB input queue, with no
-// surrogate pair split between JSON messages (which would become two U+FFFDs).
-export function* splitTerminalInput(value: string): Generator<string> {
-  for (let offset = 0; offset < value.length;) {
-    let end = Math.min(value.length, offset + 64 * 1024);
-    const last = value.charCodeAt(end - 1);
-    const next = value.charCodeAt(end);
-    if (last >= 0xd800 && last <= 0xdbff && next >= 0xdc00 && next <= 0xdfff) end -= 1;
-    yield value.slice(offset, end);
-    offset = end;
-  }
+// xterm 6 fires its internal onUserInput synchronously before onData for
+// keyboard, IME and paste. The public onData also includes terminal replies.
+// Without a source signal, keep the bytes on their own PTY. Both subscriptions
+// live until term.dispose().
+export function onTerminalInput(term: Terminal, handle: (data: string, userInput: boolean) => void) {
+  const { _core } = term as Terminal & {
+    _core?: { coreService?: { onUserInput?: (listener: () => void) => void } };
+  };
+  let fromUser = false;
+  _core?.coreService?.onUserInput?.(() => { fromUser = true; });
+  term.onData(data => {
+    const userInput = fromUser;
+    fromUser = false;
+    handle(data, userInput);
+  });
 }

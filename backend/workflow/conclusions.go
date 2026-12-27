@@ -7,6 +7,9 @@ import (
 )
 
 func measuredConclusion(run Run, e Evidence) (status, reading string) {
+	if e.Query.Check == "service" && e.Query.Service != run.Service {
+		return "", ""
+	}
 	if e.Status != "collected" || e.Truncated {
 		return
 	}

@@ -24,24 +24,25 @@ commands, metrics, and documents. No personal server data is used.*
 
 ## Download
 
-Current source version: **1.8.6**. The latest downloadable release is **1.8.4** — [release notes](CHANGELOG.md#184---2026-11-27).
+**[Download for Windows x64](https://github.com/gxmst/gxShell/releases/latest)** · [What's new in 1.9.0](CHANGELOG.md#190---2026-12-27)
 
-Download the latest [Windows x64 release](https://github.com/gxmst/gxShell/releases/latest).
-The recommended zip keeps the desktop app at its root. The optional CLI,
-English and Chinese usage guides, and agent-safety guide are grouped under
-`CLI/`; the license and build manifest are also included. The CLI / MCP server is
-disabled by default and must be explicitly enabled in Settings.
-
-Requirements: Windows 10/11 x64 and the Microsoft WebView2 Runtime. The
-unsigned build may show a SmartScreen warning on first launch; use **More
-info → Run anyway** only when the checksum matches the release page.
-
-To verify the package, compare its hash against `SHA256SUMS.txt` from the same
-release:
+gxShell requires Windows 10/11 x64 and the Microsoft WebView2 Runtime.
+Download the Windows ZIP and `SHA256SUMS.txt` from the same release. In the
+download folder, run this command for 1.9.0 and compare the result with the checksum file.
 
 ```powershell
-Get-FileHash .\gxShell-v<version>-windows-amd64.zip -Algorithm SHA256
+Get-FileHash .\gxShell-v1.9.0-windows-amd64.zip -Algorithm SHA256
 ```
+
+Once the hashes match, extract the ZIP and open `gxShell.exe` at its root.
+The build is unsigned, so Windows SmartScreen may prompt on first launch.
+The optional CLI and its guides are in `CLI/`. The portable skill is in `skills/gxshell/`.
+
+In **1.9.0**, you can filter tabs by server, switch the encoding of one SSH terminal
+and review named Markdown runbook steps before running them. Dual-pane SFTP can
+compare file contents, retry failed transfers and preview archive merge conflicts.
+
+The [Android companion](mobile/README.md) has a separate [debug APK build](https://github.com/gxmst/gxShell/actions/workflows/android.yml).
 
 ## Connect AI clients
 
@@ -64,11 +65,9 @@ without putting it in the configuration. Streamable HTTP is also available at
 The [CLI and agent guide](docs/agent-guide.md) remain available for clients that
 execute local commands; both entrances use the same approvals and SSH sessions.
 
-The [portable gxshell skill](skills/README.md) provides the current operating
-contract for Claude Code and Codex. From this repository, ask your agent to
-install `skills/gxshell`, or run `scripts/install-skill.ps1 -Client claude` /
-`-Client codex`. It includes the required references and is included in future
-release packages. gxShell and the CLI still need to be installed separately.
+The [portable gxshell skill](skills/README.md) includes the agent guide and CLI reference.
+From the extracted ZIP or repository root, run `.\scripts\install-skill.ps1 -Client claude`
+or `.\scripts\install-skill.ps1 -Client codex`.
 
 ## Demo
 
@@ -102,6 +101,13 @@ evidence references and human review. Parallel Hosts runs independent agents for
 2–12 connected hosts, with up to three active at once. See
 [AI inspection](docs/ai-inspection.md) for the workflow, limits and evaluation.
 
+Add a folder under **Settings → Backup & updates → Local runbooks**. Open
+**Tools → Commands → Runbooks** or press `Ctrl+K` and search for “Runbooks”.
+Review a named Markdown step, choose one SSH terminal and approve the command.
+Record the post-check alongside the original result in
+**Notification center → Audit**. See the
+[runbook example and execution modes](docs/features.md#named-runbook-steps).
+
 Review requested operations and approve only the items you choose. Scoped trust
 can be granted for 1, 4, 8, or 24 hours; sensitive and high-risk operations still
 require confirmation. The separate **Full trust for 1 hour** option requires
@@ -115,8 +121,9 @@ inherit it. These controls are not a sandbox for arbitrary scripts. See the
 
 ### Files and documents alongside your terminals
 
-Browse a remote folder, read a Markdown runbook, and edit deployment files
-without leaving the workspace. Click either screenshot for the full-size view.
+Browse a remote folder, read a Markdown runbook and edit deployment files
+without leaving the workspace. Compare two open drafts or choose **Compare saved
+versions** from a text tab's context menu to compare the files on disk.
 
 | SFTP and terminal | Remote runbooks |
 | --- | --- |
@@ -135,11 +142,11 @@ without leaving the workspace. Click either screenshot for the full-size view.
 - Local CLI and HTTP API that let scripts and AI agents work on your servers through the app, with alias-only targeting, native approvals, expiring trust, and `secret://` references that keep credentials out of prompts and process arguments.
 - [MCP server](docs/mcp.md) over stdio and Streamable HTTP for Claude Code, Codex and compatible clients, sharing the CLI's authorization and SSH connections.
 - [Application proxy](docs/proxy.md): follow system, connect directly or use a manual HTTP/HTTPS/SOCKS5 proxy for AI and updates, with optional SSH first-hop proxying.
-- Built-in AI assistant over any OpenAI-compatible API, with streaming replies, terminal context, and confirmation before any remote tool call.
+- Built-in AI assistant with OpenAI-compatible, Anthropic, Gemini and Ollama APIs, streaming replies, terminal context, and confirmation before remote tool calls.
 - Multi-session SSH terminal with independent terminals for the same server, two- or four-pane layouts, named workspaces, reconnect and broadcast input. Visible tabs share the available width, and a `+N` count opens the full searchable picker. Pinned tabs retain a separate area, alongside server grouping, stable terminal numbers, and confirmed bulk closing.
 - Per-server terminal appearance, SSH character encoding, TERM, and Backspace/Delete preferences.
 - SFTP browsing, pipelined uploads, downloads, pause/cancel and resumable transfers with verified partial contents, and local/remote document workflows.
-- Linux monitoring, Docker operations, SSH tunnels, services, firewall, cron, and website helpers over SSH.
+- Linux and Windows monitoring, Docker operations, SSH tunnels, services, firewall, cron, and website helpers over SSH.
 - Local/remote document navigation and editing for Markdown, JSON/JSONC/JSONL/NDJSON, source code, and deployment files; Mermaid zoom, read-only PDF viewing, and responsive large-text previews.
 - Encrypted configuration backups with import previews, conflict handling, optional credentials/private keys, and rollback on failed imports.
 - Session recording to asciinema `.cast` files with a built-in player, plus opt-in text logs and automatic cleanup by age and total size.
@@ -189,7 +196,7 @@ Read the full [security model](docs/security.md).
 
 - Windows x64 is the supported release platform. Linux and macOS desktop builds are experimental CI artifacts.
 - WebView2, tray behavior, keyring integration, and file associations may differ outside supported Windows versions.
-- Monitoring expects Linux-style remote hosts, and Docker management runs over SSH rather than a local Docker socket.
+- Monitoring Windows hosts requires PowerShell over SSH. Docker management uses the remote host's Docker CLI over SSH.
 - ProxyJump supports one jump-host level; terminal split view supports up to four visible terminals.
 - Text editing supports UTF-8 files up to 5 MiB; PDFs are read-only and limited to 50 MiB.
 

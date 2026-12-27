@@ -1,3 +1,48 @@
+import { isProdProfile } from "./prodGuard";
+import type { CommandContext } from "./commandVars";
+import { t } from "../i18n";
+
+export type BatchCommandTarget = {
+  id: string;
+  title: string;
+  profileId?: string;
+  context?: CommandContext;
+  color?: string;
+  endpointId?: string;
+  profileEndpointId?: string;
+  generation?: number;
+};
+
+// Count the actual destinations, including aliases of the same endpoint.
+// Older sessions only have their profile or session ID to group by.
+export function commandHostKey(target: Pick<BatchCommandTarget, "id" | "profileId" | "endpointId">) {
+  return target.endpointId || target.profileId || target.id;
+}
+
+export function commandTargetCount(language: string, targets: Pick<BatchCommandTarget, "id" | "profileId" | "endpointId">[]) {
+  const hosts = new Set(targets.map(commandHostKey)).size;
+  const hostCount = t(language, hosts === 1 ? "commandHostOne" : "commandHostMany", { count: String(hosts) });
+  const terminalCount = t(language, targets.length === 1 ? "commandTerminalOne" : "commandTerminalMany", { count: String(targets.length) });
+  return hostCount + " · " + terminalCount;
+}
+
+export function sameBatchTarget(prior: BatchCommandTarget, current: BatchCommandTarget): boolean {
+  return prior.id === current.id && prior.title === current.title && prior.endpointId === current.endpointId
+    && prior.profileEndpointId === current.profileEndpointId && prior.generation === current.generation
+    && prior.profileId === current.profileId && prior.context?.name === current.context?.name
+    && prior.context?.host === current.context?.host && prior.context?.user === current.context?.user && prior.context?.port === current.context?.port
+    && isProdProfile(prior) === isProdProfile(current);
+}
+
+export function sameBatchTargets(previous: BatchCommandTarget[], current: BatchCommandTarget[]): boolean {
+  if (previous.length !== current.length) return false;
+  const byId = new Map(previous.map(target => [target.id, target]));
+  return current.every(target => {
+    const prior = byId.get(target.id);
+    return prior && sameBatchTarget(prior, target);
+  });
+}
+
 export type BatchCommandMode = "whole" | "lines";
 
 export type BatchCommandOptions = {
@@ -15,6 +60,8 @@ export type BatchCommandResult = {
 export type ExecutionOutcomeStatus = "succeeded" | "queued" | "unverified" | "partial" | "failed" | "cancelled";
 
 export type ExecutionTargetOutcome = {
+  activityId?: string;
+  command?: string;
   sessionId: string;
   title: string;
   status: "succeeded" | "queued" | "unverified" | "failed" | "cancelled";
@@ -29,6 +76,7 @@ export type ExecutionSummary = {
   status: ExecutionOutcomeStatus;
   targets: ExecutionTargetOutcome[];
   finishedAt: number;
+  pending?: number;
 };
 
 export type BatchCommandDetailedResult = BatchCommandResult & {
@@ -93,7 +141,7 @@ export async function sendBatchCommand(input: {
  * collapsing partial failures into an all-or-nothing throw.
  */
 export async function sendBatchCommandDetailed(input: {
-  command: string;
+  command: string | ReadonlyMap<string, string>;
   targetIds: readonly string[];
   options: BatchCommandOptions;
   send: (sessionId: string, command: string) => Promise<unknown>;
@@ -101,23 +149,33 @@ export async function sendBatchCommandDetailed(input: {
   onProgress?: (sent: number, total: number) => void;
 }): Promise<BatchCommandDetailedResult> {
   const targets = Array.from(new Set(input.targetIds.filter(Boolean)));
-  const messages = batchCommandMessages(input.command, input.options.mode);
+  const messages = new Map<string, string[]>();
+  let lineCount = 0;
+  for (const id of targets) {
+    const command = typeof input.command === "string" ? input.command : input.command.get(id);
+    if (command === undefined) throw new Error("Missing batch command preview");
+    const lines = batchCommandMessages(command, input.options.mode);
+    // All rows share a template. Variable values may never add a step.
+    if (messages.size && lines.length !== lineCount) throw new Error("Inconsistent batch command steps");
+    messages.set(id, lines);
+    lineCount = lines.length;
+  }
   const repeat = Math.min(20, Math.max(1, Math.floor(input.options.repeat) || 1));
   const intervalMs = Math.min(10_000, Math.max(0, Math.floor(input.options.intervalMs) || 0));
-  const total = targets.length * messages.length * repeat;
+  const total = targets.length * lineCount * repeat;
   let sent = 0;
   input.onProgress?.(sent, total);
 
   const errorsByTarget = new Map<string, string>();
-  const steps = repeat * messages.length;
+  const steps = repeat * lineCount;
   let active = targets;
   let completedSteps = 0;
   for (let step = 0; step < steps && active.length > 0; step += 1) {
     if (input.signal?.aborted) break;
-    const command = messages[step % messages.length];
+    const line = step % lineCount;
     // After a failed send the terminal may be in a different directory or
     // mode. Never resume that target, even on a later repetition.
-    const results = await Promise.allSettled(active.map(async (id) => input.send(id, command)));
+    const results = await Promise.allSettled(active.map(async (id) => input.send(id, messages.get(id)![line])));
     active = active.filter((id, index) => {
       const result = results[index];
       if (result.status === "fulfilled") return true;

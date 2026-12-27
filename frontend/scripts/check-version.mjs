@@ -1,7 +1,7 @@
 // Zero-dependency version consistency checker.
 //
 // backend/version/version.go is the single source of truth for the release
-// version. build/windows/info.json, package.json and package-lock.json also need literals
+// version. Platform metadata, package.json and package-lock.json also need literals
 // because their build tools parse them as plain JSON. Those copies had
 // already drifted once — the desktop app reported 1.3.0 while gxshell-cli
 // reported 1.4.0 — which is the kind of mismatch nothing fails on and everyone
@@ -20,6 +20,7 @@ const repoRoot = join(here, '..', '..');
 
 const versionGoPath = join(repoRoot, 'backend', 'version', 'version.go');
 const windowsInfoPath = join(repoRoot, 'build/windows/info.json');
+const macInfoPath = join(repoRoot, 'build/darwin/Info.plist');
 const packageJsonPath = join(here, '..', 'package.json');
 const packageLockPath = join(here, '..', 'package-lock.json');
 
@@ -47,8 +48,10 @@ function readJsonField(path, field) {
 }
 
 const goVersion = readGoVersion();
+const macVersion = readFileSync(macInfoPath, 'utf8').match(/<key>CFBundleShortVersionString<\/key>\s*<string>([^<]+)<\/string>/)?.[1];
 
 const checks = [
+  { label: 'build/darwin/Info.plist (CFBundleShortVersionString)', value: macVersion },
   { label: 'build/windows/info.json (fixed.file_version)', value: readJsonField(windowsInfoPath, 'fixed.file_version') },
   { label: 'build/windows/info.json (fixed.product_version)', value: readJsonField(windowsInfoPath, 'fixed.product_version') },
   { label: 'build/windows/info.json (info.0409.FileVersion)', value: readJsonField(windowsInfoPath, 'info.0409.FileVersion') },
@@ -69,4 +72,4 @@ if (mismatches.length > 0) {
   process.exit(1);
 }
 
-console.log(`check-version: ${goVersion} consistent across version.go, build/windows/info.json, package.json and package-lock.json`);
+console.log(`check-version: ${goVersion} consistent across version.go, Windows and macOS metadata, package.json and package-lock.json`);

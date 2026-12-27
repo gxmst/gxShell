@@ -11,6 +11,7 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/http/cookiejar"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -19,6 +20,7 @@ import (
 
 	"gxShell/backend/backup"
 	"gxShell/backend/config"
+	sshmanager "gxShell/backend/ssh"
 	"gxShell/backend/types"
 
 	"github.com/coder/websocket"
@@ -84,7 +86,7 @@ func TestProfileCRUDSecretIsolation(t *testing.T) {
 	srv, info, client := newTestServer(t)
 	auth := "Bearer " + info.Token
 
-	payload := `{"name":"Web01","host":"10.0.0.5","port":2222,"username":"root","authType":"password","password":"super-secret-value","color":"red"}`
+	payload := `{"name":"Web01","host":"10.0.0.5","port":2222,"username":"root","authType":"password","password":"super-secret-value","color":"red","endpointId":"old"}`
 	req, _ := http.NewRequest("POST", info.BaseURL+"/api/profiles", strings.NewReader(payload))
 	req.Header.Set("Authorization", auth)
 	req.Header.Set("Content-Type", "application/json")
@@ -104,7 +106,7 @@ func TestProfileCRUDSecretIsolation(t *testing.T) {
 	if err := json.Unmarshal(raw, &created); err != nil {
 		t.Fatal(err)
 	}
-	if !created.HasPassword || created.Color != "red" {
+	if !created.HasPassword || created.Color != "red" || created.EndpointID != sshmanager.EndpointID(created.Profile, types.Profile{}) {
 		t.Fatalf("unexpected created profile: %+v", created)
 	}
 
@@ -115,6 +117,9 @@ func TestProfileCRUDSecretIsolation(t *testing.T) {
 	}
 	if strings.Contains(string(onDisk), "super-secret-value") {
 		t.Fatal("plaintext password leaked into profiles.json")
+	}
+	if bytes.Contains(onDisk, []byte("endpointId")) {
+		t.Fatal("derived endpoint ID was persisted")
 	}
 
 	// Verify secrets.enc exists and is encrypted (no plaintext).
@@ -138,9 +143,13 @@ func TestProfileCRUDSecretIsolation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	var updated ProfileView
+	if err := json.NewDecoder(resp.Body).Decode(&updated); err != nil {
+		t.Fatal(err)
+	}
 	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("update failed: %d", resp.StatusCode)
+	if resp.StatusCode != http.StatusOK || updated.EndpointID != created.EndpointID {
+		t.Fatalf("rename and color update should preserve endpoint: %d %q", resp.StatusCode, updated.EndpointID)
 	}
 	if got := srv.vault.GetPassword(created.ID); got != "super-secret-value" {
 		t.Fatalf("update wiped saved password: %q", got)
@@ -156,6 +165,137 @@ func TestProfileCRUDSecretIsolation(t *testing.T) {
 	_ = resp.Body.Close()
 	if srv.vault.HasPassword(created.ID) {
 		t.Fatal("vault still holds deleted profile password")
+	}
+}
+
+func TestMobileProfileSavesEnforceSingleHop(t *testing.T) {
+	srv, info, _ := newTestServer(t)
+	routes := srv.routes()
+	save := func(method, path string, profile types.Profile, want int) {
+		t.Helper()
+		body, err := json.Marshal(profile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req := httptest.NewRequest(method, path, bytes.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+info.Token)
+		response := httptest.NewRecorder()
+		routes.ServeHTTP(response, req)
+		if response.Code != want {
+			t.Fatalf("%s %s returned %d: %s", method, path, response.Code, response.Body.String())
+		}
+	}
+	edge := types.Profile{ID: "edge", Name: "Edge", Host: "edge.test", Username: "ops"}
+	jump := types.Profile{ID: "jump", Name: "Jump", Host: "jump.test", Username: "ops"}
+	app := types.Profile{ID: "app", Name: "App", Host: "app.test", Username: "ops", ProxyJumpID: jump.ID}
+	if err := srv.store.SaveProfiles([]types.Profile{edge, jump, app}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Reject both adding another hop outside the existing route and editing its gateway.
+	db := types.Profile{Name: "DB", Host: "db.test", Username: "ops", ProxyJumpID: app.ID}
+	save(http.MethodPost, "/api/profiles", db, http.StatusBadRequest)
+	jump.ProxyJumpID = edge.ID
+	save(http.MethodPut, "/api/profiles/jump", jump, http.StatusBadRequest)
+	stored, err := srv.store.ListProfiles()
+	if err != nil || len(stored) != 3 || stored[1].ProxyJumpID != "" {
+		t.Fatalf("rejected route changed stored profiles: %v, %v", stored, err)
+	}
+
+	// An older client could save this chain. Allow clearing the middle hop.
+	if err := srv.store.SaveProfiles([]types.Profile{edge, jump, app}); err != nil {
+		t.Fatal(err)
+	}
+	jump.ProxyJumpID = ""
+	save(http.MethodPut, "/api/profiles/jump", jump, http.StatusOK)
+	db.ProxyJumpID = jump.ID
+	save(http.MethodPost, "/api/profiles", db, http.StatusCreated)
+}
+
+func TestMobileConnectRejectsChangedOrInvalidJumpBeforeDial(t *testing.T) {
+	srv, _, _ := newTestServer(t)
+	jump := types.Profile{ID: "gateway", Host: "127.0.0.1", Port: 2222, Username: "ops"}
+	target := types.Profile{ID: "target", Host: "127.0.0.1", Port: 2223, Username: "ops", ProxyJumpID: jump.ID}
+	if err := srv.store.SaveProfiles([]types.Profile{target, jump}); err != nil {
+		t.Fatal(err)
+	}
+	list := httptest.NewRecorder()
+	srv.handleListProfiles(list, nil)
+	var views []ProfileView
+	if err := json.Unmarshal(list.Body.Bytes(), &views); err != nil || len(views) != 2 || views[0].EndpointID != sshmanager.EndpointID(target, jump) {
+		t.Fatalf("unexpected resolved targets: %v %v", views, err)
+	}
+	oldEndpoint := views[0].EndpointID
+	for _, change := range []string{"host", "username", "port", "gateway", "missing", "nested"} {
+		t.Run(change, func(t *testing.T) {
+			p, j := target, jump
+			expected := oldEndpoint
+			switch change {
+			case "host":
+				p.Host = "localhost"
+			case "username":
+				p.Username = "other"
+			case "port":
+				p.Port++
+			case "gateway":
+				j.Port++
+			case "missing":
+				p.ProxyJumpID = "removed"
+				expected = "" // legacy client
+			case "nested":
+				j.ProxyJumpID = "other-gateway"
+				expected = ""
+			}
+			if err := srv.store.SaveProfiles([]types.Profile{p, j}); err != nil {
+				t.Fatal(err)
+			}
+			payload, err := json.Marshal(map[string]string{"profileId": p.ID, "endpointId": expected})
+			if err != nil {
+				t.Fatal(err)
+			}
+			response := httptest.NewRecorder()
+			srv.handleConnect(response, httptest.NewRequest(http.MethodPost, "/api/sessions/connect", bytes.NewReader(payload)))
+			if response.Code != http.StatusConflict || srv.ActiveSessionCount() != 0 {
+				t.Fatalf("got %d %s", response.Code, response.Body.String())
+			}
+		})
+	}
+}
+
+func TestCommandProfileUsesLiveColorOnlyForConnectedRoute(t *testing.T) {
+	p := types.Profile{ID: "one", Host: "one.invalid", Port: 22, Username: "ops", Color: "red"}
+	connected := types.SessionInfo{ProfileID: p.ID, EndpointID: sshmanager.EndpointID(p, types.Profile{})}
+	if target := sshmanager.CurrentCommandTarget(connected, []types.Profile{p}); target.ProfileEndpointID != connected.EndpointID || !target.Production {
+		t.Fatal("changed production tag was ignored")
+	}
+	p.Host = "two.invalid"
+	if target := sshmanager.CurrentCommandTarget(connected, []types.Profile{p}); target.ProfileEndpointID == connected.EndpointID || target.Production {
+		t.Fatal("new target's tag applied to a different connection")
+	}
+	connected.Color = "red"
+	if target := sshmanager.CurrentCommandTarget(connected, nil); target.ProfileEndpointID != "" || !target.Production {
+		t.Fatal("lost original tag when a profile was removed")
+	}
+}
+
+func TestLastConnectedIgnoresRenamedRoute(t *testing.T) {
+	srv, _, _ := newTestServer(t)
+	p := types.Profile{ID: "one", Host: "one.test", Username: "ops", ProxyJumpID: "jump"}
+	jump := types.Profile{ID: "jump", Host: "first.test"}
+	original := sshmanager.EndpointID(p, jump)
+	jump.Host = "next.test"
+	if err := srv.store.SaveProfiles([]types.Profile{p, jump}); err != nil {
+		t.Fatal(err)
+	}
+	srv.touchLastConnected(p.ID, original)
+	profiles, err := srv.store.ListProfiles()
+	if err != nil || !profiles[0].LastConnectedAt.IsZero() {
+		t.Fatal("old connection updated the new route", err)
+	}
+	srv.touchLastConnected(p.ID, sshmanager.EndpointID(p, jump))
+	profiles, err = srv.store.ListProfiles()
+	if err != nil || profiles[0].LastConnectedAt.IsZero() {
+		t.Fatal("current connection activity missing", err)
 	}
 }
 
@@ -273,6 +413,68 @@ func TestBackupImportRoundTrip(t *testing.T) {
 	}
 }
 
+func TestBackupPreservesSeparateJumpRoutes(t *testing.T) {
+	src, _, _ := newTestServer(t)
+	first := types.Profile{ID: "g1", Name: "West", Username: "ops", Host: "west.test", Port: 22}
+	second := types.Profile{ID: "g2", Name: "East", Username: "ops", Host: "east.test", Port: 22}
+	west := types.Profile{ID: "db1", Name: "West DB", Username: "ops", Host: "10.0.0.1", Port: 22, ProxyJumpID: first.ID}
+	east := west
+	east.ID, east.Name, east.ProxyJumpID = "db2", "East DB", second.ID
+	alias := west
+	alias.ID, alias.Name = "db3", "West DB alias"
+	if err := src.store.SaveProfiles([]types.Profile{west, east, first, second, alias}); err != nil {
+		t.Fatal(err)
+	}
+	if err := src.store.SaveCommands([]types.CommandTemplate{}); err != nil {
+		t.Fatal(err)
+	}
+	const passphrase = "backup route test"
+	export, err := src.ExportBackup(passphrase, false, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data := []byte(export.Data)
+	dst, _, _ := newTestServer(t)
+	preview, err := dst.PreviewBackup(data, passphrase, "keep")
+	if err != nil || preview.Profiles != 5 || preview.Skipped != 0 {
+		t.Fatalf("initial restore: %d profiles, %d skipped, %v", preview.Profiles, preview.Skipped, err)
+	}
+	if _, err := dst.ApplyBackup(preview.Token); err != nil {
+		t.Fatal(err)
+	}
+	stored, err := dst.store.ListProfiles()
+	if err != nil || len(stored) != 5 {
+		t.Fatalf("restored profiles: %d, %v", len(stored), err)
+	}
+	for _, p := range stored {
+		if p.EndpointID != "" {
+			t.Fatalf("derived endpoint persisted for %s", p.Name)
+		}
+	}
+	if stored[0].ProxyJumpID != stored[2].ID || stored[1].ProxyJumpID != stored[3].ID || stored[4].ProxyJumpID != stored[2].ID {
+		t.Fatal("jump references changed during restore")
+	}
+	// Leave only the west route and both gateways, with their new local IDs.
+	if err := dst.store.SaveProfiles([]types.Profile{stored[0], stored[2], stored[3]}); err != nil {
+		t.Fatal(err)
+	}
+	preview, err = dst.PreviewBackup(data, passphrase, "keep")
+	if err != nil || preview.Profiles != 1 || preview.Skipped != 4 || len(preview.Changes) != 5 || preview.Changes[1].Action != "add" {
+		t.Fatalf("expected only East DB to be added: %+v, %v", preview.Changes, err)
+	}
+	first.Host = "changed.test"
+	if err := dst.store.SaveProfiles([]types.Profile{first}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := dst.PreviewBackup(data, passphrase, "keep"); err == nil || !strings.Contains(err.Error(), "jump host changed") {
+		t.Fatalf("redirected route allowed: %v", err)
+	}
+	preview, err = dst.PreviewBackup(data, passphrase, "copy")
+	if err != nil || preview.Profiles != 5 || preview.Skipped != 0 {
+		t.Fatalf("copy with conflicting gateway ID: %+v, %v", preview.Changes, err)
+	}
+}
+
 func TestPromptBrokerAndWSReplay(t *testing.T) {
 	srv, info, _ := newTestServer(t)
 
@@ -323,6 +525,37 @@ func TestPromptBrokerAndWSReplay(t *testing.T) {
 	}
 	if approved := <-done; !approved {
 		t.Fatal("expected prompt approval to return true")
+	}
+	for _, kind := range []string{"mobile:prompt", "mobile:prompt-closed"} {
+		_, payload, err := conn.Read(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var event struct {
+			Type string
+			Data PendingPrompt
+		}
+		if err := json.Unmarshal(payload, &event); err != nil || event.Type != kind || event.Data.ID != prompts[0].ID {
+			t.Fatalf("expected %s for %s, got %s", kind, prompts[0].ID, payload)
+		}
+	}
+}
+
+func TestPromptExpirationClosesPendingDialog(t *testing.T) {
+	var events []wsEnvelope
+	broker := NewPromptBroker(func(event string, data any) {
+		events = append(events, wsEnvelope{Type: event, Data: data})
+	})
+	broker.timeout = time.Millisecond
+	if broker.ConfirmHostKey("host.test:22", "SHA256:abc") || len(broker.List()) != 0 {
+		t.Fatal("expired prompt remained active")
+	}
+	if len(events) != 2 || events[0].Type != "mobile:prompt" || events[1].Type != "mobile:prompt-closed" {
+		t.Fatalf("expected prompt lifecycle events, got %+v", events)
+	}
+	id := events[0].Data.(PendingPrompt).ID
+	if id == "" || events[1].Data.(map[string]string)["id"] != id || broker.Resolve(id, true, nil) == nil {
+		t.Fatal("closed prompt ID did not match or was accepted again")
 	}
 }
 

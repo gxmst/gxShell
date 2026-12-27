@@ -62,7 +62,7 @@ function host(width = 800) {
   Object.defineProperty(element, "clientHeight", { value: 400, writable: true });
   return element;
 }
-function mount() {
+async function mount() {
   const settings = new types.AppSettings({ themeName: "Dark", highlightLevel: "off", terminal: { fontFamily: "monospace", fontSize: 14 } });
   const hook = renderHook(({ active }) => {
     const terminal = useTerminal("a", active, settings, vi.fn(), { onOutputConsumed: mocks.consumed });
@@ -71,6 +71,7 @@ function mount() {
   const element = host();
   hook.result.current.terminalHosts.current.a = element;
   hook.rerender({ active: true });
+  await act(async () => vi.dynamicImportSettled());
   return { ...hook, element };
 }
 beforeEach(() => {
@@ -87,7 +88,7 @@ afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); vi.restoreAllMocks(
 
 describe("terminal host resize lifecycle", () => {
   it("acknowledges only parsed output and deduplicates coalesced UTF-8 replay", async () => {
-    const { result } = mount();
+    const { result } = await mount();
     result.current.writeOutput("a", "中", 1, 3);
     expect(mocks.consumed).not.toHaveBeenCalled();
     await act(() => vi.advanceTimersByTimeAsync(25));
@@ -104,7 +105,7 @@ describe("terminal host resize lifecycle", () => {
   });
 
   it("consumes a restored snapshot before releasing credit and suppresses its replay", async () => {
-    const { result } = mount();
+    const { result } = await mount();
     const ready = vi.fn();
     result.current.restoreScreen("a", { cols: 80, rows: 24, screen: "screen", outputOffset: 30 }, ready);
     expect(ready).not.toHaveBeenCalled();
@@ -121,7 +122,7 @@ describe("terminal host resize lifecycle", () => {
   });
 
   it("hands off the parsed screen before output queued during native window creation", async () => {
-    const { result } = mount();
+    const { result } = await mount();
     const messages: string[] = [];
     result.current.writeOutput("a", "before");
     const off = result.current.mirrorTerminal("a", state => messages.push(state.screen), data => messages.push(data));
@@ -135,7 +136,7 @@ describe("terminal host resize lifecycle", () => {
   });
 
   it("resends the workbench PTY size after another window resized the session", async () => {
-    const { result } = mount();
+    const { result } = await mount();
     await act(() => vi.advanceTimersByTimeAsync(16));
     mocks.resize.mockClear();
     result.current.resizeMirror("a", 56, 15);
@@ -145,7 +146,7 @@ describe("terminal host resize lifecycle", () => {
   });
 
   it("coalesces window geometry changes and synchronizes PTY only after local reflow", async () => {
-    const { element, result } = mount();
+    const { element, result } = await mount();
     await act(() => vi.advanceTimersByTimeAsync(16));
     expect(mocks.resize).toHaveBeenCalledExactlyOnceWith("a", 80, 20);
     mocks.fit.mockClear(); mocks.resize.mockClear();
@@ -164,7 +165,7 @@ describe("terminal host resize lifecycle", () => {
   });
 
   it("avoids fitting hidden terminals and fits them when shown again", async () => {
-    const { element, result } = mount();
+    const { element, result } = await mount();
     await act(() => vi.advanceTimersByTimeAsync(16));
     mocks.fit.mockClear();
     element.classList.add("terminal-hidden");
@@ -178,7 +179,7 @@ describe("terminal host resize lifecycle", () => {
   });
 
   it("cancels resize work on unmount", async () => {
-    const { element, unmount } = mount();
+    const { element, unmount } = await mount();
     await act(() => vi.advanceTimersByTimeAsync(16));
     mocks.fit.mockClear(); mocks.resize.mockClear();
     Object.defineProperty(element, "clientWidth", { value: 1000, writable: true });
@@ -190,7 +191,7 @@ describe("terminal host resize lifecycle", () => {
   });
 
   it("cancels host resize work when disposing a terminal", async () => {
-    const { element, result } = mount();
+    const { element, result } = await mount();
     await act(() => vi.advanceTimersByTimeAsync(16));
     mocks.fit.mockClear(); mocks.resize.mockClear();
     const observer = Observer.instances[0];
@@ -206,7 +207,7 @@ describe("terminal host resize lifecycle", () => {
   });
 
   it("ignores late explicit refits after unmount", async () => {
-    const { result, unmount } = mount();
+    const { result, unmount } = await mount();
     const refit = result.current.refitTerminal;
     unmount();
     refit("a");

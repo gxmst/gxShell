@@ -80,6 +80,12 @@ func inspectionSSHFixture(t *testing.T, scriptFixtures ...func(string) (string, 
 							case "exec":
 								var command struct{ Command string }
 								_ = ssh.Unmarshal(request.Payload, &command)
+								if command.Command == "uptime" {
+									_ = request.Reply(true, nil)
+									_, _ = io.WriteString(channel, "up 1 day")
+									_, _ = channel.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{0}))
+									return
+								}
 								if command.Command != "sh -s" {
 									_ = request.Reply(false, nil)
 									continue
@@ -163,6 +169,46 @@ func inspectionFixtureOutput(script string) (string, uint32) {
 		return "Linux 6.8.0 x86_64\n1\nPRETTY_NAME=\"Ubuntu 24.04 LTS\"\n", 0
 	default:
 		return "fixture: unexpected command\n", 99
+	}
+}
+
+func TestInspectionCancellationDistinguishesUnsentAndUnverifiedCommands(t *testing.T) {
+	for _, test := range []struct {
+		state string
+		phase string
+	}{{"not_started", "cancelled"}, {"unknown", "unverified"}} {
+		t.Run(test.state, func(t *testing.T) {
+			app := NewApp()
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			release := make(chan struct{})
+			profile, known := inspectionSSHFixture(t, func(string) (string, uint32, bool) {
+				cancel()
+				<-release
+				return "", 0, true
+			})
+			defer close(release)
+			app.ssh = sshmanager.NewManager(known, func(string, any) {}, nil)
+			info, err := app.ssh.Connect(profile, 5, 80, 24)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = app.ssh.Disconnect(info.ID) })
+			var events []terminalAutomationEvent
+			app.automationEventFn = func(event terminalAutomationEvent) {
+				events = append(events, event)
+				if test.state == "not_started" && event.Phase == "started" {
+					cancel()
+				}
+			}
+			evidence := app.executeInspectionQuery(ctx, info.ID, workflow.Query{Check: "system"})
+			if evidence.Status != "unavailable" || evidence.RemoteState != test.state || evidence.Error == "" {
+				t.Fatalf("unexpected cancellation evidence: %+v", evidence)
+			}
+			if len(events) != 2 || events[1].Phase != test.phase || events[1].ActivityID != events[0].ActivityID || events[1].Command == "" || events[1].ExitCode != 0 {
+				t.Fatalf("unexpected command events: %+v", events)
+			}
+		})
 	}
 }
 
@@ -255,11 +301,18 @@ func TestInspectionFaultScenariosOverRealSSH(t *testing.T) {
 	}
 }
 
-// Read-only inspection is confirmed once per server, model and background
-// revision through the in-app panel; a changed model asks again.
-func TestInspectionConsentIsRememberedPerModel(t *testing.T) {
+func TestInspectionConsentIsRememberedPerModelAndEndpoint(t *testing.T) {
 	profile, known := inspectionSSHFixture(t)
-	app := NewApp()
+	other, otherKnown := inspectionSSHFixture(t)
+	app := newProfileTestApp(t)
+	app.secrets = nil
+	save := func(p types.Profile) {
+		t.Helper()
+		if err := app.store.SaveProfiles([]types.Profile{p}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	save(profile)
 	app.ctx.Set(context.Background())
 	app.automationEventFn = func(terminalAutomationEvent) {}
 	app.ssh = sshmanager.NewManager(known, func(string, any) {}, nil)
@@ -279,7 +332,7 @@ func TestInspectionConsentIsRememberedPerModel(t *testing.T) {
 	}
 	defer app.inspections.Close()
 	panels := newApprovalPanelHarness(app)
-	start := func(approve bool) (workflow.Run, error, bool) {
+	start := func(approve bool, duringApproval func()) (workflow.Run, error, bool) {
 		type result struct {
 			run workflow.Run
 			err error
@@ -288,8 +341,11 @@ func TestInspectionConsentIsRememberedPerModel(t *testing.T) {
 		go func() { run, err := app.StartAiDiskDiagnosis(info.ID); done <- result{run, err} }()
 		select {
 		case req := <-panels.requests:
-			if req.Source != "ai" || len(req.Items) != 1 || req.Items[0].RiskTier != "T0" {
+			if req.Source != "ai" || len(req.Items) != 1 || req.Items[0].RiskTier != "T0" || !strings.Contains(req.Server, fmt.Sprintf("%s@%s:%d", info.Username, info.Host, info.Port)) {
 				t.Fatalf("unexpected panel: %+v", req)
+			}
+			if duringApproval != nil {
+				duringApproval()
 			}
 			approved := []string{}
 			if approve {
@@ -307,19 +363,152 @@ func TestInspectionConsentIsRememberedPerModel(t *testing.T) {
 			return workflow.Run{}, nil, false
 		}
 	}
-	first, err, asked := start(true)
+	if _, err, asked := start(true, func() { save(other) }); err == nil || !asked || len(app.inspections.List()) != 0 {
+		t.Fatalf("started after a route edit during approval: asked=%v err=%v", asked, err)
+	}
+	save(profile)
+	first, err, asked := start(true, nil)
 	if err != nil || !asked {
 		t.Fatalf("first run: asked=%v err=%v", asked, err)
 	}
+	if first.SSHEndpointID == "" || first.SSHEndpointID != info.EndpointID || first.SessionGeneration != info.Generation {
+		t.Fatal("inspection did not retain the approved SSH route and generation")
+	}
 	waitInspectionFixture(t, app.inspections, first.ID)
-	second, err, asked := start(true)
+	profile.Name = "renamed"
+	save(profile)
+	second, err, asked := start(true, nil)
 	if err != nil || asked {
 		t.Fatalf("remembered consent asked again: asked=%v err=%v", asked, err)
 	}
 	waitInspectionFixture(t, app.inspections, second.ID)
 	app.ai.UpdateConfig(ai.Config{Provider: "openai", Model: "fixture-b"})
-	if _, err, asked := start(false); err == nil || !asked {
+	if _, err, asked := start(false, nil); err == nil || !asked {
 		t.Fatalf("a new model was not confirmed: asked=%v err=%v", asked, err)
+	}
+	app.ai.UpdateConfig(ai.Config{Provider: "openai", Model: "fixture-a"})
+	save(other)
+	if _, err, asked := start(true, nil); err == nil || asked {
+		t.Fatalf("old session used background from another endpoint: asked=%v err=%v", asked, err)
+	}
+	if _, err := app.StartAiInspectionFollowup(first.ID, "Review again", ""); err == nil {
+		t.Fatal("follow-up on the original connection accepted a redirected profile")
+	}
+	if err := app.ssh.Disconnect(info.ID); err != nil {
+		t.Fatal(err)
+	}
+	app.ssh = sshmanager.NewManager(otherKnown, func(string, any) {}, nil)
+	info, err = app.ssh.Connect(other, 5, 80, 24)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err, asked := start(false, nil); err == nil || !asked {
+		t.Fatalf("new endpoint inherited the old confirmation: asked=%v err=%v", asked, err)
+	}
+	if _, err, asked := start(true, func() {
+		if _, err := app.SaveAiHostDossier(other.ID, workflow.DossierInput{ContainerRuntime: "unknown"}); err != nil {
+			t.Fatal(err)
+		}
+	}); err == nil || !asked || len(app.inspections.List()) != 2 {
+		t.Fatalf("started after host background changed during approval: asked=%v err=%v", asked, err)
+	}
+}
+
+func TestInspectionConsentSkipsTemporaryOrUnknownTargets(t *testing.T) {
+	for _, info := range []types.SessionInfo{
+		{EndpointID: "route"}, {ProfileID: "quick-ephemeral", EndpointID: "route"}, {ProfileID: "profile"},
+	} {
+		target := inspectionTarget{SessionInfo: info}
+		if target.inspectionConsentKey("host_inspection", ai.Config{Model: "test"}) != "" {
+			t.Fatal("consent for temporary or unknown endpoint must not be reused")
+		}
+	}
+}
+
+func TestInspectionActionRechecksHostBeforeExecutionAndVerification(t *testing.T) {
+	// The fixture only replies to the exec request. No shell script runs.
+	profile, known := inspectionSSHFixture(t, func(string) (string, uint32, bool) { return "ok", 0, true })
+	app := newProfileTestApp(t)
+	app.secrets = nil
+	app.ctx.Set(context.Background())
+	app.ssh = sshmanager.NewManager(known, func(string, any) {}, nil)
+	info, err := app.ssh.Connect(profile, 5, 80, 24)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer app.ssh.Disconnect(info.ID)
+	app.ai = ai.NewManager()
+	app.ai.UpdateConfig(ai.Config{Provider: "openai", Model: "fixture"})
+	queries := func(_ context.Context, _ string, q workflow.Query) workflow.Evidence {
+		if q.Check == "system" {
+			return workflow.Evidence{Status: "collected", Output: "GXSHELL_UID=0"}
+		}
+		return workflow.Evidence{Status: "collected", Output: "fixture"}
+	}
+	model := func(context.Context, ai.Config, ai.ChatRequest, func(ai.ChatResponse)) error {
+		return fmt.Errorf("fixture model unavailable")
+	}
+	app.inspections, err = workflow.NewManager(t.TempDir(), queries, model, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer app.inspections.Close()
+	run, err := app.inspections.StartDiskDiagnosis(context.Background(), info.ID, profile.ID, profile.Name, "en", app.ai.GetConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitInspectionFixture(t, app.inspections, run.ID)
+	run, err = app.PrepareAiInspectionPlan(run.ID, "vacuum_journal_7d")
+	if err != nil {
+		t.Fatal(err)
+	}
+	panels := newApprovalPanelHarness(app)
+	redirected := profile
+	redirected.Port++
+	var commands int
+	app.automationEventFn = func(event terminalAutomationEvent) {
+		if event.Phase == "started" {
+			commands++
+		}
+		if event.Phase == "completed" {
+			if err := app.store.SaveProfiles([]types.Profile{redirected}); err != nil {
+				t.Error(err)
+			}
+		}
+	}
+	for _, editDuringApproval := range []bool{true, false} {
+		if err := app.store.SaveProfiles([]types.Profile{profile}); err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan error, 1)
+		go func() {
+			_, err := app.ExecuteAiInspectionPlan(run.ID, run.Plans[0].ID)
+			done <- err
+		}()
+		req := panels.nextRequest(t)
+		if editDuringApproval {
+			if err := app.store.SaveProfiles([]types.Profile{redirected}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := app.resolveCliApproval(req.ID, []string{"plan"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := <-done; err == nil || len(app.inspections.List()) != 1 {
+			t.Fatal("a redirected target reached verification")
+		}
+		updated, err := app.inspections.Get(run.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		plan := updated.Plans[0]
+		if editDuringApproval {
+			if commands != 0 || plan.Status != "proposed" {
+				t.Fatalf("stale approval started a command: %+v", plan)
+			}
+		} else if commands != 1 || plan.Status != "completed" || plan.VerificationError == "" || plan.VerificationID != "" {
+			t.Fatalf("missing execution outcome or verification conflict: %+v", plan)
+		}
 	}
 }
 

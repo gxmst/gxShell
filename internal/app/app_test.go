@@ -547,6 +547,35 @@ func TestGuardCommandReportIncludesDiagnosticDetail(t *testing.T) {
 	}
 }
 
+func TestStartupKeepsCommandRecoveryBackup(t *testing.T) {
+	for _, damaged := range []string{"[{", ""} {
+		dir := t.TempDir()
+		path := filepath.Join(dir, "commands.json")
+		if err := os.WriteFile(path, []byte(damaged), 0600); err != nil {
+			t.Fatal(err)
+		}
+		backup := []byte(`[{"id":"custom","name":"Status","command":"uptime"}]`)
+		if err := os.WriteFile(path+".bak", backup, 0600); err != nil {
+			t.Fatal(err)
+		}
+		store, err := config.NewStoreAt(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		app := NewApp()
+		app.store = store
+		app.migrateSecrets()
+		store.MigrateCommandDefaults()
+		commands, err := app.ListCommands()
+		if err != nil || len(commands) != 1 || commands[0].ID != "custom" {
+			t.Fatalf("lost command backup on startup: %v, %v", commands, err)
+		}
+		if restored, err := os.ReadFile(path); err != nil || string(restored) != string(backup) {
+			t.Fatalf("command library was not restored: %v", err)
+		}
+	}
+}
+
 func TestMigrateCliProfileFlagsMovesLegacyValues(t *testing.T) {
 	app := NewApp()
 	dir := t.TempDir()

@@ -3,19 +3,23 @@ import { OpenTerminalWindow, CloseTerminalWindow } from "../../../wailsjs/go/app
 import { EventsOn } from "../../../wailsjs/runtime/runtime";
 import type { types } from "../../../wailsjs/go/models";
 import type { useTerminal } from "../../hooks/useTerminal";
-import { isHostTerminal } from "../../utils/sessionIdentity";
+import { isHostTerminal, tabLabel } from "../../utils/sessionIdentity";
 import type { Tab } from "../../types";
 import { terminalChannel, type TerminalMessage } from "./channel";
 
-export function NativeTerminalHost({ tab, settings, override, terminal, onDock, onReconnect, notify }: {
-  tab: Tab; settings: types.AppSettings; override?: types.TerminalSettings;
+export function NativeTerminalHost({ tab, settings, override, terminal, onDock, onReconnect, notify, isProd = false, target }: {
+  tab: Tab; settings: types.AppSettings; override?: types.TerminalSettings; isProd?: boolean; target?: string;
   terminal: ReturnType<typeof useTerminal>; onDock: (id: string) => void;
   onReconnect: (tab: Tab) => Promise<void>;
   notify: (text: string, tone: "error") => void;
 }) {
+  const title = tabLabel(tab);
   const info = useMemo(() => ({
-    title: tab.title,
+    title,
+    encoding: tab.encoding,
     state: tab.state,
+    isProd,
+    target,
     settings: {
       terminal: override ?? settings.terminal,
       themeName: settings.themeName,
@@ -24,7 +28,7 @@ export function NativeTerminalHost({ tab, settings, override, terminal, onDock, 
       highlightRules: settings.highlightRules,
       smartHighlight: settings.smartHighlight,
     },
-  }), [tab.title, tab.state, settings, override]);
+  }), [title, tab.encoding, tab.state, settings, override, isProd, target]);
   const latest = useRef({ tab, info, terminal, onDock, onReconnect, notify });
   latest.current = { tab, info, terminal, onDock, onReconnect, notify };
   const channelRef = useRef<BroadcastChannel | null>(null);
@@ -71,22 +75,30 @@ export function NativeTerminalHost({ tab, settings, override, terminal, onDock, 
         if (disposed && !nativeClosed) void CloseTerminalWindow(id).catch(() => {});
       }).catch(fail);
     }, 0);
-    const timeout = window.setTimeout(() => fail(new Error(latest.current.info.settings.language === "zh-CN"
+    // Sending a snapshot does not mean the child has loaded xterm. Until it
+    // confirms restoration, retain a way to dock and release its output credit.
+    const waitForRestore = () => window.setTimeout(() => fail(new Error(latest.current.info.settings.language === "zh-CN"
       ? "独立窗口未能加载，终端已放回工作台" : "Terminal window did not load. Returning to the workbench.")), 20000);
+    let timeout = waitForRestore();
     channel.onmessage = ({ data }: MessageEvent<TerminalMessage>) => {
       if (data.kind === "ready") {
         if (stopMirror && client === data.client) return;
+        if (client && client !== data.client) {
+          window.clearTimeout(timeout);
+          timeout = waitForRestore();
+        }
         client = data.client;
         stopMirror?.();
         stopMirror = latest.current.terminal.mirrorTerminal(id, snapshot => {
-          window.clearTimeout(timeout);
-          post({ kind: "screen", snapshot, info: latest.current.info });
+          post({ kind: "screen", client: data.client, snapshot, info: latest.current.info });
         }, (chunk, seq, outputOffset) => {
           // Live PTY bytes carry a backend seq and stream directly from Go to
           // the detached window; only synthetic workbench messages (no seq)
           // need BroadcastChannel forwarding.
           if (seq === undefined && outputOffset === undefined) post({ kind: "output", data: chunk });
         });
+      } else if (data.kind === "restored" && stopMirror && data.client === client) {
+        window.clearTimeout(timeout);
       } else if (data.kind === "reconnect") {
         void reconnect();
       } else if (data.kind === "grid" && Number.isInteger(data.cols) && Number.isInteger(data.rows) && data.cols > 0 && data.rows > 0) {

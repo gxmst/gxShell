@@ -171,24 +171,39 @@ func (a *App) hideMainWithViews() bool {
 	if main == nil {
 		return false
 	}
-	a.windowMu.Lock()
-	hide := a.visibleViewCountLocked() > 0
-	if hide {
+	// Decide on the UI thread so the last child cannot restore the main window
+	// ahead of a queued hide. Native window callbacks also take windowMu.
+	return application.InvokeSyncWithResult(func() bool {
+		a.windowMu.Lock()
+		if a.visibleViewCountLocked() == 0 {
+			a.windowMu.Unlock()
+			return false
+		}
 		a.restoreMainAfterViews = true
+		a.windowMu.Unlock()
 		main.Hide()
-	}
-	a.windowMu.Unlock()
-	return hide
+		return true
+	})
 }
 
 func (a *App) OpenTerminalWindow(id, title string) error {
+	// A detached terminal can outlive its transport and still offer reconnect.
+	key := "terminal-" + id
+	a.windowMu.Lock()
+	existing := a.viewWindows[key]
+	a.windowMu.Unlock()
+	if existing != nil {
+		a.revealViewByKey(key, existing, true)
+		return nil
+	}
+
 	backend, err := a.terminalBackend(id)
 	if err != nil {
 		return err
 	}
-	backend.SetOutputConsumer(id, "terminal-"+id, true)
+	backend.SetOutputConsumer(id, key, true)
 	if err := a.openSessionView("terminal", id, title); err != nil {
-		backend.SetOutputConsumer(id, "terminal-"+id, false)
+		backend.SetOutputConsumer(id, key, false)
 		return err
 	}
 	return nil
@@ -513,7 +528,7 @@ func (a *App) openViewWithOptions(options application.WebviewWindowOptions, form
 		a.revealViewByKey(key, view, false)
 	})
 	a.windowMu.Lock()
-	if a.viewWindows[key] == view && !view.revealed {
+	if a.viewWindows[key] == view && !view.hiddenReusable && !view.revealed {
 		view.revealTimer = timer
 	} else {
 		timer.Stop()
@@ -542,7 +557,7 @@ func (a *App) RevealWindow(ctx context.Context) {
 
 func (a *App) revealViewByKey(key string, view *desktopView, forceFocus bool) {
 	a.windowMu.Lock()
-	if a.viewWindows[key] != view {
+	if a.viewWindows[key] != view || view.hiddenReusable {
 		a.windowMu.Unlock()
 		return
 	}
@@ -565,7 +580,7 @@ func (a *App) revealViewByKey(key string, view *desktopView, forceFocus bool) {
 	}
 	application.InvokeAsync(func() {
 		a.windowMu.Lock()
-		stillOpen := a.viewWindows[key] == view
+		stillOpen := a.viewWindows[key] == view && !view.hiddenReusable
 		a.windowMu.Unlock()
 		if !stillOpen {
 			return
@@ -654,6 +669,45 @@ func (a *App) OpenPanelDocument(ctx context.Context, remotePath string) error {
 	return a.OpenRemoteDocumentWindow(strings.TrimPrefix(w.Name(), "sftp-"), remotePath)
 }
 
+// A document belongs to one connected route and terminal instance across SSH
+// reconnects. Missing connection metadata limits reuse to the original session.
+func remoteDocumentWindowKey(info types.SessionInfo, remotePath string) string {
+	identity := url.Values{"path": {remotePath}}
+	if info.EndpointID == "" || info.RuntimeID == "" {
+		identity.Set("session", info.ID)
+	} else {
+		identity.Set("endpoint", info.EndpointID)
+		identity.Set("runtime", info.RuntimeID)
+		identity.Set("profile", info.ProfileID)
+		identity.Set("instance", info.InstanceID)
+	}
+	return fmt.Sprintf("document-%x", sha256.Sum256([]byte(identity.Encode())))
+}
+
+func remoteDocumentSession(key, remotePath string, sessions []types.SessionInfo) string {
+	var id string
+	for _, info := range sessions {
+		if info.State != types.SessionConnected || remoteDocumentWindowKey(info, remotePath) != key {
+			continue
+		}
+		if id != "" {
+			return "" // Ambiguous during a handoff. Keep the draft for retry.
+		}
+		id = info.ID
+	}
+	return id
+}
+
+// ResolveRemoteDocumentSession uses the native caller's original window key,
+// including the path. The renderer cannot select a replacement by profile ID.
+func (a *App) ResolveRemoteDocumentSession(ctx context.Context, remotePath string) (string, error) {
+	win := callerWindow(ctx)
+	if win == nil || !strings.HasPrefix(win.Name(), "document-") {
+		return "", errors.New("remote document window required")
+	}
+	return remoteDocumentSession(win.Name(), cleanRemoteMarkdownPath(remotePath), a.ssh.List()), nil
+}
+
 func (a *App) OpenRemoteDocumentWindow(id, remotePath string) error {
 	remotePath = cleanRemoteMarkdownPath(remotePath)
 	if !isRemoteSupportedDocumentPath(remotePath) {
@@ -663,7 +717,7 @@ func (a *App) OpenRemoteDocumentWindow(id, remotePath string) error {
 	if err != nil {
 		return err
 	}
-	key := fmt.Sprintf("document-%x", sha256.Sum256([]byte(id+"\x00"+remotePath)))
+	key := remoteDocumentWindowKey(info, remotePath)
 	params := url.Values{"document": {id}, "path": {remotePath}, "profile": {info.ProfileID}}
 	err = a.openView(application.WebviewWindowOptions{
 		Name: key, Title: path.Base(remotePath) + " · " + info.Name + " · gxShell", URL: "/?" + params.Encode(),

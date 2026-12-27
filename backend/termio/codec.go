@@ -10,6 +10,7 @@ import (
 	"golang.org/x/text/encoding/charmap"
 	"golang.org/x/text/encoding/simplifiedchinese"
 	"golang.org/x/text/encoding/traditionalchinese"
+	"golang.org/x/text/encoding/unicode"
 	"golang.org/x/text/transform"
 )
 
@@ -34,6 +35,38 @@ func DecoderReader(reader io.Reader, value string) io.Reader {
 		return transform.NewReader(reader, codec.NewDecoder())
 	}
 	return reader
+}
+
+type outputBatch struct {
+	bytes.Buffer
+	encoding string
+	decoder  *transform.Writer
+}
+
+// A decoder keeps incomplete characters across reads. Finish the old decoder
+// at a charset boundary so its partial bytes cannot consume the next stream.
+func (b *outputBatch) append(data []byte, name string) {
+	if b.encoding != name {
+		b.finishDecoding()
+		codec := charset(name)
+		if codec == nil {
+			codec = unicode.UTF8
+		}
+		b.decoder = transform.NewWriter(&b.Buffer, codec.NewDecoder())
+		b.encoding = name
+	}
+	if b.decoder == nil { // Local PTY bytes use the original pass-through path.
+		b.Write(data)
+		return
+	}
+	// All supported decoders replace malformed input and bytes.Buffer never fails.
+	_, _ = b.decoder.Write(data)
+}
+
+func (b *outputBatch) finishDecoding() {
+	if b.decoder != nil {
+		_ = b.decoder.Close()
+	}
 }
 
 // DecodeBytes converts a complete remote-command output stream into UTF-8.

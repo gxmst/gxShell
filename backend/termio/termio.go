@@ -7,7 +7,6 @@
 package termio
 
 import (
-	"bytes"
 	"io"
 	"time"
 	"unicode/utf8"
@@ -28,22 +27,32 @@ const (
 // goroutine only (never concurrently). The internal reader goroutine selects on
 // stop while handing off data, so an abandoned read cannot leak it.
 func Pump(r io.Reader, stop <-chan struct{}, deliver func(chunk string)) {
+	PumpEncoded(r, stop, nil, deliver)
+}
+
+// PumpEncoded snapshots the SSH encoding after each blocking read. Output
+// already queued for delivery keeps the encoding it arrived with. Each pipe
+// owns a decoder, including any partial character split across reads.
+func PumpEncoded(r io.Reader, stop <-chan struct{}, encoding func() string, deliver func(chunk string)) {
 	type readResult struct {
-		data []byte
-		err  error
+		data     []byte
+		err      error
+		encoding string
 	}
 	ch := make(chan readResult, 1)
 	go func() {
 		buf := make([]byte, readBuf)
 		for {
 			n, err := r.Read(buf)
-			var data []byte
+			result := readResult{err: err}
 			if n > 0 {
-				data = make([]byte, n)
-				copy(data, buf[:n])
+				if encoding != nil {
+					result.encoding = encoding()
+				}
+				result.data = append([]byte(nil), buf[:n]...)
 			}
 			select {
-			case ch <- readResult{data: data, err: err}:
+			case ch <- result:
 			case <-stop:
 				return
 			}
@@ -53,7 +62,7 @@ func Pump(r io.Reader, stop <-chan struct{}, deliver func(chunk string)) {
 		}
 	}()
 
-	var batch bytes.Buffer
+	var batch outputBatch
 	timer := time.NewTimer(flushInterval)
 	defer timer.Stop()
 
@@ -67,7 +76,7 @@ func Pump(r io.Reader, stop <-chan struct{}, deliver func(chunk string)) {
 		}
 		b := batch.Bytes()
 		cut := len(b)
-		if !final {
+		if !final && batch.decoder == nil {
 			for i := 0; i < utf8.UTFMax-1 && cut > 0; i++ {
 				if utf8.Valid(b[:cut]) {
 					break
@@ -94,21 +103,23 @@ func Pump(r io.Reader, stop <-chan struct{}, deliver func(chunk string)) {
 		timer.Reset(flushInterval)
 	}
 
+	defer func() {
+		batch.finishDecoding()
+		flush(true)
+	}()
 	for {
 		select {
 		case <-stop:
-			flush(true)
 			return
 		case res := <-ch:
 			if len(res.data) > 0 {
-				batch.Write(res.data)
+				batch.append(res.data, res.encoding)
 				if batch.Len() >= maxBatch {
 					flush(false)
 					resetTimer()
 				}
 			}
 			if res.err != nil {
-				flush(true)
 				return
 			}
 		case <-timer.C:

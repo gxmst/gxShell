@@ -2,6 +2,7 @@ import { useState } from "react";
 import clsx from "clsx";
 import { Activity, AlertTriangle, ChevronDown, ChevronRight, Cpu, Download, Gauge, HardDrive, MemoryStick, Upload, Wifi } from "lucide-react";
 import type { Tab } from "../../types";
+import { tabLabel } from "../../utils/sessionIdentity";
 import type { types } from "../../../wailsjs/go/models";
 import { formatBytes, stateClass } from "../../utils/format";
 import { useSessionMetrics } from "../../hooks/useSessionMetrics";
@@ -62,7 +63,7 @@ export function MonitorPanel({
             <span className="monitor-standalone-icon"><ServerOsIcon os={serverOs} size={16} /></span>
             <div className="monitor-standalone-heading">
               <div className="monitor-standalone-title-row">
-                <strong>{active.title}</strong>
+                <strong>{tabLabel(active)}</strong>
                 <span className={clsx("monitor-standalone-badge", active.state === "connected" && "is-online")}>
                   <span className={clsx("status-dot", stateClass(active.state))} />
                   {statusLabel}
@@ -208,7 +209,7 @@ export function MonitorPanel({
         onClick={onExpand}
         title={t(lang, "expandMonitor")}
         role="button"
-        aria-label={`${t(lang, "expandMonitor")} · ${active.title}`}
+        aria-label={`${t(lang, "expandMonitor")} · ${tabLabel(active)}`}
         aria-expanded={false}
         tabIndex={0}
         onKeyDown={(e) => {
@@ -221,7 +222,7 @@ export function MonitorPanel({
         <div className="flex items-center gap-1.5 min-w-0 flex-1">
           <span className="flex shrink-0 items-center"><ServerOsIcon os={serverOs} size={13} /></span>
           <span className={clsx("status-dot shrink-0", stateClass(active.state))} />
-          <span className="truncate text-[11px] font-medium text-[color:var(--text)]">{active.title}</span>
+          <span className="truncate text-[11px] font-medium text-[color:var(--text)]">{tabLabel(active)}</span>
         </div>
         {metrics && (
           <div className="monitor-summary-metrics">
@@ -245,7 +246,7 @@ export function MonitorPanel({
       <div className="current-card">
         <button className="mini-btn" onClick={onPingClick} disabled={!onPingClick} title={t(lang, "networkPath")}><Wifi size={13} className={clsx(active.state === "connected" ? "text-ok" : "text-muted")} /></button>
         <span className="flex shrink-0 items-center"><ServerOsIcon os={serverOs} size={14} /></span>
-        <span className="min-w-0 flex-1 truncate text-[12px] font-medium">{active.title}</span>
+        <span className="min-w-0 flex-1 truncate text-[12px] font-medium">{tabLabel(active)}</span>
         <span className={clsx("status-dot", stateClass(active.state))} />
       </div>
       {!metrics && <button className="btn-secondary w-full text-[11px]" onClick={onStart}><Activity size={13} /> {t(lang, "startMonitor")}</button>}

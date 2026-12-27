@@ -1,6 +1,8 @@
 import { fireEvent, render, screen, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
+import { types } from "../../../wailsjs/go/models";
 import type { Tab } from "../../types";
+import { tabHostKey } from "./tabLayout";
 import { TabBar } from "./TabBar";
 
 const tabs: Tab[] = Array.from({ length: 12 }, (_, index) => ({
@@ -12,6 +14,29 @@ const tabs: Tab[] = Array.from({ length: 12 }, (_, index) => ({
 }));
 
 describe("TabBar overflow", () => {
+  it("can find the seventh comparison target by path and opt into saved versions", () => {
+    const docs = tabs.slice(0, 8).map((tab, i) => ({ ...tab, title: "notes-" + i, type: "markdown" as const, filePath: "/folder-" + i + "/notes.txt" }));
+    const compare = vi.fn();
+    render(<TabBar tabs={[...docs, { ...docs[0], id: "pdf", title: "pdf", filePath: "/doc.PDF" }]}
+      activeTab={docs[7].id} profiles={[]} onActive={vi.fn()} onClose={vi.fn()} onReconnect={vi.fn()}
+      dirtyTabIds={[docs[7].id]} onCompareDocuments={compare} />);
+    const open = () => fireEvent.contextMenu(screen.getByRole("tab", { name: "notes-7" }));
+    open();
+    expect(screen.getAllByRole("menuitem", { name: /notes-/ })).toHaveLength(7);
+    expect(screen.queryByRole("menuitem", { name: "pdf" })).toBeNull();
+    fireEvent.click(screen.getByRole("menuitemcheckbox", { name: "Compare saved versions" }));
+    const input = screen.getByRole("textbox", { name: "Filter by name or path" });
+    fireEvent.change(input, { target: { value: "folder-6" } });
+    fireEvent.keyDown(input, { key: "Enter", isComposing: true });
+    expect(compare).not.toHaveBeenCalled();
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(compare).toHaveBeenCalledExactlyOnceWith(docs[7], docs[6], true);
+    open();
+    expect(screen.getByRole("menuitemcheckbox")).toHaveAttribute("aria-checked", "false");
+    fireEvent.click(screen.getByRole("menuitem", { name: "notes-0" }));
+    expect(compare).toHaveBeenLastCalledWith(docs[7], docs[0], false);
+  });
+
   it("opens a scoped pinned picker and switches back to the complete list", () => {
     render(<TabBar tabs={[{ ...tabs[0], pinned: true }, tabs[1], tabs[2]]} activeTab={tabs[0].id} profiles={[]} onActive={vi.fn()} onClose={vi.fn()} onReconnect={vi.fn()} />);
     fireEvent.click(screen.getByRole("button", { name: "Pinned tabs" }));
@@ -22,8 +47,8 @@ describe("TabBar overflow", () => {
 
   it("separates pinned tabs and groups numbered terminals alongside documents", () => {
     const items: Tab[] = [
-      { ...tabs[0], title: "Database", profileId: "db" },
-      { ...tabs[1], title: "Database", profileId: "db", pinned: true },
+      { ...tabs[0], title: "Database", displayTitle: "Database · 1", profileId: "db" },
+      { ...tabs[1], title: "Database", displayTitle: "Database · 2", profileId: "db", pinned: true },
       { ...tabs[2], title: "notes.md", type: "markdown", filePath: "/notes.md" },
     ];
     render(<TabBar tabs={items} activeTab={items[0].id} profiles={[{ id: "db", name: "Database", host: "db.test" } as any]} onActive={vi.fn()} onClose={vi.fn()} onReconnect={vi.fn()} />);
@@ -39,6 +64,54 @@ describe("TabBar overflow", () => {
     expect(menu.querySelectorAll('.tab-kind')).toHaveLength(3);
     fireEvent.change(within(menu).getByRole("textbox"), { target: { value: "db.test" } });
     expect(menu.querySelectorAll('.tab-overflow-main')).toHaveLength(2);
+  });
+
+  it("keeps scoped navigation and close targets local while every host stays searchable", () => {
+    const current = { ...tabs[0], title: "db", displayTitle: "db · 3", host: "new.test", endpointId: "new" };
+    const previous = { ...current, id: "old", host: "old.test", displayTitle: "db · 1", endpointId: "old", unread: true };
+    const same = { ...current, id: "same", displayTitle: "db · 5" };
+    const items = [current, previous, same, { ...tabs[3], state: "error" }, { ...tabs[4], state: "disconnected" }];
+    const props = {
+      tabs: items, profiles: [], activeTab: current.id, onActive: vi.fn(), onClose: vi.fn(),
+      onCloseMany: vi.fn(), onReconnect: vi.fn(), onHostScopeChange: vi.fn(),
+    };
+    const { rerender } = render(<TabBar {...props} />);
+    const allTabs = screen.getByRole("button", { name: "All tabs" });
+    fireEvent.click(allTabs);
+    fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Show tabs for new.test:22 only" }));
+    expect(props.onHostScopeChange).toHaveBeenCalledWith(tabHostKey(current));
+    expect(props.onActive).not.toHaveBeenCalled();
+
+    rerender(<TabBar {...props} hostScope={tabHostKey(current)} />);
+    expect(screen.getAllByRole("tab")).toHaveLength(2);
+    expect(allTabs).toHaveTextContent("+3");
+    expect(allTabs.title).toContain("Hidden tabs with new output: 1");
+    expect(allTabs.title).toContain("Hidden tabs with errors or disconnections: 2");
+    expect(allTabs.querySelector(".tab-unread-dot")).toBeInTheDocument();
+    expect(allTabs.querySelector(".tab-hidden-issues")).toBeInTheDocument();
+    const active = screen.getByRole("tab", { name: "db · 3" });
+    fireEvent.keyDown(active, { key: "ArrowLeft" });
+    expect(props.onActive).toHaveBeenLastCalledWith("same", { keepFocus: true });
+    fireEvent.contextMenu(active);
+    fireEvent.click(screen.getByRole("menuitem", { name: "Close other tabs" }));
+    expect(props.onCloseMany).toHaveBeenCalledWith(["same"]);
+    fireEvent.click(screen.getByRole("button", { name: "Terminal tools" }));
+    expect(screen.getByRole("menuitem", { name: "Split horizontal" })).toBeEnabled();
+    expect(screen.getByRole("menuitem", { name: "Four panes" })).toBeDisabled();
+
+    fireEvent.click(allTabs);
+    const dialog = within(screen.getByRole("dialog"));
+    expect(dialog.queryByRole("button", { name: "Close db · 1" })).toBeNull();
+    expect(dialog.getByRole("button", { name: "Close db · 3" })).toBeEnabled();
+    const input = dialog.getByRole("textbox");
+    fireEvent.change(input, { target: { value: "db · 1" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(props.onActive).toHaveBeenLastCalledWith("old");
+    fireEvent.click(screen.getByRole("button", { name: "Show all tabs (filtered to new.test:22)" }));
+    expect(props.onHostScopeChange).toHaveBeenLastCalledWith("");
+    rerender(<TabBar {...props} />);
+    expect(screen.getAllByRole("tab")).toHaveLength(5);
+    expect(allTabs.querySelector(".tab-unread-dot, .tab-hidden-issues")).toBeNull();
   });
 
   it("sends bulk close targets in visual order while preserving pinned tabs", () => {
@@ -78,6 +151,19 @@ describe("TabBar overflow", () => {
     fireEvent.contextMenu(screen.getByRole("tab", { name: saved.title }).closest(".tab") as HTMLElement);
     fireEvent.click(within(screen.getByRole("menu")).getByRole("menuitem", { name: "Open in new terminal" }));
     expect(onNewTerminal).toHaveBeenCalledWith(saved);
+  });
+
+  it("hides the host terminal shortcut in the New menu for an attached session with a saved profile", () => {
+    const host = tabs[0];
+    const attached = { ...host, id: "exec-1", title: "Docker shell" };
+    const profile = new types.Profile({ id: host.profileId, name: host.title });
+    render(<TabBar tabs={[host, attached]} activeTab={attached.id} profiles={[profile]} language="en"
+      onActive={vi.fn()} onClose={vi.fn()} onReconnect={vi.fn()} onNewTerminal={vi.fn()} />);
+
+    fireEvent.click(screen.getByRole("button", { name: "New" }));
+    const menu = within(screen.getByRole("menu"));
+    expect(menu.getByRole("menuitem", { name: "SSH Connection" })).toBeEnabled();
+    expect(menu.queryByRole("menuitem", { name: "Open in new terminal" })).toBeNull();
   });
 
   it("keeps every tab available through the compact strip and all-tabs menu", () => {

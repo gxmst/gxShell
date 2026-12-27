@@ -1041,8 +1041,14 @@
 }
 .batch-command-dialog {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 12px;
-  width: min(560px, calc(100vw - 32px));
+}
+
+.batch-command-fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 150px), 1fr));
+  gap: 8px;
 }
 
 .batch-command-preview {
@@ -1060,25 +1066,62 @@
 }
 
 .batch-command-targets {
-  display: flex;
-  gap: 6px;
-  max-height: 72px;
+  max-height: clamp(124px, 38vh, 300px);
+  padding: 0 4px 2px 0;
   overflow: auto;
-  flex-wrap: wrap;
+  scrollbar-width: thin;
 }
 
-.batch-command-targets span {
-  max-width: 180px;
-  padding: 3px 8px;
-  overflow: hidden;
-  border: 1px solid color-mix(in srgb, var(--border) 75%, transparent);
-  border-radius: 6px;
-  background: color-mix(in srgb, var(--panel-raised) 45%, transparent);
-  color: var(--text);
-  font-size: 10px;
-  font-family: var(--font-mono);
-  text-overflow: ellipsis;
-  white-space: nowrap;
+.batch-host {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.batch-host + .batch-host {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+}
+
+.batch-host-heading {
+  width: 100%;
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  overflow-wrap: anywhere;
+  font-size: 11px;
+}
+
+.batch-host-heading small {
+  color: var(--warn);
+  font-size: 11px;
+}
+
+.batch-target {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.batch-target-preview {
+  width: 100%;
+  display: grid;
+  grid-template-columns: minmax(0, 32%) minmax(0, 1fr);
+  align-items: start;
+  gap: 6px 10px;
+}
+
+.batch-target-preview .field-label {
+  grid-column: 1 / -1;
+}
+
+.batch-target-preview code {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  padding: 3px 0;
+  font: 11px/1.55 var(--font-mono);
 }
 
 .batch-command-options {
@@ -1665,6 +1708,9 @@
 /* ── Production host guard & deploy key dialog ───────── */
 .batch-target-toggle {
   display: inline-flex;
+  justify-self: start;
+  max-width: 100%;
+  min-height: 25px;
   align-items: center;
   gap: 5px;
   padding: 3px 9px;
@@ -1694,11 +1740,14 @@
   background: color-mix(in srgb, var(--bad) 14%, var(--panel-raised));
 }
 
-.batch-target-prod-dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 999px;
-  background: var(--bad);
+.batch-target-toggle span {
+  overflow-wrap: anywhere;
+  white-space: normal;
+  text-align: start;
+}
+
+.batch-target-toggle svg {
+  flex-shrink: 0;
 }
 
 .batch-target-prod-tag {

@@ -86,6 +86,143 @@ type connectCall struct {
 	err  error
 }
 
+// ErrEndpointChanged never includes connection details. CLI callers can expose
+// the error while keeping the target behind its configured alias.
+var ErrEndpointChanged = errors.New("SSH target changed. Check the saved connection and close the old terminal before reconnecting")
+
+// EndpointID identifies the route actually used for one connection. It is
+// independent of the editable profile name, credentials and terminal instance.
+func EndpointID(profile, jump types.Profile) string {
+	address := func(p types.Profile) string {
+		port := p.Port
+		if port <= 0 {
+			port = 22
+		}
+		return sshAddress(strings.ToLower(strings.TrimSpace(p.Host)), port) + "\x00" + p.Username
+	}
+	mode := strings.TrimSpace(profile.CliMode)
+	if mode == "" {
+		mode = "posix"
+	}
+	route := address(profile) + "\x00" + mode
+	if jump.ID != "" {
+		route += "\x00jump\x00" + address(jump)
+	} else if profile.ProxyJumpID != "" {
+		route += "\x00unresolved\x00" + profile.ProxyJumpID
+	}
+	digest := sha256.Sum256([]byte(route))
+	return hex.EncodeToString(digest[:])
+}
+
+// ValidateProfileProxyJump enforces the single hop supported by Connect.
+// Check both the proposed jump and profiles already using this host.
+func ValidateProfileProxyJump(profile types.Profile, profiles []types.Profile) error {
+	jumpID := strings.TrimSpace(profile.ProxyJumpID)
+	if jumpID == "" {
+		return nil
+	}
+	if jumpID == profile.ID {
+		return errors.New("a profile cannot use itself as a jump host")
+	}
+	var jumpProfile *types.Profile
+	for i := range profiles {
+		existing := &profiles[i]
+		if existing.ID == jumpID {
+			jumpProfile = existing
+		}
+		if existing.ID != profile.ID && existing.ProxyJumpID == profile.ID {
+			return errors.New("a profile used as a jump host cannot use another jump host")
+		}
+	}
+	if jumpProfile == nil {
+		return errors.New("jump host profile not found")
+	}
+	if strings.TrimSpace(jumpProfile.ProxyJumpID) != "" {
+		return errors.New("nested proxy jumps are not supported")
+	}
+	return nil
+}
+
+// ResolveProfileEndpoints derives each target from the same profile snapshot,
+// including edits to a jump host whose profile ID stayed the same.
+func ResolveProfileEndpoints(profiles []types.Profile) {
+	byID := make(map[string]*types.Profile, len(profiles))
+	for i := range profiles {
+		byID[profiles[i].ID] = &profiles[i]
+	}
+	for i := range profiles {
+		p := &profiles[i]
+		p.EndpointID = savedEndpointID(p, byID[p.ProxyJumpID])
+	}
+}
+
+func savedEndpointID(profile, jump *types.Profile) string {
+	if profile.ProxyJumpID == "" || jump == nil || jump.ID == profile.ID || jump.ProxyJumpID != "" {
+		return EndpointID(*profile, types.Profile{})
+	}
+	return EndpointID(*profile, *jump)
+}
+
+// ResolveProfileEndpoint returns the entry in this snapshot, or nil if it was
+// removed. Checking a single command need only derive one route, even for a
+// large list of saved hosts.
+func ResolveProfileEndpoint(profiles []types.Profile, id string) *types.Profile {
+	find := func(id string) *types.Profile {
+		for i := range profiles {
+			if profiles[i].ID == id {
+				return &profiles[i]
+			}
+		}
+		return nil
+	}
+	p := find(id)
+	if p == nil {
+		return nil
+	}
+	var jump *types.Profile
+	if p.ProxyJumpID != "" {
+		jump = find(p.ProxyJumpID)
+	}
+	p.EndpointID = savedEndpointID(p, jump)
+	return p
+}
+
+// CommandTarget binds a preview to its physical session and to the saved
+// route and production flag the user saw when confirming it.
+type CommandTarget struct {
+	EndpointID        string `json:"endpointId"`
+	Generation        uint64 `json:"generation"`
+	ProfileEndpointID string `json:"profileEndpointId"`
+	Production        bool   `json:"production"`
+}
+
+func CurrentCommandTarget(session types.SessionInfo, profiles []types.Profile) CommandTarget {
+	target := CommandTarget{EndpointID: session.EndpointID, Generation: session.Generation}
+	color := session.Color
+	if p := ResolveProfileEndpoint(profiles, session.ProfileID); p != nil {
+		target.ProfileEndpointID = p.EndpointID
+		if p.EndpointID == session.EndpointID {
+			color = p.Color
+		}
+	}
+	target.Production = strings.EqualFold(color, "red")
+	return target
+}
+
+// Keep the last known classification of a live route when its profile is
+// subsequently deleted or repointed. Credentials and addresses stay fixed.
+func (m *Manager) UpdateSessionColor(profile types.Profile) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	for _, session := range m.sessions {
+		session.mu.Lock()
+		if session.info.ProfileID == profile.ID && session.info.EndpointID == profile.EndpointID {
+			session.info.Color = profile.Color
+		}
+		session.mu.Unlock()
+	}
+}
+
 const (
 	maxRuntimeRecords = 512
 	runtimeRecordTTL  = 24 * time.Hour
@@ -132,9 +269,13 @@ func (m *Manager) finishRuntimeConnect(runtimeID string, call *connectCall, info
 }
 
 func (m *Manager) pruneRuntimeRecordsLocked(now time.Time, keepRuntimeID string) {
+	retire := func(id string) {
+		m.retiredGeneration = max(m.retiredGeneration, m.runtimes[id].generation)
+		delete(m.runtimes, id)
+	}
 	for runtimeID, record := range m.runtimes {
 		if runtimeID != keepRuntimeID && record.currentSession == "" && now.Sub(record.updatedAt) >= runtimeRecordTTL {
-			delete(m.runtimes, runtimeID)
+			retire(runtimeID)
 		}
 	}
 	if len(m.runtimes) < maxRuntimeRecords {
@@ -155,7 +296,7 @@ func (m *Manager) pruneRuntimeRecordsLocked(now time.Time, keepRuntimeID string)
 		if len(m.runtimes) < maxRuntimeRecords {
 			break
 		}
-		delete(m.runtimes, item.id)
+		retire(item.id)
 	}
 }
 
@@ -211,7 +352,7 @@ func (m *Manager) reserveRuntimeLocked(runtimeID, sessionID string) uint64 {
 	m.pruneRuntimeRecordsLocked(time.Now(), runtimeID)
 	record := m.runtimes[runtimeID]
 	if record == nil {
-		record = &runtimeRecord{}
+		record = &runtimeRecord{generation: m.retiredGeneration}
 		m.runtimes[runtimeID] = record
 	}
 	record.generation++

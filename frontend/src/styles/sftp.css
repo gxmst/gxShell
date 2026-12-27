@@ -603,7 +603,26 @@
 @container (max-width: 380px) {
   .sftp-col-perms,
   .sftp-file-perms { display: none; }
-  .sftp-file-head { grid-template-columns: minmax(0, 1fr) 48px 64px; }
+  /* Two-line entries use a sort control instead of column headings. */
+  .sftp-file-head {
+    display: flex;
+    gap: 3px;
+    font-size: 10px;
+    text-transform: none;
+  }
+  .sftp-file-head button {
+    flex: 1;
+    min-height: 22px;
+    justify-content: center;
+    border: 1px solid transparent;
+    border-radius: 6px;
+  }
+  .sftp-file-head button:hover { background: var(--panel-raised); }
+  .sftp-file-head button[aria-pressed="true"] {
+    color: var(--text);
+    border-color: var(--border);
+    background: var(--panel-raised);
+  }
   .sftp-col-actions { display: none; }
   .sftp-file-row {
     grid-template-columns: minmax(0, 1fr) auto 44px;
@@ -1047,6 +1066,32 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+
+.sftp-extract-dialog { overflow-wrap: anywhere; }
+.sftp-extract-dialog .dialog-footer { flex-wrap: wrap; }
+.sftp-extract-dialog .profile-modal-error { white-space: pre-wrap; user-select: text; }
+.sftp-extract-switch { margin-right: auto; }
+.sftp-merge-conflicts {
+  max-height: min(42vh, 360px);
+  margin: 6px 0 0;
+  padding: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--panel-soft);
+  font-size: var(--text-sm);
+}
+.sftp-merge-conflicts li {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 8em;
+  align-items: center;
+  gap: 5px 12px;
+  padding: 7px 9px;
+}
+.sftp-merge-conflicts li + li { border-top: 1px solid var(--border); }
+.sftp-merge-conflicts bdi { font-family: var(--font-mono); white-space: pre-wrap; user-select: text; }
+.sftp-merge-conflicts input, .sftp-merge-conflicts .profile-modal-error { grid-column: 1 / -1; margin: 0; }
 
 /* A drag-and-drop upload target used to live here. It was removed because the
    HTML5 drop path only yields File objects, not the local paths that

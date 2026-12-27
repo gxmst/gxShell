@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"gxShell/backend/config"
+	sshmanager "gxShell/backend/ssh"
 	"gxShell/backend/types"
 )
 
@@ -19,10 +20,8 @@ func (a *App) getProfileForConnect(id string) (types.Profile, error) {
 	if err != nil {
 		return types.Profile{}, err
 	}
-	for _, profile := range profiles {
-		if profile.ID == id {
-			return profile, nil
-		}
+	if profile := sshmanager.ResolveProfileEndpoint(profiles, id); profile != nil {
+		return *profile, nil
 	}
 	return types.Profile{}, errors.New("profile not found")
 }
@@ -71,29 +70,26 @@ func (a *App) loadProfileSecrets(profile *types.Profile) error {
 	return nil
 }
 
-// touchProfile updates the last connection timestamp for a profile.
-func (a *App) touchProfile(id string) {
+// Only attribute a completed handshake to the route that was dialed. An
+// editor can repoint the profile while SSH is waiting for authentication.
+func (a *App) touchProfile(id, endpointID string) bool {
 	a.profilesMu.Lock()
 	defer a.profilesMu.Unlock()
 	profiles, err := a.store.ListProfiles()
 	if err != nil {
-		return
+		return false
 	}
-	for i := range profiles {
-		if profiles[i].ID == id {
-			// Coalesce write churn: every CLI exec may connect, and rewriting
-			// profiles.json for a timestamp that moved by seconds is disk noise.
-			if time.Since(profiles[i].LastConnectedAt) < time.Minute {
-				return
-			}
-			// A connection updates activity, not the settings revision
-			// used to detect concurrent profile edits.
-			profiles[i].LastConnectedAt = time.Now()
-			_ = a.store.SaveProfiles(profiles)
-			a.refreshSystemTray()
-			return
-		}
+	profile := sshmanager.ResolveProfileEndpoint(profiles, id)
+	if profile == nil || profile.EndpointID != endpointID {
+		return false
 	}
+	// Coalesce activity writes without changing the settings revision.
+	if time.Since(profile.LastConnectedAt) >= time.Minute {
+		profile.LastConnectedAt = time.Now()
+		_ = a.store.SaveProfiles(profiles)
+		a.refreshSystemTray()
+	}
+	return true
 }
 
 // normalizeProfile sets default values for a profile.
@@ -118,6 +114,7 @@ func normalizeProfile(profile *types.Profile) {
 	if profile.Tags == nil {
 		profile.Tags = []string{}
 	}
+	profile.ProxyJumpID = strings.TrimSpace(profile.ProxyJumpID)
 	profile.CliAlias = strings.TrimSpace(profile.CliAlias)
 	if strings.TrimSpace(profile.CliMode) == "raw-cli" {
 		profile.CliMode = "raw-cli"
@@ -162,37 +159,6 @@ func validateProfileCliSettings(profile types.Profile, profiles []types.Profile)
 		if strings.EqualFold(strings.TrimSpace(existing.CliAlias), alias) {
 			return fmt.Errorf("CLI alias %q is already used", alias)
 		}
-	}
-	return nil
-}
-
-// validateProfileProxyJump keeps the stored graph within the one-hop contract
-// implemented by Connect. A profile may either use a jump host or serve as one,
-// but not both; accepting a longer chain here would save successfully and then
-// fail only when the user tried to connect.
-func validateProfileProxyJump(profile types.Profile, profiles []types.Profile) error {
-	jumpID := strings.TrimSpace(profile.ProxyJumpID)
-	if jumpID == "" {
-		return nil
-	}
-	if jumpID == profile.ID {
-		return errors.New("a profile cannot use itself as a jump host")
-	}
-	var jumpProfile *types.Profile
-	for i := range profiles {
-		existing := &profiles[i]
-		if existing.ID == jumpID {
-			jumpProfile = existing
-		}
-		if existing.ID != profile.ID && existing.ProxyJumpID == profile.ID {
-			return errors.New("a profile used as a jump host cannot use another jump host")
-		}
-	}
-	if jumpProfile == nil {
-		return errors.New("jump host profile not found")
-	}
-	if strings.TrimSpace(jumpProfile.ProxyJumpID) != "" {
-		return errors.New("nested proxy jumps are not supported")
 	}
 	return nil
 }
@@ -259,6 +225,7 @@ func sanitizeProfiles(profiles []types.Profile) []types.Profile {
 	for i, profile := range profiles {
 		out[i] = sanitizeProfile(profile)
 	}
+	sshmanager.ResolveProfileEndpoints(out)
 	return out
 }
 

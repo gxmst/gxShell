@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { emptyProfile } from "../../constants";
 import { types } from "../../../wailsjs/go/models";
@@ -6,16 +6,18 @@ import type { Tab } from "../../types";
 import { TerminalArea } from "./TerminalArea";
 import { useTerminalBroadcast } from "../../hooks/useTerminalBroadcast";
 import { TerminalStatusBar } from "./TerminalStatusBar";
+import { AutomationResults, formatAutomationTerminalEvent } from "../../utils/automation";
 
 // The terminal chrome (state banners, split-divider labels, status strip) used
 // to pick its wording with an inline `lang === "zh-CN"` ternary, so it stayed
 // Chinese no matter which language the rest of the app was using. These cases
 // pin the localized text; the English side is covered by the split-drag suite.
 
-const appMocks = vi.hoisted(() => ({ getLatestMetrics: vi.fn(), send: vi.fn(async () => undefined) }));
+const appMocks = vi.hoisted(() => ({ getLatestMetrics: vi.fn(), send: vi.fn(async () => undefined), setEncoding: vi.fn() }));
 
 vi.mock("../../../wailsjs/go/app/App", () => ({
   GetLatestMetrics: appMocks.getLatestMetrics,
+  SetTerminalEncoding: appMocks.setEncoding,
   SendCommandToTerminal: appMocks.send,
 }));
 
@@ -135,6 +137,32 @@ describe("TerminalStatusBar locale", () => {
     expect(screen.getByText("1 session")).toBeInTheDocument();
   });
 
+  it("changes the focused PTY encoding and reserves host actions for a connected SSH host", async () => {
+    const host = { id: "host", profileId: "p1", title: "web", state: "connected", encoding: "gbk" };
+    const child = { ...host, id: "exec-1", title: "container", encoding: "utf-8" };
+    const onNotify = vi.fn();
+    const bar = (tab: Tab) => (
+      <TerminalStatusBar tabId={tab.id} tab={tab} sessionCount={2} language="en" onNotify={onNotify}
+        getCurrentDirectory={() => ({ path: "/opt/example" })} onOpenCurrentDirectory={vi.fn()} />
+    );
+    const { rerender } = render(bar(host));
+    expect(screen.getByRole("combobox")).toHaveValue("gbk");
+    expect(screen.getByTitle("/opt/example")).toBeEnabled();
+    rerender(bar(child));
+    expect(screen.getByTitle("/opt/example")).toBeDisabled();
+    expect(appMocks.getLatestMetrics.mock.calls).toEqual([["host"]]);
+    const select = screen.getByRole("combobox");
+    expect(select).toHaveValue("utf-8");
+    appMocks.setEncoding.mockRejectedValueOnce(new Error("session closed"));
+    fireEvent.change(select, { target: { value: "gb18030" } });
+    expect(appMocks.setEncoding).toHaveBeenCalledWith("exec-1", "gb18030");
+    await waitFor(() => expect(onNotify).toHaveBeenCalledWith("Error: session closed", "error"));
+    expect(select).toHaveValue("utf-8");
+    rerender(bar({ ...host, state: "disconnected" }));
+    expect(screen.queryByRole("combobox")).toBeNull();
+    expect(screen.getByText("GBK / CP936")).toBeInTheDocument();
+  });
+
   it("calls a local terminal ready and names it in the interface language", () => {
     render(
       <TerminalStatusBar
@@ -147,6 +175,7 @@ describe("TerminalStatusBar locale", () => {
 
     expect(screen.getByText("就绪")).toBeInTheDocument();
     expect(screen.getByText("本地终端")).toBeInTheDocument();
+    expect(screen.queryByRole("combobox")).toBeNull();
   });
 });
 
@@ -293,6 +322,51 @@ describe("TerminalArea Quick Snippet Bar and Broadcast Input Bar", () => {
 
     fireEvent.keyDown(broadcastInput, { key: "ArrowUp" });
     expect((broadcastInput as HTMLInputElement).value).toBe("uptime");
+  });
+
+  it.each([true, false])("keeps the failure visible for two commands on one host, failure first = %s", (failureFirst) => {
+    const props = baseProps([{ id: "s1", profileId: "p1", title: "web", state: "connected" }], "s1");
+    const results = new AutomationResults();
+    const event = { sessionId: "s1", source: "ai", tool: "execute_command" } as const;
+    const batch = { ...event, batchId: "run", batchSize: 2 };
+    results.accept({ ...batch, activityId: "a", phase: "started", command: "df -h" });
+    results.accept({ ...batch, activityId: "b", phase: "started", command: "uptime" });
+    const failed = { ...event, activityId: "a", phase: "failed", exitCode: 1 } as const;
+    const completed = { ...event, activityId: "b", phase: "completed" } as const;
+    const first = results.accept(failureFirst ? failed : completed, "web");
+    expect(first.summary).toMatchObject({ status: "partial", pending: 1 });
+    const last = results.accept(failureFirst ? completed : failed, "web");
+    expect(last.summary).toMatchObject({ status: "partial", pending: 0, command: "df -h" });
+    render(<TerminalArea {...props} language="zh-CN" executionSummary={last.summary} />);
+    expect(screen.getByText("共 2 项，成功 1，失败 1")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /web · uptime/ }));
+    expect(screen.getByTitle("uptime")).toBeInTheDocument();
+    fireEvent.click(screen.getByTitle("web · df -h · exit 1"));
+    expect(screen.getByTitle("df -h")).toBeInTheDocument();
+    expect(props.onActive).toHaveBeenLastCalledWith("s1");
+  });
+
+  it("separates interleaved batches, standalone CLI calls and open-ended inspections", () => {
+    const results = new AutomationResults();
+    const props = baseProps([], "");
+    const batch = { sessionId: "s1", source: "ai", tool: "execute_command", batchId: "run", batchSize: 3 } as const;
+    const cancelled = { ...batch, activityId: "a", command: "date", phase: "cancelled" } as const;
+    expect(formatAutomationTerminalEvent(cancelled)).toContain("cancelled");
+    results.accept(cancelled);
+    const check = { sessionId: "s1", source: "ai", tool: "host_inspection", batchId: "inspection" } as const;
+    results.accept({ ...check, activityId: "check1", command: "free", phase: "failed" });
+    results.accept({ ...batch, activityId: "b", command: "uname", phase: "unverified" });
+    results.accept(cancelled);
+    const run = results.accept({ ...batch, activityId: "c", command: "uptime", phase: "completed" });
+    expect(run.summary?.targets.map(target => target.activityId)).toEqual(["a", "b", "c"]);
+    const { rerender } = render(<TerminalArea {...props} language="zh-CN" executionSummary={run.summary} />);
+    expect(screen.getByText("共 3 项，成功 1，失败 0，未验证 1，已取消 1")).toBeInTheDocument();
+    const inspection = results.accept({ ...check, sessionId: "s2", activityId: "check2", command: "free", phase: "completed" });
+    rerender(<TerminalArea {...props} language="zh-CN" executionSummary={inspection.summary} />);
+    expect(screen.getByText("巡检命令已完成 2 项，成功 1，失败 1")).toBeInTheDocument();
+    const single = results.accept({ sessionId: "s1", source: "cli", activityId: "cli", phase: "completed" });
+    rerender(<TerminalArea {...props} language="zh-CN" executionSummary={single.summary} />);
+    expect(screen.getByText("此项成功")).toBeInTheDocument();
   });
 
   it("renders animated execution summary banner with honest partial status and clickable host pills", () => {

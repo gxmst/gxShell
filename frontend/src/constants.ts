@@ -34,6 +34,14 @@ export const fontPresets = [
   "Courier New, monospace",
 ];
 
+export const terminalEncodings: Record<string, string> = {
+  "utf-8": "UTF-8",
+  gbk: "GBK / CP936",
+  gb18030: "GB18030",
+  big5: "Big5 / CP950",
+  "windows-1252": "Windows-1252",
+};
+
 // Theme names double as the persisted settings value and the data-theme
 // attribute, so only the display label is localized — the keys stay English.
 const themeLabelKeys: Record<string, LangKey> = {

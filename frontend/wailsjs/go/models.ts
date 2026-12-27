@@ -1,4 +1,10 @@
 export namespace sshmanager {
+	export type CommandTarget = {
+	    endpointId: string;
+	    generation: number;
+	    profileEndpointId: string;
+	    production: boolean;
+	};
 	
 	export class KnownHostEntry {
 	    hosts: string;
@@ -989,6 +995,18 @@ export namespace types {
 	    }
 	}
 
+	export type RunbookSource = { rootId?: string; relPath: string; revision: string };
+	export type RunbookAudit = RunbookSource & {
+	    startLine: number;
+	    endLine: number;
+	    mode: "exec" | "terminal";
+	    inspectionId?: string;
+	    exitCode?: number;
+	    review?: "verified" | "needs_attention";
+	    reviewedAt?: string;
+	    note?: string;
+	};
+
 	export class ChangeAuditEntry {
 	    id: string;
 	    timestamp: string;
@@ -1002,6 +1020,7 @@ export namespace types {
 	    durationMs?: number;
 	    detail?: string;
 	    backupPath?: string;
+	    runbook?: RunbookAudit;
 
 	    static createFrom(source: any = {}) {
 	        return new ChangeAuditEntry(source);
@@ -1021,6 +1040,7 @@ export namespace types {
 	        this.durationMs = source["durationMs"];
 	        this.detail = source["detail"];
 	        this.backupPath = source["backupPath"];
+	        this.runbook = source["runbook"];
 	    }
 	}
 
@@ -1086,6 +1106,7 @@ export namespace types {
 	}
 
 	export class Profile {
+	    endpointId?: string;
 	    id: string;
 	    name: string;
 	    group: string;
@@ -1134,6 +1155,7 @@ export namespace types {
 	        this.id = source["id"];
 	        this.name = source["name"];
 	        this.group = source["group"];
+	        this.endpointId = source["endpointId"];
 	        this.host = source["host"];
 	        this.port = source["port"];
 	        this.username = source["username"];
@@ -1342,6 +1364,13 @@ export namespace types {
 	    instanceId?: string;
 	    runtimeId?: string;
 	    generation?: number;
+	    endpointId?: string;
+	    host?: string;
+	    port?: number;
+	    username?: string;
+	    color?: string;
+	    encoding?: string;
+	    attachedKind?: string;
 	    name: string;
 	    state: string;
 	    error?: string;
@@ -1361,6 +1390,13 @@ export namespace types {
 	        this.instanceId = source["instanceId"];
 	        this.runtimeId = source["runtimeId"];
 	        this.generation = source["generation"];
+	        this.endpointId = source["endpointId"];
+	        this.host = source["host"];
+	        this.port = source["port"];
+	        this.username = source["username"];
+	        this.color = source["color"];
+	        this.encoding = source["encoding"];
+	        this.attachedKind = source["attachedKind"];
 	        this.name = source["name"];
 	        this.state = source["state"];
 	        this.error = source["error"];

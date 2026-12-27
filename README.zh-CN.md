@@ -21,22 +21,22 @@ gxShell 是一个基于 Go、Wails 和 WebView2 构建的 Windows SSH 工作台�
 
 ## 下载
 
-当前源码版本：**1.8.6**。最近的可下载版本为 **1.8.4** — [版本说明](CHANGELOG.md#184---2026-11-27)。
+**[下载 Windows x64 版](https://github.com/gxmst/gxShell/releases/latest)** · [1.9.0 更新内容](CHANGELOG.md#190---2026-12-27)
 
-前往 [Windows x64 最新版](https://github.com/gxmst/gxShell/releases/latest)。
-推荐下载 zip；桌面应用位于压缩包根目录，可选 CLI、中英文使用说明和 Agent 安全
-规范统一放在 `CLI/` 子目录，另附许可证和构建清单。CLI / MCP 服务默认关闭，必须在设置
-中明确开启。
-
-运行要求：Windows 10/11 x64，以及 Microsoft WebView2 Runtime。未签名版本
-首次启动可能显示 SmartScreen 提示；只有在校验和与 Release 页面一致时，才应点
-“更多信息 → 仍要运行”。
-
-校验时，用下面的命令与同一个 Release 里的 `SHA256SUMS.txt` 比对：
+运行需要 Windows 10/11 x64 和 Microsoft WebView2 Runtime。请从同一发布页下载 Windows
+压缩包和 `SHA256SUMS.txt`。以 1.9.0 为例，在下载目录运行以下命令，将结果与校验文件比对。
 
 ```powershell
-Get-FileHash .\gxShell-v<版本>-windows-amd64.zip -Algorithm SHA256
+Get-FileHash .\gxShell-v1.9.0-windows-amd64.zip -Algorithm SHA256
 ```
+
+校验一致后解压，双击根目录的 `gxShell.exe` 启动。程序尚未签名，首次运行时 Windows
+可能显示 SmartScreen 提示。可选 CLI 和使用说明位于 `CLI/`，便携 Skill 位于 `skills/gxshell/`。
+
+**1.9.0** 支持按服务器筛选标签、单独切换一个 SSH 终端的编码，以及逐步审阅并执行
+Markdown 运维手册。双栏 SFTP 可比对文件内容、重试失败项，并在解压合并前预览冲突。
+
+[Android 伴侣](mobile/README.md) 单独构建，可从 [Android Actions](https://github.com/gxmst/gxShell/actions/workflows/android.yml) 下载调试版 APK。
 
 ## 接入 AI 客户端
 
@@ -57,10 +57,8 @@ MCP 在 AI 客户端的全局或项目设置中注册一次即可，同一范围
 能够执行本机命令的客户端仍可使用 [CLI 和 Agent 规范](docs/agent-guide.md)，
 两种入口共用审批和 SSH 会话。
 
-仓库提供可安装的 [gxshell Skill](skills/README.md)，适用于 Claude Code 和 Codex。
-可以直接告诉 Agent「请安装这里的 `skills/gxshell`」，或运行
-`scripts/install-skill.ps1 -Client claude` / `-Client codex`。Skill 携带所需参考文档，
-并会随后续发布包提供；gxShell 和 CLI 仍需另外安装。
+[gxshell Skill](skills/README.md) 包含 Agent 规范和 CLI 参考文档。在解压目录或仓库根目录
+运行 `.\scripts\install-skill.ps1 -Client claude` 或 `.\scripts\install-skill.ps1 -Client codex` 即可安装。
 
 ## 演示
 
@@ -90,6 +88,11 @@ CLI/MCP 结果和 AI 上下文中已识别的凭据会在送往模型前捕获�
 服务器分别运行独立的 Agent 实例，最多同时运行 3 台。流程、限制和评测方式见
 [AI 巡检说明](docs/ai-inspection.md)。
 
+在「设置 → 备份与更新 → 本地 Runbook 知识库」添加目录后，打开「工具 → 命令 → 运维手册」，
+或按 `Ctrl+K` 搜索「运维手册」。检索 Markdown 手册，选择具名步骤和 SSH 终端，核对原文后逐步审批。
+可选择独立收集退出码或发送到交互终端，并从「通知中心 → 变更审计」记录人工复查结论。
+[手册写法与执行范围](docs/features.md#named-runbook-steps)
+
 逐项审阅操作，只批准需要执行的内容。普通信任可按 1、4、8、24 小时授予，敏感和
 高风险操作仍需确认。另可经原生确认开启「完全信任 1 小时」，CLI/MCP 命令（包括
 凭据使用）不再弹执行审批，输出保护及已识别的主机自毁拦截仍生效。信任到期自动
@@ -101,7 +104,7 @@ CLI/MCP 结果和 AI 上下文中已识别的凭据会在送往模型前捕获�
 ### 在终端旁浏览文件与文档
 
 浏览远程目录、阅读 Markdown 运维说明、编辑部署配置，都可以在同一工作台完成。
-点击图片可查看大图。
+比对两份文档时默认包含未保存的草稿，也可右键单击文本标签，选择「对比已保存版本」。
 
 | SFTP 与终端 | 远程说明文档 |
 | --- | --- |
@@ -120,11 +123,11 @@ CLI/MCP 结果和 AI 上下文中已识别的凭据会在送往模型前捕获�
 - 本地 CLI 和 HTTP API，让脚本和 AI agent 借助本应用操作服务器：只能用 alias 指定目标、原生确认、限时信任，以及 `secret://` 引用（凭据不进入模型提示词和进程参数）。
 - [MCP 服务](docs/mcp.zh-CN.md)：同时支持 stdio 和 Streamable HTTP，供 Claude Code、Codex 等客户端接入，复用现有授权和 SSH 连接。
 - [应用代理](docs/proxy.zh-CN.md)：AI 和更新请求支持跟随系统、直连或手动 HTTP/HTTPS/SOCKS5，可单独开启 SSH 第一跳代理。
-- 内置 AI 助手，支持任意 OpenAI 兼容 API，流式回复、终端上下文，远程工具调用前必须确认。
+- 内置 AI 助手支持 OpenAI 兼容、Anthropic、Gemini 和 Ollama 四类协议，支持流式回复和终端上下文，远程工具调用前必须确认。
 - 多会话 SSH 终端，同一服务器可开多个独立终端，支持二／四分屏、命名工作区、重连和同步广播输入。可见标签均衡分配宽度，`+N` 可打开完整可搜索列表；固定标签保留独立区域，并支持按服务器分组、稳定终端编号和经过确认的批量关闭。
 - 按服务器保存终端外观、SSH 字符编码、TERM 类型及退格／删除键配置。
 - SFTP 浏览、流水线上传、下载、暂停／取消及带临时文件内容校验的断点续传，以及本地/远程文档工作流。
-- 通过 SSH 提供 Linux 监控、Docker、隧道、服务、防火墙、Cron 和网站工具。
+- 通过 SSH 提供 Linux 和 Windows 主机监控、Docker、隧道、服务、防火墙、Cron 和网站工具。
 - 本地／远程文档导航与编辑，支持 Markdown、JSON／JSONC／JSONL／NDJSON、源码和部署文件；支持 Mermaid 缩放、PDF 只读查看和大文本按需预览。
 - 加密配置备份，支持导入预览、冲突处理、可选凭据／私钥，以及导入失败回滚。
 - 终端录制为 asciinema `.cast` 文件，内置播放器；另可启用文本日志，并按保留期和总量自动清理。
@@ -174,7 +177,7 @@ CLI/MCP 结果和 AI 上下文中已识别的凭据会在送往模型前捕获�
 
 - 正式发布支持 Windows x64；Linux 和 macOS 桌面构建仅是实验性 CI 产物。
 - WebView2、托盘、系统凭据存储和文件关联在非支持版本上可能存在差异。
-- 主机监控按 Linux 风格远程主机设计，Docker 工具通过 SSH 工作而不是本地 Docker Socket。
+- 监控 Windows 主机需要能通过 SSH 调用 PowerShell。Docker 管理通过 SSH 调用远端的 Docker 命令行工具。
 - ProxyJump 支持一层跳板机；终端分屏最多同时显示四个终端。
 - 文本编辑支持最大 5 MiB 的 UTF-8 文件；PDF 为只读查看，最大 50 MiB。
 

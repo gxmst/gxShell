@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import clsx from "clsx";
 import {
   Archive,
@@ -8,9 +8,11 @@ import {
   ArrowUp,
   CheckSquare,
   CornerLeftUp,
+  FileCheck2,
   FolderPlus,
   GitCompareArrows,
   Home,
+  LoaderCircle,
   PackageOpen,
   RefreshCw,
   Search,
@@ -19,18 +21,20 @@ import {
 } from "lucide-react";
 import { types } from "../../../wailsjs/go/models";
 import {
+  CompareSftpTextFiles,
   CreateRemoteDir,
   DeleteRemoteFile,
-  ExtractRemoteArchive,
   ListLocalDir,
   ListRemoteDir,
   LocalHomeDir,
+  type SftpTextDigests,
 } from "../../../wailsjs/go/app/App";
 import type { Tab, Toast } from "../../types";
 import { formatFileSize } from "../../utils/format";
 import { computeSftpDiff } from "../../utils/sftpDiff";
 import { t } from "../../i18n";
 import { CompressRemoteDialog } from "../modals/CompressRemoteDialog";
+import { ExtractRemoteDialog } from "../SftpPanel/ExtractRemoteDialog";
 import { ConfirmDialog } from "../modals/ConfirmDialog";
 import { TextInputDialog } from "../modals/TextInputDialog";
 import { DialogHeader, ModalShell } from "../modals/ModalShell";
@@ -80,6 +84,8 @@ function conflictBody(
 }
 
 const DRAG_MIME = "application/x-gxshell-sftp";
+// Limit the number of simultaneous local and remote document reads.
+const VERIFY_BATCH_SIZE = 3;
 
 export function SftpDualPanel({
   active,
@@ -97,44 +103,82 @@ export function SftpDualPanel({
   const listRemote = useCallback((dir: string) => ListRemoteDir(activeSessionId, dir), [activeSessionId]);
   const local = useDirectoryPane("local", LocalHomeDir, ListLocalDir, onNotify);
   const remote = useDirectoryPane(activeSessionId, "/", listRemote, onNotify);
-  const { run, conflict, resolveConflict, canTransfer, batch, togglePause, stopPending,
-    retryFailures, dismissBatch, canRetryFailures } = useTransferQueue(activeSessionId, local, remote, lang, onNotify);
+  const [contentChecks, setContentChecks] = useState<ReadonlyMap<string, SftpTextDigests>>(new Map());
+  const [checkingContents, setCheckingContents] = useState(false);
+  const { run, conflict, resolveConflict, canTransfer: queueReady, batch, togglePause, stopPending,
+    retryFailures, dismissBatch, canRetryFailures } = useTransferQueue(activeSessionId, local, remote, lang, onNotify, contentChecks);
+  const canTransfer = queueReady && !checkingContents;
   const selectedLocalFiles = local.selectedEntries.filter(file => !file.isDir);
   const selectedRemoteFiles = remote.selectedEntries.filter(file => !file.isDir);
   const [newDirOpen, setNewDirOpen] = useState(false);
   const [compressOpen, setCompressOpen] = useState(false);
   const [extractTarget, setExtractTarget] = useState<types.RemoteFile | null>(null);
   const [diffEnabled, setDiffEnabled] = useState(false);
+  const verification = useRef(0);
   const [deleteTargets, setDeleteTargets] = useState<types.RemoteFile[] | null>(null);
   const [dragOrigin, setDragOrigin] = useState<"local" | "remote" | null>(null);
   const [dropTarget, setDropTarget] = useState<"local" | "remote" | null>(null);
   useEffect(() => {
     setNewDirOpen(false);
     setCompressOpen(false);
-    setExtractTarget(null);
     setDeleteTargets(null);
   }, [activeSessionId, remote.path, remote.ready]);
+  useEffect(() => {
+    verification.current++;
+    setContentChecks(new Map());
+    setCheckingContents(false);
+  }, [activeSessionId, local.path, remote.path, local.files, remote.files, diffEnabled]);
+  // A refresh after a partial merge must keep the failure details visible.
+  useEffect(() => { setExtractTarget(null); }, [activeSessionId, remote.path]);
 
-  const diffResult = useMemo(
-    () => (diffEnabled && local.ready && remote.ready ? computeSftpDiff(local.files, remote.files) : null),
-    [diffEnabled, local.ready, local.files, remote.ready, remote.files],
-  );
+  const diffResult = useMemo(() => {
+    if (!diffEnabled || !local.ready || !remote.ready) return null;
+    const matches = new Map<string, boolean>();
+    for (const [name, digest] of contentChecks) matches.set(name, digest.local === digest.remote);
+    return computeSftpDiff(local.files, remote.files, matches);
+  }, [diffEnabled, local.ready, local.files, remote.ready, remote.files, contentChecks]);
+  const localChanges = useMemo(() => diffResult
+    ? local.visible.filter(file => diffResult.changedLocalNames.has(file.name)).map(file => file.path) : [],
+  [diffResult, local.visible]);
+  const remoteChanges = useMemo(() => diffResult
+    ? remote.visible.filter(file => diffResult.changedRemoteNames.has(file.name)).map(file => file.path) : [],
+  [diffResult, remote.visible]);
+
+  const checkDirectoryContents = async () => {
+    if (checkingContents || !diffResult?.hasSameSizeFiles) return;
+    const remoteByName = new Map(remote.files.map(file => [file.name, file]));
+    const candidates = local.files.filter(file => {
+      const counterpart = remoteByName.get(file.name);
+      return !file.isDir && !!counterpart && !counterpart.isDir && file.size === counterpart.size;
+    });
+    const revision = ++verification.current;
+    const current = () => revision === verification.current && local.isCurrent() && remote.isCurrent();
+    const checked = new Map<string, SftpTextDigests>();
+    setCheckingContents(true);
+    try {
+      for (let start = 0; start < candidates.length; start += VERIFY_BATCH_SIZE) {
+        const batch = candidates.slice(start, start + VERIFY_BATCH_SIZE);
+        const results = await Promise.allSettled(batch.map(file =>
+          CompareSftpTextFiles(activeSessionId, local.path, remote.path, file.name, file.size)));
+        if (!current()) return;
+        results.forEach((result, index) => {
+          if (result.status === "fulfilled") checked.set(batch[index].name, result.value);
+        });
+      }
+      // A failed recheck must not keep a previous match for the same name.
+      setContentChecks(checked);
+      const unavailable = candidates.length - checked.size;
+      onNotify(t(lang, "sftpVerifyResult", { checked: String(checked.size), unavailable: String(unavailable) }), unavailable ? "warning" : "info");
+    } catch (error) {
+      if (current()) onNotify(String(error), "error");
+    } finally {
+      if (revision === verification.current) setCheckingContents(false);
+    }
+  };
   const isExtractable = (name: string) => /\.(tar\.gz|tgz|tar\.bz2|tbz2|tar\.xz|txz|tar|zip)$/i.test(name);
   const selectedArchive = remote.selectedEntries.length === 1 && !remote.selectedEntries[0].isDir && isExtractable(remote.selectedEntries[0].name)
     ? remote.selectedEntries[0]
     : null;
-
-  const handleExtractRemote = async (target: types.RemoteFile) => {
-    if (!active || !remote.ready) return;
-    setExtractTarget(null);
-    try {
-      await ExtractRemoteArchive(active.id, target.path, remote.path);
-      onNotify(t(lang, "sftpExtracted", { name: target.name }), "success");
-      remote.refresh();
-    } catch (err) {
-      onNotify(String(err), "error");
-    }
-  };
 
   const handleCreateRemoteDir = async (name: string) => {
     if (!active || !remote.ready) return;
@@ -239,11 +283,11 @@ export function SftpDualPanel({
               {selectedLocalFiles.length > 0 && (
                 <span className="sftp-dual-pane-badge">{t(lang, "sftpSelectedCount", { count: String(selectedLocalFiles.length) })}</span>
               )}
-              {diffResult && diffResult.changedLocalNames.size > 0 && (
+              {localChanges.length > 0 && (
                 <button
                   type="button"
                   className="sftp-diff-select-btn"
-                  onClick={() => local.selectPaths(local.visible.filter((f) => !f.isDir && diffResult.changedLocalNames.has(f.name)).map((f) => f.path))}
+                  onClick={() => local.selectPaths(localChanges)}
                   title={t(lang, "sftpSelectChanged")}
                 >
                   {t(lang, "sftpSelectChanged")}
@@ -337,13 +381,19 @@ export function SftpDualPanel({
         <button
           type="button"
           className={clsx("sftp-dual-transfer-btn", diffEnabled && "sftp-dual-diff-active")}
-          onClick={() => setDiffEnabled((prev) => !prev)}
+          onClick={() => setDiffEnabled(!diffEnabled)}
           title={t(lang, "sftpCompareDirs")}
           aria-label={t(lang, "sftpCompareDirs")}
           aria-pressed={diffEnabled}
         >
           <GitCompareArrows size={12} />
         </button>
+        {diffEnabled && <button type="button" className="sftp-dual-transfer-btn"
+          onClick={() => void checkDirectoryContents()} disabled={!canTransfer || !diffResult?.hasSameSizeFiles}
+          aria-busy={checkingContents}
+          title={t(lang, "sftpVerifyContents")} aria-label={t(lang, "sftpVerifyContents")}>
+          {checkingContents ? <LoaderCircle className="sftp-spin" size={14} /> : <FileCheck2 size={14} />}
+        </button>}
         <button
           type="button"
           className="sftp-dual-transfer-btn"
@@ -384,11 +434,11 @@ export function SftpDualPanel({
               {remote.selectedEntries.length > 0 && (
                 <span className="sftp-dual-pane-badge">{t(lang, "sftpSelectedCount", { count: String(remote.selectedEntries.length) })}</span>
               )}
-              {diffResult && diffResult.changedRemoteNames.size > 0 && (
+              {remoteChanges.length > 0 && (
                 <button
                   type="button"
                   className="sftp-diff-select-btn"
-                  onClick={() => remote.selectPaths(remote.visible.filter((f) => !f.isDir && diffResult.changedRemoteNames.has(f.name)).map((f) => f.path))}
+                  onClick={() => remote.selectPaths(remoteChanges)}
                   title={t(lang, "sftpSelectChanged")}
                 >
                   {t(lang, "sftpSelectChanged")}
@@ -552,14 +602,15 @@ export function SftpDualPanel({
         />
       )}
 
-      {extractTarget && (
-        <ConfirmDialog
+      {extractTarget && remote.path && (
+        <ExtractRemoteDialog
+          key={JSON.stringify([activeSessionId, remote.path, extractTarget.path])}
           locale={lang}
-          title={t(lang, "sftpExtractAction")}
-          body={t(lang, "sftpExtractConfirm", { name: extractTarget.name, dir: remote.path })}
-          confirmText={t(lang, "sftpExtractAction")}
+          sessionId={activeSessionId}
+          archive={extractTarget}
           onClose={() => setExtractTarget(null)}
-          onConfirm={() => void handleExtractRemote(extractTarget)}
+          onNotify={onNotify}
+          onRefresh={remote.refresh}
         />
       )}
 

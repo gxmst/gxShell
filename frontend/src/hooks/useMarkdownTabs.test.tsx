@@ -8,12 +8,14 @@ const appMocks = vi.hoisted(() => ({
   listLocal: vi.fn(),
   listRemote: vi.fn(),
   restoreLocal: vi.fn(),
+  openRemote: vi.fn(),
 }));
 
 vi.mock('../../wailsjs/go/app/App', () => ({
   ListRemoteTextFilesInDir: appMocks.listRemote,
   ListTextFilesInDir: appMocks.listLocal,
   OpenRecentTextFile: vi.fn(),
+  OpenRemoteDocumentWindow: appMocks.openRemote,
   RestoreTextFiles: appMocks.restoreLocal,
   SelectTextFile: vi.fn(),
 }));
@@ -31,7 +33,7 @@ function useHarness() {
     setDrawer: vi.fn<(drawer: Drawer) => void>(),
     notify: vi.fn(),
   });
-  return { activeTab, documents, tabs };
+  return { activeTab, documents, tabs, setTabs };
 }
 
 describe('useMarkdownTabs sibling loading', () => {
@@ -52,6 +54,26 @@ describe('useMarkdownTabs sibling loading', () => {
   afterEach(() => {
     Object.defineProperty(navigator, 'platform', { configurable: true, value: originalPlatform });
     vi.unstubAllGlobals();
+  });
+
+  it('reopens the exact remote session first and only follows the same endpoint and instance', async () => {
+    const { result } = renderHook(() => useHarness());
+    const original = { id: 'on-a', profileId: 'db', title: 'db', state: 'connected', endpointId: 'a', runtimeId: 'profile:db', host: 'a.test', username: 'ops' };
+    const other = { ...original, id: 'on-b', endpointId: 'b', host: 'b.test' };
+    const anotherInstance = { ...original, id: 'another', runtimeId: 'profile:db:terminal:other' };
+    act(() => result.current.setTabs([other, anotherInstance, original]));
+    act(() => result.current.documents.rememberRemote('on-a', '/same.txt'));
+    const recent = result.current.documents.recentMarkdown[0];
+    expect(recent.host).toBe('ops@a.test');
+    await result.current.documents.handleOpenRecentMarkdown(recent);
+    expect(appMocks.openRemote).toHaveBeenCalledWith('on-a', '/same.txt');
+    act(() => result.current.setTabs([other, anotherInstance]));
+    await result.current.documents.handleOpenRecentMarkdown(recent);
+    await result.current.documents.handleOpenRecentMarkdown({ ...recent, endpointId: undefined });
+    expect(appMocks.openRemote).toHaveBeenCalledTimes(1);
+    act(() => result.current.setTabs([other, { ...original, id: 'on-a-again' }]));
+    await result.current.documents.handleOpenRecentMarkdown(recent);
+    expect(appMocks.openRemote).toHaveBeenLastCalledWith('on-a-again', '/same.txt');
   });
 
   it('lists a local directory once when opening a new document', async () => {

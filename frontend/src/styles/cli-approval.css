@@ -225,6 +225,9 @@
 }
 
 .cli-panel-summary {
+  overflow-wrap: anywhere;
+  max-height: 25vh;
+  overflow-y: auto;
   margin: 0;
   padding: 10px 16px 0;
   color: var(--text);

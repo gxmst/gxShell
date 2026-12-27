@@ -11,6 +11,7 @@ const appMocks = vi.hoisted(() => ({
   connectQuick: vi.fn(),
   connectWithSecrets: vi.fn(),
   connectTerminal: vi.fn(),
+  connectTerminalAt: vi.fn(),
   reconnect: vi.fn(),
   disconnect: vi.fn(),
   stopMonitor: vi.fn(),
@@ -33,6 +34,7 @@ vi.mock("../../wailsjs/go/app/App", () => ({
   ConnectQuick: appMocks.connectQuick,
   ConnectWithSecrets: appMocks.connectWithSecrets,
   ConnectTerminal: appMocks.connectTerminal,
+  ConnectTerminalAt: appMocks.connectTerminalAt,
   ConnectLocal: vi.fn(),
   Disconnect: appMocks.disconnect,
   ListSessions: appMocks.listSessions,
@@ -79,6 +81,7 @@ describe("useSessions workspace restore", () => {
     appMocks.connectQuick.mockReset();
     appMocks.connectWithSecrets.mockReset();
     appMocks.connectTerminal.mockReset();
+    appMocks.connectTerminalAt.mockReset();
     appMocks.reconnect.mockReset();
     appMocks.disconnect.mockReset();
     appMocks.stopMonitor.mockReset();
@@ -93,6 +96,170 @@ describe("useSessions workspace restore", () => {
     vi.unstubAllGlobals();
   });
 
+  it("keeps the actual route across edits and blocks stale navigation, manual and scheduled reconnect", async () => {
+    const first = new types.Profile({ ...makeProfile("db"), endpointId: "a", autoReconnect: true });
+    const second = new types.Profile({ ...first, endpointId: "b", host: "other.test" });
+    const notify = vi.fn();
+    const select = vi.fn();
+    appMocks.connectTerminalAt.mockResolvedValue({ id: "on-a", profileId: "db", name: first.name, host: first.host, username: first.username,
+      port: first.port, endpointId: "a", runtimeId: "profile:db", generation: 1, state: "connected" });
+    const { result, rerender } = renderHook((profile: types.Profile) => useSessions({
+      profiles: [profile], notify, reload: vi.fn(), disposeTerminal: vi.fn(), onSelectExisting: select, restoreWorkspace: false,
+    }), { initialProps: first });
+    await act(async () => result.current.connectProfile(first));
+    expect(appMocks.connectTerminalAt).toHaveBeenCalledWith("db", "", "a", "", "", 120, 36);
+    const renamed = new types.Profile({ ...first, name: "renamed", color: "red" });
+    rerender(renamed);
+    await act(async () => result.current.connectProfile(renamed));
+    expect(select).toHaveBeenCalledWith("on-a");
+    rerender(second);
+    await act(async () => result.current.connectProfile(second));
+    await expect(result.current.connectWorkspaceProfile(second)).rejects.toThrow("target changed");
+    await expect(result.current.connectProfileWithSecrets(second, "", "")).rejects.toThrow("target changed");
+    await act(async () => result.current.reconnectTab(result.current.tabs[0]));
+    expect(select).toHaveBeenCalledTimes(1);
+    expect(appMocks.reconnect).not.toHaveBeenCalled();
+    expect(result.current.tabs[0]).toMatchObject({ state: "connected", endpointId: "a", host: first.host, connectedColor: "red" });
+    rerender(renamed);
+    vi.useFakeTimers();
+    act(() => appMocks.events.get("terminal:disconnected")?.({ id: "on-a", runtimeId: "profile:db", generation: 1 }));
+    expect(result.current.tabs[0].state).toBe("reconnecting");
+    rerender(second);
+    await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
+    expect(result.current.tabs[0].state).toBe("disconnected");
+    expect(appMocks.connectTerminalAt).toHaveBeenCalledTimes(1);
+    expect(appMocks.connect).not.toHaveBeenCalled();
+  });
+
+  it("cancels an outstanding secret request if the profile changed destination", async () => {
+    const first = new types.Profile({ ...makeProfile("db"), authType: "password", endpointId: "a" });
+    const notify = vi.fn();
+    const { result, rerender } = renderHook((profile: types.Profile) => useSessions({
+      profiles: [profile], notify, reload: vi.fn(), disposeTerminal: vi.fn(), restoreWorkspace: false,
+    }), { initialProps: first });
+    await act(async () => result.current.connectProfile(first));
+    const request = result.current.secretRequest!;
+    rerender(new types.Profile({ ...first, endpointId: "b" }));
+    await act(async () => result.current.submitSecret(request, "", ""));
+    expect(notify).toHaveBeenCalledWith(expect.stringContaining("target changed"), "error");
+    expect(appMocks.connectTerminalAt).not.toHaveBeenCalled();
+    expect(appMocks.connectWithSecrets).not.toHaveBeenCalled();
+  });
+
+  it.each(["queued", "confirming"])("skips a terminal detached while its workbench close is %s", async phase => {
+    let approve!: (value: boolean) => void;
+    const beforeCloseTab = vi.fn().mockResolvedValue(true)
+      .mockImplementationOnce(() => new Promise<boolean>(resolve => { approve = resolve; }));
+    appMocks.disconnect.mockResolvedValue(undefined);
+    const { result, rerender } = renderHook((floatingTabIds: string[]) => useSessions({
+      profiles: [], notify: vi.fn(), reload: vi.fn(), disposeTerminal: vi.fn(),
+      restoreWorkspace: false, beforeCloseTab, floatingTabIds,
+    }), { initialProps: [] as string[] });
+    act(() => {
+      result.current.setTabs([
+        { id: "doc", type: "markdown", profileId: "", title: "Notes", state: "connected" },
+        { id: "db", profileId: "db", title: "db", state: "connected" },
+        { id: "last", type: "markdown", profileId: "", title: "Last", state: "connected" },
+      ]);
+      result.current.setActiveTab("db");
+    });
+    let batch!: Promise<boolean>;
+    act(() => {
+      if (phase === "queued") void result.current.closeTab("doc");
+      batch = result.current.closeTabs(["db", "last"]);
+    });
+    rerender(["db"]);
+    await act(async () => {
+      approve(true);
+      expect(await batch).toBe(true);
+    });
+    expect(appMocks.disconnect).not.toHaveBeenCalled();
+    expect(appMocks.stopMonitor).not.toHaveBeenCalled();
+    expect(result.current.closedTabCount).toBe(0);
+    expect(result.current.tabs.map(tab => tab.id)).toEqual(phase === "queued" ? ["db"] : ["doc", "db"]);
+    expect(result.current.activeTab).toBe(phase === "queued" ? "" : "doc");
+  });
+
+  it("prefers the exact visible tab to an older detached instance with the same runtime", async () => {
+    appMocks.disconnect.mockResolvedValue(undefined);
+    const { result } = renderHook(() => useSessions({
+      profiles: [], notify: vi.fn(), reload: vi.fn(), disposeTerminal: vi.fn(),
+      restoreWorkspace: false, floatingTabIds: ["old"],
+    }));
+    const old = { id: "old", profileId: "db", title: "db", state: "disconnected", runtimeId: "profile:db", endpointId: "A" };
+    act(() => {
+      result.current.setTabs([old, { ...old, id: "live", endpointId: "B", state: "connected" }]);
+      result.current.setActiveTab("live");
+    });
+    await act(async () => { await result.current.closeTab(result.current.activeTab); });
+    expect(appMocks.disconnect.mock.calls).toEqual([["live"]]);
+    expect(result.current.tabs).toEqual([old]);
+    expect(result.current.activeTab).toBe("");
+  });
+
+  it("moves and closes only the current host's main-window tabs and falls back when none remain", async () => {
+    appMocks.disconnect.mockResolvedValue(undefined);
+    const { result } = renderHook(() => useSessions({
+      profiles: [], notify: vi.fn(), reload: vi.fn(), disposeTerminal: vi.fn(),
+      floatingTabIds: ["detached"], isTabInScope: tab => tab.profileId === "db",
+    }));
+    act(() => {
+      result.current.setTabs(["a", "web", "b", "detached", "pin", "c"].map(id => ({
+        id, profileId: id === "web" ? "web" : "db", title: id, state: "connected", pinned: id === "pin",
+      })));
+      result.current.setActiveTab("b");
+    });
+    act(() => {
+      result.current.reorderTabs("a", "c");
+      result.current.reorderTabs("b", "web");
+      result.current.reorderTabs("detached", "a");
+    });
+    expect(result.current.tabs.map(tab => tab.id)).toEqual(["b", "web", "c", "detached", "pin", "a"]);
+    await act(async () => { await result.current.closeTab("web"); });
+    await act(async () => { await result.current.closeTab("b"); });
+    expect(result.current.activeTab).toBe("c");
+    await act(async () => { await result.current.closeTabs(["c", "web", "detached", "a", "pin"]); });
+    expect(result.current.activeTab).toBe("pin");
+    await act(async () => { await result.current.closeTab("pin"); });
+    expect(result.current.activeTab).toBe("web");
+    expect(appMocks.disconnect.mock.calls).toEqual([["b"], ["c"], ["a"], ["pin"]]);
+  });
+
+  it("rechecks the host scope after confirmation without adding previously hidden batch targets", async () => {
+    let approve!: (value: boolean) => void;
+    const beforeCloseTab = vi.fn(() => new Promise<boolean>(resolve => { approve = resolve; }));
+    const { result, rerender } = renderHook((scope: string) => useSessions({
+      profiles: [], notify: vi.fn(), reload: vi.fn(), disposeTerminal: vi.fn(), beforeCloseTab,
+      isTabInScope: tab => tab.profileId === scope,
+    }), { initialProps: "db" });
+    act(() => result.current.setTabs(["db", "web"].map(id => ({ id, profileId: id, title: id, state: "connected" }))));
+    let batch!: Promise<boolean>;
+    act(() => { batch = result.current.closeTabs(["db", "web"]); });
+    rerender("web");
+    await act(async () => { approve(true); await batch; });
+    expect(beforeCloseTab).toHaveBeenCalledTimes(1);
+    expect(appMocks.disconnect).not.toHaveBeenCalled();
+    expect(result.current.tabs).toHaveLength(2);
+  });
+
+  it("does not transfer a pending close to a different destination on the same runtime", async () => {
+    let approve!: (value: boolean) => void;
+    const beforeCloseTab = () => new Promise<boolean>(resolve => { approve = resolve; });
+    const { result } = renderHook(() => useSessions({
+      profiles: [], notify: vi.fn(), reload: vi.fn(), disposeTerminal: vi.fn(),
+      restoreWorkspace: false, beforeCloseTab, floatingTabIds: [],
+    }));
+    const old = { id: "old", profileId: "db", title: "db", state: "connected", runtimeId: "profile:db", endpointId: "A" };
+    act(() => result.current.setTabs([old]));
+    let closing!: Promise<boolean>;
+    act(() => { closing = result.current.closeTab(old.id); });
+    act(() => result.current.setTabs([{ ...old, id: "new", endpointId: "B" }]));
+    await act(async () => { approve(true); await closing; });
+    expect(appMocks.disconnect).not.toHaveBeenCalled();
+    expect(result.current.activeTab).toBe("new");
+    expect(result.current.closedTabCount).toBe(0);
+  });
+
   it("reconnects an expired detached session and retains its instance, window and workbench focus", async () => {
     const profile = makeProfile("one");
     const notify = vi.fn();
@@ -101,7 +268,7 @@ describe("useSessions workspace restore", () => {
       const windows = useSessionWindows(notify);
       const sessions = useSessions({
         profiles: [profile], notify, reload: async () => undefined, disposeTerminal,
-        restoreWorkspace: false, onSessionReplaced: windows.onSessionReplaced,
+        restoreWorkspace: false, onSessionReplaced: windows.onSessionReplaced, floatingTabIds: windows.floatingTabIds,
       });
       return { windows, sessions };
     });
@@ -143,6 +310,118 @@ describe("useSessions workspace restore", () => {
     expect(result.current.activeTab).toBe("other-server");
   });
 
+  it.each(["saved", "quick"])("keeps an optimistic %s tab closed when its successful reply arrives late", async mode => {
+    const profile = makeProfile(mode === "quick" ? "quick-1" : "one");
+    profile.rememberPassword = true;
+    const info = new types.SessionInfo({ id: "early", profileId: profile.id, state: "connected" });
+    let finish!: (info: types.SessionInfo) => void;
+    const pending = new Promise<types.SessionInfo>(resolve => { finish = resolve; });
+    appMocks.connect.mockReturnValue(pending);
+    appMocks.connectQuick.mockReturnValue(pending);
+    appMocks.disconnect.mockResolvedValue(undefined);
+    const { result } = renderHook(() => useSessions({ profiles: [profile], notify: vi.fn(), reload: vi.fn(), disposeTerminal: vi.fn() }));
+    let connecting!: Promise<void>;
+    act(() => {
+      connecting = mode === "quick" ? result.current.connectQuick(profile) : result.current.connectProfile(profile);
+      appMocks.events.get("terminal:connecting")?.({ ...info, state: "connecting" });
+    });
+    expect(result.current.activeTab).toBe(info.id);
+    await act(async () => { await result.current.closeTab(info.id); });
+    await act(async () => { finish(info); await connecting; });
+    expect(result.current.tabs).toHaveLength(0);
+    expect(result.current.activeTab).toBe("");
+    expect(appMocks.disconnect).toHaveBeenCalledOnce();
+  });
+
+  it.each(["disconnected", "error"])("keeps an early %s ahead of a late connect reply and connected event", async state => {
+    const profile = makeProfile("one");
+    profile.rememberPassword = true;
+    const info = new types.SessionInfo({ id: "early", profileId: profile.id, state: "connected" });
+    appMocks.connect.mockImplementation(async () => {
+      appMocks.events.get("terminal:connecting")?.({ ...info, state: "connecting" });
+      appMocks.events.get("terminal:" + state)?.({ ...info, sessionId: info.id, state, error: "closed early" });
+      return info;
+    });
+    const { result } = renderHook(() => useSessions({ profiles: [profile], notify: vi.fn(), reload: vi.fn(), disposeTerminal: vi.fn() }));
+    await act(async () => { await result.current.connectProfile(profile); });
+    act(() => appMocks.events.get("terminal:connected")?.(info));
+    expect(result.current.active).toMatchObject({ id: info.id, state });
+    if (state === "error") expect(result.current.active?.error).toBe("closed early");
+  });
+
+  it("rejects a stale profile reply and startup snapshot after a newer generation arrives", async () => {
+    const profile = makeProfile("one");
+    profile.rememberPassword = true;
+    const old = new types.SessionInfo({ id: "old", profileId: profile.id, state: "connected", runtimeId: "profile:one", generation: 1 });
+    const next = new types.SessionInfo({ ...old, id: "next", generation: 2 });
+    appMocks.listSessions.mockResolvedValue([old]);
+    appMocks.connect.mockResolvedValue(old);
+    const { result } = renderHook(() => useSessions({ profiles: [profile], notify: vi.fn(), reload: vi.fn(), disposeTerminal: vi.fn() }));
+    await act(async () => {
+      const opening = result.current.connectProfile(profile);
+      appMocks.events.get("terminal:cli-session")?.(next);
+      await opening;
+    });
+    expect(result.current.tabs.map(tab => tab.id)).toEqual([next.id]);
+    expect(result.current.activeTab).toBe(next.id);
+  });
+
+  it("keeps a manual reconnect from claiming a tab while backend close is still pending", async () => {
+    const profile = makeProfile("one");
+    const old = { id: "old", profileId: profile.id, state: "disconnected", title: profile.id };
+    const next = new types.SessionInfo({ ...old, id: "next", state: "connected" });
+    let finishClose!: () => void;
+    appMocks.stopMonitor.mockReturnValue(new Promise<void>(resolve => { finishClose = resolve; }));
+    appMocks.disconnect.mockResolvedValue(undefined);
+    appMocks.reconnect.mockResolvedValue(next);
+    const { result } = renderHook(() => useSessions({ profiles: [profile], notify: vi.fn(), reload: vi.fn(), disposeTerminal: vi.fn() }));
+    act(() => result.current.setTabs([old]));
+    let closing!: Promise<boolean>;
+    await act(async () => {
+      const reconnecting = result.current.reconnectTab(old);
+      closing = result.current.closeTab(old.id);
+      await reconnecting;
+    });
+    await act(async () => { finishClose(); await closing; });
+    expect(result.current.tabs).toHaveLength(0);
+    expect(appMocks.disconnect).toHaveBeenCalledWith(next.id);
+  });
+
+  it("leaves a replacement claimed by a CLI event alive when the manual reconnect resolves in the same frame", async () => {
+    const profile = makeProfile("one");
+    const old = { id: "old", profileId: profile.id, state: "disconnected", title: profile.id };
+    const next = new types.SessionInfo({ ...old, id: "next", state: "connected" });
+    appMocks.disconnect.mockResolvedValue(undefined);
+    appMocks.reconnect.mockResolvedValue(next);
+    const { result } = renderHook(() => useSessions({ profiles: [profile], notify: vi.fn(), reload: vi.fn(), disposeTerminal: vi.fn() }));
+    act(() => result.current.setTabs([old]));
+    await act(async () => {
+      const reconnecting = result.current.reconnectTab(old);
+      appMocks.events.get("terminal:cli-session-replaced")?.({ oldSessionId: old.id, session: next });
+      await reconnecting;
+    });
+    expect(result.current.tabs.map(tab => tab.id)).toEqual([next.id]);
+    expect(appMocks.disconnect).not.toHaveBeenCalledWith(next.id);
+  });
+
+  it("continues the automatic retry schedule when the replacement exits before the RPC returns", async () => {
+    vi.useFakeTimers();
+    const profile = makeProfile("one");
+    profile.autoReconnect = true;
+    const session = new types.SessionInfo({ id: "short", profileId: profile.id, state: "connected", runtimeId: "profile:one", generation: 2 });
+    appMocks.connect.mockImplementationOnce(async () => {
+      appMocks.events.get("terminal:disconnected")?.({ ...session, state: "disconnected" });
+      return session;
+    }).mockResolvedValue(new types.SessionInfo({ ...session, id: "live", generation: 3 }));
+    const { result } = renderHook(() => useSessions({ profiles: [profile], notify: vi.fn(), reload: vi.fn(), disposeTerminal: vi.fn() }));
+    act(() => result.current.setTabs([{ id: "old", profileId: profile.id, state: "connected", title: profile.id }]));
+    act(() => appMocks.events.get("terminal:disconnected")?.({ id: "old", state: "disconnected" }));
+    await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
+    expect(result.current.tabs[0]).toMatchObject({ id: "old", state: "reconnecting" });
+    await act(async () => { await vi.advanceTimersByTimeAsync(6000); });
+    expect(result.current.tabs[0]).toMatchObject({ id: "live", state: "connected" });
+  });
+
   it("opens a second terminal instance without reusing the default session", async () => {
     const profile = makeProfile("one");
     appMocks.connectTerminal.mockResolvedValue(new types.SessionInfo({ id: "second", profileId: profile.id, instanceId: "terminal-2", state: "connected", runtimeId: "profile:one:terminal:terminal-2", generation: 1 }));
@@ -162,6 +441,79 @@ describe("useSessions workspace restore", () => {
     expect(result.current.activeTab).toBe("initial");
   });
 
+  it("opens a late container in the background after a newer selection or another container request", async () => {
+    const parent = { id: "parent", profileId: "one", title: "host", state: "connected" };
+    const other = { id: "other", profileId: "two", title: "other", state: "connected" };
+    const { result } = renderHook(() => useSessions({ profiles: [], notify: vi.fn(), reload: vi.fn(), disposeTerminal: vi.fn() }));
+    act(() => {
+      result.current.setTabs([parent, other]);
+      result.current.setActiveTab(parent.id);
+    });
+    let resolve!: (info: types.SessionInfo) => void;
+    const pending = new Promise<types.SessionInfo>(done => { resolve = done; });
+    let first!: Promise<void>;
+    act(() => { first = result.current.openAttachedSession(parent, () => pending); });
+    act(() => result.current.setActiveTab(other.id));
+    await act(async () => {
+      resolve(new types.SessionInfo({ id: "exec-1", profileId: "one", state: "connected" }));
+      await first;
+    });
+    expect(result.current.activeTab).toBe(other.id);
+    act(() => result.current.setActiveTab(parent.id));
+    await act(async () => {
+      const older = result.current.openAttachedSession(parent, () => new Promise(done => { resolve = done; }));
+      await result.current.openAttachedSession(parent, async () => new types.SessionInfo({ id: "exec-3", state: "connected" }));
+      resolve(new types.SessionInfo({ id: "exec-2", state: "connected" }));
+      await older;
+    });
+    expect(result.current.activeTab).toBe("exec-3");
+    expect(result.current.tabs.map(tab => tab.id)).toEqual(["parent", "other", "exec-1", "exec-3", "exec-2"]);
+  });
+
+  it.each(["disconnect", "error", "both"])("preserves a container's early %s across its open reply and late connected event", async phase => {
+    const parent = { id: "parent", profileId: "one", title: "host", state: "connected" };
+    const child = new types.SessionInfo({ id: "exec-1", profileId: "one", runtimeId: "exec:exec-1", generation: 1, state: "connected" });
+    const { result } = renderHook(() => useSessions({ profiles: [], notify: vi.fn(), reload: vi.fn(), disposeTerminal: vi.fn() }));
+    act(() => {
+      result.current.setTabs([parent]);
+      result.current.setActiveTab(parent.id);
+    });
+    await act(async () => {
+      await result.current.openAttachedSession(parent, async () => {
+        if (phase !== "disconnect") appMocks.events.get("terminal:error")?.({ ...child, sessionId: child.id, error: "exited 1" });
+        if (phase !== "error") appMocks.events.get("terminal:disconnected")?.({ ...child, state: "disconnected" });
+        return child;
+      });
+      appMocks.events.get("terminal:connected")?.(child);
+    });
+    expect(result.current.activeTab).toBe(child.id);
+    expect(result.current.active?.state).toBe(phase === "error" ? "error" : "disconnected");
+    expect(result.current.active?.error).toBe(phase === "disconnect" ? undefined : "exited 1");
+    expect(result.current.tabs[0]).toEqual(parent);
+  });
+
+  it.each(["closed", "disconnected", "replaced"])("discards an unclaimed container when its parent is %s while opening", async phase => {
+    const parent = { id: "parent", profileId: "one", title: "host", state: "connected" };
+    const disposeTerminal = vi.fn();
+    appMocks.disconnect.mockResolvedValue(undefined);
+    const { result } = renderHook(() => useSessions({ profiles: [], notify: vi.fn(), reload: vi.fn(), disposeTerminal }));
+    act(() => {
+      result.current.setTabs([parent]);
+      result.current.setActiveTab(parent.id);
+    });
+    await act(async () => {
+      await result.current.openAttachedSession(parent, async () => {
+        if (phase === "closed") await result.current.closeTab(parent.id);
+        if (phase === "disconnected") appMocks.events.get("terminal:disconnected")?.(parent);
+        if (phase === "replaced") appMocks.events.get("terminal:cli-session-replaced")?.({ oldSessionId: parent.id, session: { ...parent, id: "new" } });
+        return new types.SessionInfo({ id: "exec-1", profileId: "one", state: "connected" });
+      });
+    });
+    expect(result.current.tabs.some(tab => tab.id === "exec-1")).toBe(false);
+    expect(appMocks.disconnect).toHaveBeenCalledWith("exec-1");
+    expect(disposeTerminal).toHaveBeenCalledWith("exec-1");
+  });
+
   it("keeps an attached command out of host restore, reconnect and closed history", async () => {
     vi.useFakeTimers();
     const profile = makeProfile("one");
@@ -171,17 +523,76 @@ describe("useSessions workspace restore", () => {
       profiles: [profile], notify: vi.fn(), reload: vi.fn(async () => undefined),
       disposeTerminal: vi.fn(), restoreWorkspace: true,
     }));
+    const parent = { id: "parent", profileId: "one", title: "host", state: "connected" };
+    act(() => {
+      result.current.setTabs([parent]);
+      result.current.setActiveTab(parent.id);
+    });
     const child = new types.SessionInfo({ id: "exec-123", profileId: "one", name: "container", state: "connected" });
-    await act(async () => result.current.attachExternalSession(child));
-    expect(localStorage.getItem("gx:workspaceProfiles")).toBe("[]");
+    await act(async () => result.current.openAttachedSession(parent, async () => child));
+    expect(localStorage.getItem("gx:workspaceProfiles")).toBe('["one"]');
     act(() => appMocks.events.get("terminal:disconnected")?.({ ...child, state: "disconnected" }));
     await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
-    expect(result.current.tabs[0].state).toBe("disconnected");
-    await act(async () => result.current.reconnectTab(result.current.tabs[0]));
+    expect(result.current.tabs[1].state).toBe("disconnected");
+    await act(async () => result.current.reconnectTab(result.current.tabs[1]));
     await act(async () => { await result.current.closeTab(child.id); });
     expect(result.current.closedTabCount).toBe(0);
     expect(appMocks.connect).not.toHaveBeenCalled();
     expect(appMocks.reconnect).not.toHaveBeenCalled();
+  });
+
+  it("keeps a live encoding change ahead of a delayed connection reply and repeated connected events", async () => {
+    const profile = makeProfile("db");
+    profile.rememberPassword = true;
+    const initial = new types.SessionInfo({ id: "host", profileId: profile.id, runtimeId: "profile:db", generation: 1, state: "connected", encoding: "utf-8" });
+    let finish!: (info: types.SessionInfo) => void;
+    appMocks.connect.mockReturnValue(new Promise<types.SessionInfo>(resolve => { finish = resolve; }));
+    const { result } = renderHook(() => useSessions({ profiles: [profile], notify: vi.fn(), reload: vi.fn(), disposeTerminal: vi.fn() }));
+    let connecting!: Promise<void>;
+    act(() => {
+      connecting = result.current.connectProfile(profile);
+      appMocks.events.get("terminal:connecting")?.({ ...initial, state: "connecting" });
+      appMocks.events.get("terminal:connected")?.(initial);
+    });
+    expect(result.current.active?.encoding).toBe("utf-8");
+    act(() => appMocks.events.get("terminal:encoding")?.({ ...initial, sessionId: initial.id, encoding: "gbk" }));
+    expect(result.current.active?.encoding).toBe("gbk");
+    await act(async () => {
+      finish(initial);
+      await connecting;
+    });
+    expect(result.current.active?.encoding).toBe("gbk");
+    act(() => appMocks.events.get("terminal:connected")?.(initial));
+    expect(result.current.active?.encoding).toBe("gbk");
+    appMocks.reconnect.mockResolvedValue(initial);
+    await act(async () => { await result.current.reconnectTab(result.current.active!); });
+    expect(result.current.active?.encoding).toBe("gbk");
+  });
+
+  it("merges an early container exit and encoding change into hydration and rejects a stale encoding after reconnect", async () => {
+    const host = { id: "old", profileId: "one", name: "host", runtimeId: "profile:one", generation: 1, state: "connected", encoding: "utf-8" };
+    const child = { ...host, id: "exec-123", runtimeId: "exec:exec-123", name: "container" };
+    appMocks.listSessions.mockResolvedValue([host, child]);
+    const { result, unmount } = renderHook(() => useSessions({ profiles: [], notify: vi.fn(), reload: vi.fn(), disposeTerminal: vi.fn() }));
+    await act(async () => {
+      appMocks.events.get("terminal:disconnected")?.({ ...child, state: "disconnected" });
+      appMocks.events.get("terminal:encoding")?.({ ...host, sessionId: host.id, encoding: "gbk" });
+    });
+    expect(result.current.active?.encoding).toBe("gbk");
+    expect(result.current.tabs[1]).toMatchObject({ id: child.id, state: "disconnected", encoding: "utf-8" });
+    const replacement = { ...host, id: "new", generation: 2 };
+    appMocks.reconnect.mockResolvedValue(replacement);
+    await act(async () => { await result.current.reconnectTab(result.current.active!); });
+    expect(result.current.active).toMatchObject({ id: "new", encoding: "utf-8" });
+    act(() => {
+      appMocks.events.get("terminal:encoding")?.({ ...replacement, sessionId: replacement.id, encoding: "gbk" });
+      appMocks.events.get("terminal:encoding")?.({ ...host, sessionId: host.id });
+      appMocks.events.get("terminal:encoding")?.({ ...host, sessionId: replacement.id });
+    });
+    expect(result.current.active?.encoding).toBe("gbk");
+    expect(result.current.tabs[1].encoding).toBe("utf-8");
+    unmount();
+    expect(appMocks.events.has("terminal:encoding")).toBe(false);
   });
 
   it("keeps a shared replacement alive when manual reconnect supersedes an automatic attempt", async () => {
@@ -725,7 +1136,7 @@ describe("CLI session replacement", () => {
   // The backend owns a CLI reconnect; the user closes the tab while it is in
   // flight. The replacement must not resurrect the closed tab, and the new
   // session — which nothing claims — must be disconnected rather than leaked.
-  it("honors a close issued while the backend owned the reconnect", async () => {
+  it.each(["during", "after"])("honors a CLI replacement arriving %s backend close", async phase => {
     const { result } = renderSessions("one");
     await waitFor(() => expect(appMocks.events.has("terminal:cli-session-replaced")).toBe(true));
 
@@ -737,13 +1148,17 @@ describe("CLI session replacement", () => {
     });
     await waitFor(() => expect(result.current.tabs[0]?.state).toBe("reconnecting"));
 
-    await act(async () => { await result.current.closeTab("old-1"); });
-    expect(result.current.tabs).toHaveLength(0);
+    let finishClose!: () => void;
+    appMocks.stopMonitor.mockReturnValue(new Promise<void>(resolve => { finishClose = resolve; }));
+    let closing!: Promise<boolean>;
+    act(() => { closing = result.current.closeTab("old-1"); });
+    if (phase === "after") await act(async () => { finishClose(); await closing; });
 
     act(() => {
       appMocks.events.get("terminal:cli-session-replaced")?.({ oldSessionId: "old-1", session: replacement("one") });
     });
 
+    if (phase === "during") await act(async () => { finishClose(); await closing; });
     expect(result.current.tabs).toHaveLength(0);
     await waitFor(() => expect(appMocks.disconnect).toHaveBeenCalledWith("new-1"));
   });

@@ -3,12 +3,19 @@ import type { TransferSession } from "../utils/transferScope";
 
 export type TransferStatus = "started" | "progress" | "resumed" | "paused" | "succeeded" | "failed" | "cancelled";
 
-export type Transfer = {
-  jobId: string;
+type TransferOrigin = {
   sessionId: string;
   runtimeId?: string;
   profileId?: string;
+  endpointId?: string;
+  host?: string;
+  port?: number;
+  username?: string;
   generation?: number;
+};
+
+export type Transfer = TransferOrigin & {
+  jobId: string;
   sequence?: number;
   revision?: number;
   finishedAt?: number;
@@ -37,13 +44,9 @@ export type Transfer = {
   finished?: boolean;
 };
 
-export type TransferHistoryItem = {
+export type TransferHistoryItem = TransferOrigin & {
   key: string;
   jobId: string;
-  sessionId: string;
-  runtimeId?: string;
-  profileId?: string;
-  generation?: number;
   path: string;
   name: string;
   direction: "upload" | "download";
@@ -58,7 +61,12 @@ export type TransferHistoryItem = {
   retryable?: boolean;
 };
 
-export type RetryItem = Pick<TransferHistoryItem, "sessionId" | "runtimeId" | "profileId" | "sourcePath" | "targetPath" | "direction" | "overwrite" | "retryable">;
+export type RetryConflict = {
+  sessionId: string;
+  overwriteVersion: string;
+  size: number;
+  modTime?: string;
+};
 
 type TransfersState = {
   sessions?: readonly TransferSession[];
@@ -70,7 +78,7 @@ type TransfersState = {
   cancelTransfer: (jobId: string) => Promise<boolean>;
   pauseTransfer: (jobId: string) => Promise<boolean>;
   resumeTransfer: (jobId: string) => Promise<boolean>;
-  retryTransfer: (item: RetryItem, choice?: string) => Promise<boolean>;
+  retryTransfer: (item: TransferHistoryItem, choice?: string, confirmed?: RetryConflict) => Promise<boolean | RetryConflict>;
   clearHistory: (sessionId: string, runtimeId: string, revisions: number[]) => Promise<boolean>;
 };
 
@@ -104,6 +112,10 @@ export function normalizeEvent(data: Partial<Transfer>): Transfer | null {
     sessionId: data.sessionId,
     runtimeId: data.runtimeId,
     profileId: data.profileId,
+    endpointId: data.endpointId,
+    host: data.host,
+    port: data.port,
+    username: data.username,
     generation: data.generation == null ? undefined : Number(data.generation),
     revision: data.revision,
     finishedAt: data.finishedAt,

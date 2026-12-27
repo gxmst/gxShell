@@ -35,6 +35,8 @@ type Manager struct {
 	// registry that lets a later reconnect receive a new generation while
 	// consumers continue to refer to the same remote runtime.
 	runtimes map[string]*runtimeRecord
+	// A renderer may still remember an evicted runtime's last generation.
+	retiredGeneration uint64
 	// connecting gives each stable runtime one connection owner. Concurrent
 	// callers wait for that owner's result instead of creating a second
 	// transport that would supersede a healthy terminal generation.
@@ -78,7 +80,6 @@ type Session struct {
 	probeMu       sync.Mutex
 	probeIP       netip.Addr
 	recorder      *castRecorder
-	encodingName  string
 	terminalType  string
 	cliMode       string
 	sharedClient  bool
@@ -111,9 +112,35 @@ func (m *Manager) RemoteEncoding(id string) string {
 	if err != nil {
 		return "utf-8"
 	}
-	session.mu.RLock()
-	defer session.mu.RUnlock()
-	return session.encodingName
+	return session.encoding()
+}
+
+func (s *Session) encoding() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.info.Encoding
+}
+
+// SetTerminalEncoding changes only the current PTY. A new connection starts
+// from the profile or global settings, even if it reuses this runtime ID.
+func (m *Manager) SetTerminalEncoding(id, value string) error {
+	name := types.NormalizeTerminalEncoding(value)
+	if name == "auto" {
+		return errors.New("choose a supported terminal encoding")
+	}
+	session, err := m.get(id)
+	if err != nil {
+		return err
+	}
+	session.mu.Lock()
+	if session.info.State != types.SessionConnected {
+		session.mu.Unlock()
+		return errors.New("terminal session is not connected")
+	}
+	session.info.Encoding = name
+	session.mu.Unlock()
+	m.emitSession("terminal:encoding", session, map[string]any{"encoding": name})
+	return nil
 }
 
 type OutputLog interface {
@@ -231,22 +258,39 @@ func (m *Manager) ConnectInstanceViaJumpWithStatus(profile types.Profile, jumpPr
 	}) >= 0 {
 		return info, false, errors.New("invalid terminal instance ID")
 	}
+	if profile.ProxyJumpID != "" && profile.ProxyJumpID != jumpProfile.ID || jumpProfile.ProxyJumpID != "" {
+		return info, false, errors.New("invalid or missing jump host")
+	}
+	if profile.Port <= 0 {
+		profile.Port = 22
+	}
+	if jumpProfile.ID != "" && jumpProfile.Port <= 0 {
+		jumpProfile.Port = 22
+	}
 	runtimeID := RuntimeIDForProfile(profile)
 	if instanceID != "" {
 		runtimeID += ":terminal:" + instanceID
 	}
+	endpointID := EndpointID(profile, jumpProfile)
 	existing, call, owner := m.beginRuntimeConnect(runtimeID)
-	if existing.ID != "" {
-		return existing, false, nil
-	}
 	if !owner {
-		<-call.done
-		return call.info, false, call.err
+		if call != nil {
+			<-call.done
+			if call.err != nil {
+				return call.info, false, call.err
+			}
+			existing = call.info
+		}
+		if existing.EndpointID != endpointID {
+			return types.SessionInfo{}, false, ErrEndpointChanged
+		}
+		return existing, false, nil
 	}
 
 	defer func() {
 		m.finishRuntimeConnect(runtimeID, call, info, err)
 	}()
+	profile.EndpointID = endpointID
 	info, err = m.connectViaJumpOwned(profile, jumpProfile, instanceID, runtimeID, timeoutSec, cols, rows)
 	return info, true, err
 }
@@ -263,6 +307,13 @@ func (m *Manager) connectViaJumpOwned(profile types.Profile, jumpProfile types.P
 	info := types.SessionInfo{
 		ID:         id,
 		ProfileID:  profile.ID,
+		EndpointID: profile.EndpointID,
+		Host:       profile.Host,
+		Port:       profile.Port,
+		Username:   profile.Username,
+		Color:      profile.Color,
+		Encoding:   "utf-8",
+		CliMode:    strings.TrimSpace(profile.CliMode),
 		InstanceID: instanceID,
 		Name:       profile.Name,
 		RuntimeID:  runtimeID,
@@ -271,15 +322,17 @@ func (m *Manager) connectViaJumpOwned(profile types.Profile, jumpProfile types.P
 		Rows:       rows,
 		StartedAt:  time.Now(),
 	}
-	encodingName := "utf-8"
 	terminalType := "xterm-256color"
 	if profile.Terminal != nil {
-		encodingName = profile.Terminal.Encoding
+		// The SSH banner identifies the server, not the shell's code page.
+		if name := types.NormalizeTerminalEncoding(profile.Terminal.Encoding); name != "auto" {
+			info.Encoding = name
+		}
 		terminalType = types.NormalizeTerminalType(profile.Terminal.TerminalType)
 	}
 	connectCtx, cancelConnect := context.WithCancel(context.Background())
 	defer cancelConnect()
-	session := &Session{info: info, cancelConnect: cancelConnect, port: profile.Port, done: make(chan struct{}), encodingName: types.NormalizeTerminalEncoding(encodingName), terminalType: terminalType, cliMode: strings.TrimSpace(profile.CliMode)}
+	session := &Session{info: info, cancelConnect: cancelConnect, port: profile.Port, done: make(chan struct{}), terminalType: terminalType, cliMode: strings.TrimSpace(profile.CliMode)}
 	if m.outputFlowEnabled.Load() {
 		session.outputFlow = termio.NewOutputFlow(session.done, termio.OutputWindow)
 	}
@@ -318,13 +371,6 @@ func (m *Manager) connectViaJumpOwned(profile types.Profile, jumpProfile types.P
 		return info, errors.New("connection cancelled")
 	default:
 		session.windowsHost = windowsHost
-		if session.encodingName == "auto" {
-			if windowsHost {
-				session.encodingName = "gbk"
-			} else {
-				session.encodingName = "utf-8"
-			}
-		}
 		session.client = client
 		session.jumpClient = jumpClient
 		session.probeIP = probeIP
@@ -457,7 +503,7 @@ func (m *Manager) connectViaJumpOwned(profile types.Profile, jumpProfile types.P
 func (m *Manager) forwardOutputStream(session *Session, reader io.Reader, stream int) {
 	defer panicHandler(session, m)
 	defer session.outputWG.Done()
-	termio.Pump(termio.DecoderReader(reader, session.encodingName), session.done, func(chunk string) {
+	termio.PumpEncoded(reader, session.done, session.encoding, func(chunk string) {
 		if session.outputFlow != nil {
 			session.outputFlow.Deliver(chunk, func(offset uint64) {
 				m.emitSession("terminal:data", session, map[string]any{"data": chunk, "outputOffset": offset})
@@ -547,13 +593,14 @@ func (m *Manager) Write(id string, data string) error {
 	}
 	session.mu.RLock()
 	writer := session.writer
+	encodingName := session.info.Encoding
 	session.mu.RUnlock()
 	if writer == nil {
 		return errors.New("terminal is not writable")
 	}
-	encoded, err := termio.EncodeInput(data, session.encodingName)
+	encoded, err := termio.EncodeInput(data, encodingName)
 	if err != nil {
-		return fmt.Errorf("terminal input cannot be encoded as %s: %w", session.encodingName, err)
+		return fmt.Errorf("terminal input cannot be encoded as %s: %w", encodingName, err)
 	}
 	return writer.Enqueue(encoded)
 }

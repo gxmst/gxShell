@@ -23,14 +23,20 @@ func (a *App) SelectRunbookDir() (string, error) {
 // SearchRunbooks searches the user's configured local runbook directories and
 // returns verbatim line-numbered excerpts.
 func (a *App) SearchRunbooks(query string) ([]runbook.Match, error) {
-	if a.store == nil {
-		return []runbook.Match{}, nil
+	report, err := a.SearchRunbookReport(query)
+	return report.Matches, err
+}
+
+func (a *App) SearchRunbookReport(query string) (runbook.SearchReport, error) {
+	var dirs []string
+	if a.store != nil {
+		settings, err := a.store.GetSettings()
+		if err != nil {
+			return runbook.SearchReport{}, err
+		}
+		dirs = settings.RunbookDirs
 	}
-	settings, err := a.store.GetSettings()
-	if err != nil {
-		return nil, err
-	}
-	return runbook.Search(settings.RunbookDirs, query, 12)
+	return runbook.SearchWithReport(dirs, query, 12), nil
 }
 
 // ReadRunbookSlice reads a verbatim line range from a file inside the
@@ -47,9 +53,20 @@ func (a *App) ReadRunbookSlice(filePath string, startLine, endLine int) (runbook
 }
 
 func (a *App) executeLocalRunbookSearch(query string) string {
-	matches, err := a.SearchRunbooks(strings.TrimSpace(query))
+	report, err := a.SearchRunbookReport(strings.TrimSpace(query))
 	if err != nil {
 		return "Error searching local runbooks: " + err.Error()
 	}
-	return runbook.FormatSearchMatches(matches)
+	return report.Format()
+}
+
+func (a *App) ReadRunbookDocument(source runbook.Source, startLine int) (runbook.Document, error) {
+	if a.store == nil {
+		return runbook.Document{}, errors.New("settings store unavailable")
+	}
+	settings, err := a.store.GetSettings()
+	if err != nil {
+		return runbook.Document{}, err
+	}
+	return runbook.ReadDocument(settings.RunbookDirs, source, startLine)
 }

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { ListRemoteDir } from "../../wailsjs/go/app/App";
 import { types } from "../../wailsjs/go/models";
 import type { Tab } from "../types";
+import { isRemoteSession } from "../utils/sessionIdentity";
 
 type SftpView = {
   sessionId: string;
@@ -13,13 +14,8 @@ type SftpView = {
 const MAX_CACHE_ENTRIES = 30;
 const CACHE_TTL_MS = 15_000;
 
-function validSessionId(active?: Tab): string {
-  if (!active || active.type === "markdown" || active.local || active.state !== "connected") return "";
-  return active.id;
-}
-
 export function useSftp(active?: Tab, drawer?: string, notify?: (text: string, tone?: "info" | "error" | "success") => void) {
-  const activeSessionId = validSessionId(active);
+  const activeSessionId = isRemoteSession(active) ? active.id : "";
   const [view, setView] = useState<SftpView>({ sessionId: "", path: ".", files: [], busy: false });
   const fileCache = useRef(new Map<string, { files: types.RemoteFile[]; savedAt: number }>());
   const pending = useRef(new Map<string, Promise<types.RemoteFile[]>>());

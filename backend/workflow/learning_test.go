@@ -51,6 +51,7 @@ func TestDossierVersionSourceRedactionAndRecovery(t *testing.T) {
 
 func TestFollowupPinsBackgroundAndKeepsParentEvidence(t *testing.T) {
 	m, source := storedReport(t)
+	source.SSHEndpointID, source.SessionGeneration = "original-route", 9
 	source.Evidence[5].Output = "LISTEN 0 128 0.0.0.0:8080 0.0.0.0:*"
 	source.Evidence[6].Status, source.Evidence[6].Error = "unavailable", "docker missing"
 	m.runs[source.ID] = &source
@@ -108,6 +109,9 @@ func TestFollowupPinsBackgroundAndKeepsParentEvidence(t *testing.T) {
 	}
 	close(release)
 	result := awaitRun(t, m, started.ID)
+	if result.SSHEndpointID != source.SSHEndpointID || result.SessionGeneration != source.SessionGeneration {
+		t.Fatal("follow-up lost the original SSH route or generation")
+	}
 	if result.State != "completed" || result.ParentID != source.ID || result.Dossier.Revision != 1 || result.Dossier.Purpose != "Web host" {
 		t.Fatalf("context not pinned: %s %s", result.State, result.Error)
 	}
@@ -173,12 +177,13 @@ func TestEvaluationGradesRawModelWithoutSSHAndPersists(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer m.Close()
 	started, err := m.StartEvaluation(context.Background(), ai.Config{Model: "test"}, "en", []string{"healthy_host", "disk_pressure"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	var completed EvaluationRun
-	deadline := time.Now().Add(time.Second)
+	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
 		values := m.ListEvaluations()
 		if values[0].State != "running" {
@@ -186,6 +191,9 @@ func TestEvaluationGradesRawModelWithoutSSHAndPersists(t *testing.T) {
 			break
 		}
 		time.Sleep(5 * time.Millisecond)
+	}
+	if completed.ID == "" {
+		t.Fatal("evaluation did not finish before the deadline")
 	}
 	if completed.ID != started.ID || len(completed.Results) != 2 || !completed.Results[0].Passed {
 		t.Fatal("healthy case did not pass")

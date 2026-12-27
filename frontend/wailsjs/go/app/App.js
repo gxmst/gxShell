@@ -96,6 +96,18 @@ export function ResumeTransfer(arg1) {
   return invoke("ResumeTransfer", arg1);
 }
 
+export function RetryTransfer(jobID, sessionID, explicitTarget, overwriteVersion) {
+  return invoke("RetryTransfer", jobID, sessionID, explicitTarget, overwriteVersion);
+}
+
+export function TransferPlannedFile(sessionID, plan) {
+  return invoke("TransferPlannedFile", sessionID, plan);
+}
+
+export function CompareSftpTextFiles(sessionID, localDir, remoteDir, name, size) {
+  return invoke("CompareSftpTextFiles", sessionID, localDir, remoteDir, name, size);
+}
+
 export function CheckForUpdate() {
   return invoke("CheckForUpdate");
 }
@@ -118,6 +130,10 @@ export function ConnectWithSecrets(arg1, arg2, arg3, arg4, arg5) {
 
 export function ConnectTerminal(profileId, instanceId, password, passphrase, cols, rows) {
   return invoke("ConnectTerminal", profileId, instanceId, password, passphrase, cols, rows);
+}
+
+export function ConnectTerminalAt(profileId, instanceId, endpointId, password, passphrase, cols, rows) {
+  return invoke("ConnectTerminalAt", profileId, instanceId, endpointId, password, passphrase, cols, rows);
 }
 
 export function ContainerLogs(arg1, arg2, arg3) {
@@ -524,6 +540,10 @@ export function SendCommandToTerminal(arg1, arg2) {
   return invoke("SendCommandToTerminal", arg1, arg2);
 }
 
+export function SendCommandToTerminalAt(sessionId, command, target) {
+  return invoke("SendCommandToTerminalAt", sessionId, command, target);
+}
+
 export function ServiceAction(arg1, arg2, arg3, arg4) {
   return invoke("ServiceAction", arg1, arg2, arg3, arg4);
 }
@@ -538,6 +558,10 @@ export function SetCronJobEnabled(arg1, arg2, arg3) {
 
 export function SetFirewallEnabled(arg1, arg2, arg3) {
   return invoke("SetFirewallEnabled", arg1, arg2, arg3);
+}
+
+export function SetTerminalEncoding(sessionID, encoding) {
+  return invoke("SetTerminalEncoding", sessionID, encoding);
 }
 
 export function SetWebsiteEnabled(arg1, arg2, arg3, arg4, arg5) {
@@ -722,10 +746,15 @@ export function FinishQuickConnection(id, message) { return invoke("FinishQuickC
 
 export function GetWindowApproval() { return invoke("GetWindowApproval"); }
 export function OpenRemoteDocumentWindow(id, path) { return invoke("OpenRemoteDocumentWindow", id, path); }
+export function ResolveRemoteDocumentSession(path) { return invoke("ResolveRemoteDocumentSession", path); }
 export function GetTransferSnapshot() { return invoke("GetTransferSnapshot"); }
 export function ClearTransferHistory(sessionID) { return invoke("ClearTransferHistory", sessionID); }
 export function SelectRunbookDir() { return invoke("SelectRunbookDir"); }
 export function SearchRunbooks(query) { return invoke("SearchRunbooks", query); }
+export function SearchRunbookReport(query) { return invoke("SearchRunbookReport", query); }
+export function ReadRunbookDocument(source, startLine) { return invoke("ReadRunbookDocument", source, startLine); }
+export function ExecuteRunbookStep(request) { return invoke("ExecuteRunbookStep", request); }
+export function ReviewRunbookStep(id, review, note) { return invoke("ReviewRunbookStep", id, review, note); }
 export function ReadRunbookSlice(filePath, startLine, endLine) { return invoke("ReadRunbookSlice", filePath, startLine, endLine); }
 export function ClearTransferHistoryIfCurrent(sessionID, runtimeID, revisions) { return invoke("ClearTransferHistoryIfCurrent", sessionID, runtimeID, revisions); }
 export function OpenDockerExecTerminal(sessionID, containerID, containerName, cols, rows) { return invoke("OpenDockerExecTerminal", sessionID, containerID, containerName, cols, rows); }
@@ -740,6 +769,8 @@ export function ReadRemoteBackup(sessionID, remotePath, backupPath) { return inv
 export function RestoreRemoteBackup(sessionID, remotePath, backupPath, expectedVersion, backupVersion) { return invoke("RestoreRemoteBackup", sessionID, remotePath, backupPath, expectedVersion, backupVersion); }
 export function CompressRemoteEntries(sessionID, baseDir, names, archiveName, overwrite = false) { return invoke("CompressRemoteEntries", sessionID, baseDir, names, archiveName, overwrite); }
 export function ExtractRemoteArchive(sessionID, archivePath, targetDir) { return invoke("ExtractRemoteArchive", sessionID, archivePath, targetDir); }
+export function PreviewRemoteArchiveMerge(sessionID, archivePath) { return invoke("PreviewRemoteArchiveMerge", sessionID, archivePath); }
+export function ApplyRemoteArchiveMerge(sessionID, archivePath, version, choices) { return invoke("ApplyRemoteArchiveMerge", sessionID, archivePath, version, choices); }
 export function ListChangeAudit(limit) { return invoke("ListChangeAudit", limit); }
 export function ClearChangeAudit() { return invoke("ClearChangeAudit"); }
 export function GetOnePasswordStatus() { return invoke("GetOnePasswordStatus"); }

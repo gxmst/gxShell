@@ -33,6 +33,87 @@ func (b *compatibilityBuffer) String() string {
 	return b.value.String()
 }
 
+func TestWindowsSSHUsesConfiguredEncodingPerSession(t *testing.T) {
+	input := &compatibilityBuffer{}
+	profile, known, _ := echoSSHServerWithAuth(t, &ssh.ServerConfig{
+		NoClientAuth:  true,
+		ServerVersion: "SSH-2.0-OpenSSH_for_Windows_9.5",
+	}, echoSSHObservation{input: input})
+	profile.Terminal = &types.TerminalSettings{Encoding: "auto"}
+	output := make(chan string, 16)
+	var changed map[string]any
+	m := NewManager(known, func(event string, value any) {
+		switch event {
+		case "terminal:data":
+			output <- value.(map[string]any)["data"].(string)
+		case "terminal:encoding":
+			changed = value.(map[string]any)
+		}
+	}, nil)
+	t.Cleanup(m.Shutdown)
+	connect := func(instance, want string) types.SessionInfo {
+		t.Helper()
+		info, _, err := m.ConnectInstanceViaJumpWithStatus(profile, types.Profile{}, instance, 3, 80, 24)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !m.IsWindowsSession(info.ID) || info.Encoding != want || m.RemoteEncoding(info.ID) != want {
+			t.Fatalf("encoding = %q on Windows=%v, want %q", info.Encoding, m.IsWindowsSession(info.ID), want)
+		}
+		return info
+	}
+	checkEcho := func(info types.SessionInfo, wire string) {
+		t.Helper()
+		before := len(input.String())
+		if err := m.Write(info.ID, "中文"); err != nil {
+			t.Fatal(err)
+		}
+		var got string
+		deadline := time.After(3 * time.Second)
+		for len(got) < len("中文") {
+			select {
+			case chunk := <-output:
+				got += chunk
+			case <-deadline:
+				t.Fatalf("incomplete echo %q", got)
+			}
+		}
+		if sent := input.String()[before:]; sent != wire || got != "中文" {
+			t.Fatalf("input %x, output %q, expected %x and 中文", sent, got, wire)
+		}
+	}
+	const gbk = "\xd6\xd0\xce\xc4"
+	primary := connect("", "utf-8")
+	sibling := connect("other", "utf-8")
+	checkEcho(primary, "中文")
+	if err := m.SetTerminalEncoding(primary.ID, "cp936"); err != nil {
+		t.Fatal(err)
+	}
+	if changed["sessionId"] != primary.ID || changed["generation"] != primary.Generation || changed["encoding"] != "gbk" {
+		t.Fatalf("wrong event: %v", changed)
+	}
+	if err := m.SetTerminalEncoding(primary.ID, "unknown"); err == nil {
+		t.Fatal("invalid override replaced the active encoding")
+	}
+	checkEcho(primary, gbk)
+	checkEcho(sibling, "中文")
+	if err := m.Disconnect(primary.ID); err != nil {
+		t.Fatal(err)
+	}
+	reconnected := connect("", "utf-8")
+	if err := m.SetTerminalEncoding(primary.ID, "gbk"); err == nil {
+		t.Fatal("stale session changed encoding")
+	}
+	checkEcho(reconnected, "中文")
+	profile.Terminal.Encoding = "gbk"
+	legacy := connect("legacy", "gbk")
+	checkEcho(legacy, gbk)
+	if err := m.SetTerminalEncoding(legacy.ID, "utf-8"); err != nil {
+		t.Fatal(err)
+	}
+	checkEcho(legacy, "中文")
+}
+
 func TestLegacyTerminalOverRealSSH(t *testing.T) {
 	input := &compatibilityBuffer{}
 	pty := make(chan string, 1)
@@ -83,7 +164,7 @@ func TestLegacyTerminalOverRealSSH(t *testing.T) {
 	}
 	// The active session owns its codec; later profile edits affect reconnects.
 	profile.Terminal.Encoding = "utf-8"
-	if err := m.Write(info.ID, "echo 😀\r"); err == nil {
+	if err := m.Write(info.ID, "echo "+strings.Repeat("x", 65536)+"😀\r"); err == nil {
 		t.Fatal("unsupported input was accepted")
 	}
 	text := "\x1b[32m中文\x1b[0m\r\n"

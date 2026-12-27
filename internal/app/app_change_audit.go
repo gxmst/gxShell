@@ -2,9 +2,13 @@ package app
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
+	"errors"
+	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -16,6 +20,7 @@ import (
 const (
 	changeAuditMaxEntries = 200
 	changeAuditTrimAt     = 260
+	changeAuditTrimBytes  = 256 * 1024
 	changeAuditFileName   = "change-audit.jsonl"
 )
 
@@ -110,7 +115,6 @@ func (a *App) recordAuditEntry(source, operation, target, sessionID, outcome, ve
 	}
 	entry := types.ChangeAuditEntry{
 		ID:           types.NewID("aud"),
-		Timestamp:    time.Now().UTC(),
 		Source:       source,
 		Operation:    operation,
 		Target:       target,
@@ -122,28 +126,46 @@ func (a *App) recordAuditEntry(source, operation, target, sessionID, outcome, ve
 		Detail:       detail,
 		BackupPath:   backupPath,
 	}
+	_, _ = a.commitAuditEntry(entry)
+}
+
+func (a *App) commitAuditEntry(entry types.ChangeAuditEntry) (types.ChangeAuditEntry, error) {
 	redactAuditEntry(&entry)
+
+	// All writers take auditFileMu before publishing to memory. A compaction
+	// can then only see entries whose append has already completed.
+	a.auditFileMu.Lock()
+	defer a.auditFileMu.Unlock()
+	entry.Timestamp = time.Now().UTC()
+	path := a.changeAuditPath()
+	compact, err := appendAuditEntry(path, entry)
+	if err != nil {
+		a.logAuditError("append", err)
+		return entry, err
+	}
 	a.auditMu.Lock()
 	a.auditEntries = append(a.auditEntries, entry)
 	if len(a.auditEntries) > changeAuditMaxEntries {
-		drop := len(a.auditEntries) - changeAuditMaxEntries
-		trimmed := make([]types.ChangeAuditEntry, changeAuditMaxEntries)
-		copy(trimmed, a.auditEntries[drop:])
-		a.auditEntries = trimmed
+		a.auditEntries = a.auditEntries[len(a.auditEntries)-changeAuditMaxEntries:]
 	}
-	snapshot := make([]types.ChangeAuditEntry, len(a.auditEntries))
-	copy(snapshot, a.auditEntries)
 	a.auditMu.Unlock()
 
-	a.persistAuditEntry(entry, len(snapshot))
+	if compact {
+		a.compactAuditFileLocked(path)
+	}
 	if ctx := a.ctx.Get(); ctx != nil {
 		runtime.EventsEmit(ctx, "audit:recorded", entry)
 	}
+	return entry, nil
 }
 
 // The audit timeline has its own persistence and event paths. Mask complete
 // fields before limiting their size so a cut cannot split a quoted credential.
 func redactAuditEntry(entry *types.ChangeAuditEntry) {
+	if entry.Runbook != nil {
+		entry.Runbook.RelPath = logger.RedactKnownSecrets(entry.Runbook.RelPath, nil)
+		entry.Runbook.Note = logger.RedactKnownSecrets(entry.Runbook.Note, nil)
+	}
 	entry.Target = logger.RedactKnownSecrets(entry.Target, nil)
 	entry.Detail = logger.RedactKnownSecrets(entry.Detail, nil)
 	entry.HostLabel = logger.RedactKnownSecrets(entry.HostLabel, nil)
@@ -156,29 +178,50 @@ func redactAuditEntry(entry *types.ChangeAuditEntry) {
 	}
 }
 
-func (a *App) persistAuditEntry(entry types.ChangeAuditEntry, _ int) {
-	p := a.changeAuditPath()
+func (a *App) logAuditError(action string, err error) {
+	if a.log != nil {
+		a.log.ErrorFields("Change audit persistence failed", logger.LogFields{"action": action, "error": err.Error()})
+	}
+}
+
+// appendAuditEntry returns whether the committed file needs compaction.
+func appendAuditEntry(p string, entry types.ChangeAuditEntry) (bool, error) {
 	if p == "" {
-		return
+		return false, nil
 	}
 	raw, err := json.Marshal(entry)
 	if err != nil {
-		return
+		return false, err
 	}
-	a.auditFileMu.Lock()
-	defer a.auditFileMu.Unlock()
-	_ = os.MkdirAll(filepath.Dir(p), 0700)
-	f, err := os.OpenFile(p, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
+	if err := os.MkdirAll(filepath.Dir(p), 0700); err != nil {
+		return false, err
+	}
+	f, err := os.OpenFile(p, os.O_CREATE|os.O_APPEND|os.O_RDWR, 0600)
 	if err != nil {
-		return
+		return false, err
 	}
-	_, _ = f.Write(append(raw, '\n'))
-	_ = f.Close()
-
-	// Periodically compact the file so long-lived installs stay small.
-	if info, statErr := os.Stat(p); statErr == nil && info.Size() > 256*1024 {
-		a.compactAuditFileLocked(p)
+	info, err := f.Stat()
+	if err != nil {
+		return false, errors.Join(err, f.Close())
 	}
+	// A legacy file or interrupted write may lack its final newline.
+	if info.Size() > 0 {
+		var last [1]byte
+		if _, err := f.ReadAt(last[:], info.Size()-1); err != nil {
+			return false, errors.Join(err, f.Close())
+		}
+		if last[0] != '\n' {
+			raw = append([]byte{'\n'}, raw...)
+		}
+	}
+	n, err := f.Write(append(raw, '\n'))
+	if err == nil {
+		err = f.Sync()
+	}
+	if err != nil {
+		return false, errors.Join(err, f.Truncate(info.Size()), f.Close())
+	}
+	return info.Size()+int64(n) > changeAuditTrimBytes, f.Close()
 }
 
 func (a *App) compactAuditFile() {
@@ -192,24 +235,35 @@ func (a *App) compactAuditFile() {
 }
 
 func (a *App) compactAuditFileLocked(p string) {
-	a.auditMu.RLock()
-	entries := make([]types.ChangeAuditEntry, len(a.auditEntries))
-	copy(entries, a.auditEntries)
-	a.auditMu.RUnlock()
+	// auditFileMu excludes every mutation, so readers can keep using the
+	// published list while the replacement is prepared.
+	if err := replaceAuditFile(p, a.auditEntries); err != nil {
+		a.logAuditError("compact", err)
+	}
+}
 
-	var buf strings.Builder
+func replaceAuditFile(p string, entries []types.ChangeAuditEntry) error {
+	var buf bytes.Buffer
+	encoder := json.NewEncoder(&buf)
 	for _, item := range entries {
-		raw, err := json.Marshal(item)
-		if err != nil {
-			continue
+		if err := encoder.Encode(item); err != nil {
+			return err
 		}
-		buf.Write(raw)
-		buf.WriteByte('\n')
 	}
-	tmp := p + ".tmp"
-	if err := os.WriteFile(tmp, []byte(buf.String()), 0600); err == nil {
-		_ = os.Rename(tmp, p)
+	tmp, err := os.CreateTemp(filepath.Dir(p), ".change-audit-*.tmp")
+	if err != nil {
+		return err
 	}
+	if _, err = tmp.Write(buf.Bytes()); err == nil {
+		err = tmp.Sync()
+	}
+	if err = errors.Join(err, tmp.Close()); err == nil {
+		err = os.Rename(tmp.Name(), p)
+	}
+	if err != nil {
+		_ = os.Remove(tmp.Name())
+	}
+	return err
 }
 
 func (a *App) loadChangeAudit() {
@@ -221,28 +275,42 @@ func (a *App) loadChangeAudit() {
 	defer a.auditFileMu.Unlock()
 	f, err := os.Open(p)
 	if err != nil {
+		if !os.IsNotExist(err) {
+			a.logAuditError("open", err)
+		}
 		return
 	}
-	defer f.Close()
 
 	entries := make([]types.ChangeAuditEntry, 0, changeAuditMaxEntries)
-	scanner := bufio.NewScanner(f)
-	scanner.Buffer(make([]byte, 0, 16*1024), 256*1024)
-	lines := 0
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" {
+	seen := make(map[string]bool)
+	duplicates := false
+	reader := bufio.NewReader(f)
+	for err == nil {
+		var line []byte
+		line, err = reader.ReadBytes('\n')
+		var item types.ChangeAuditEntry
+		if json.Unmarshal(line, &item) != nil {
 			continue
 		}
-		lines++
-		var item types.ChangeAuditEntry
-		if err := json.Unmarshal([]byte(line), &item); err != nil {
-			continue
+		// Old compactions could include a pending append. Keep the original
+		// position, and preserve distinct historical records that lack IDs.
+		if item.ID != "" {
+			if seen[item.ID] {
+				duplicates = true
+				continue
+			}
+			seen[item.ID] = true
 		}
 		entries = append(entries, item)
 	}
+	_ = f.Close()
+	if !errors.Is(err, io.EOF) {
+		a.logAuditError("read", err)
+		return
+	}
+	compact := duplicates || len(entries) > changeAuditTrimAt
 	if len(entries) > changeAuditMaxEntries {
-		entries = entries[len(entries)-changeAuditMaxEntries:]
+		entries = slices.Clone(entries[len(entries)-changeAuditMaxEntries:])
 	}
 	for i := range entries {
 		redactAuditEntry(&entries[i])
@@ -250,7 +318,7 @@ func (a *App) loadChangeAudit() {
 	a.auditMu.Lock()
 	a.auditEntries = entries
 	a.auditMu.Unlock()
-	if lines > changeAuditTrimAt {
+	if compact {
 		a.compactAuditFileLocked(p)
 	}
 }
@@ -279,9 +347,6 @@ func (a *App) ListChangeAudit(limit int) []types.ChangeAuditEntry {
 
 // ClearChangeAudit clears the in-memory and persisted change audit timeline.
 func (a *App) ClearChangeAudit() error {
-	a.auditMu.Lock()
-	a.auditEntries = nil
-	a.auditMu.Unlock()
 	a.auditFileMu.Lock()
 	defer a.auditFileMu.Unlock()
 	if p := a.changeAuditPath(); p != "" {
@@ -289,6 +354,9 @@ func (a *App) ClearChangeAudit() error {
 			return err
 		}
 	}
+	a.auditMu.Lock()
+	a.auditEntries = nil
+	a.auditMu.Unlock()
 	return nil
 }
 

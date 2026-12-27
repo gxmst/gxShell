@@ -2,12 +2,109 @@ package app
 
 import (
 	"encoding/json"
+	"fmt"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 
+	sshmanager "gxShell/backend/ssh"
 	"gxShell/backend/types"
 )
+
+func TestBackupKeepsWorkspaceEndpointAcrossExportAndMerge(t *testing.T) {
+	a := backupTestApp(t)
+	payload := backupTestPayload()
+	original := payload.Profiles[0]
+	endpoint := sshmanager.EndpointID(original, types.Profile{})
+	changed := original
+	changed.Host = "replacement.test"
+	if err := a.store.SaveProfiles([]types.Profile{changed}); err != nil {
+		t.Fatal(err)
+	}
+	raw := fmt.Sprintf(`[{"id":"work","name":"Daily","items":[{"key":"p:source","kind":"profile","target":"source","endpointId":%q,"title":"Main"}],"active":"p:source"}]`, endpoint)
+	checkEndpoint := func(raw string) {
+		t.Helper()
+		workspaces, err := parseBackupWorkspaces(raw)
+		if err != nil || len(workspaces) != 1 || workspaces[0].Items[0].EndpointID != endpoint {
+			t.Fatalf("workspace lost its original route: %s, %v", raw, err)
+		}
+	}
+	exported, err := a.collectBackup(raw, false, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkEndpoint(exported.Workspaces)
+	plan, err := a.planBackup(payload, raw, "keep", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkEndpoint(plan.preview.Workspaces)
+
+	// A legacy snapshot must also retain the source route on an ID conflict.
+	payload.Workspaces = `[{"id":"work","name":"Daily","items":[{"key":"p:source","kind":"profile","target":"source","title":"Main"}],"active":"p:source"}]`
+	plan, err = a.planBackup(payload, "[]", "keep", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkEndpoint(plan.preview.Workspaces)
+	if len(plan.preview.Warnings) == 0 {
+		t.Fatal("changed workspace route missing from preview")
+	}
+}
+
+func TestBackupKeepDistinguishesProfilesBehindDifferentGateways(t *testing.T) {
+	a := backupTestApp(t)
+	payload := backupTestPayload()
+	local, gateway := payload.Profiles[0], payload.Profiles[0]
+	local.ID, local.ProxyJumpID = "local", "jump-a"
+	gateway.ID, gateway.Host = "jump-a", "a.test"
+	if err := a.store.SaveProfiles([]types.Profile{local, gateway}); err != nil {
+		t.Fatal(err)
+	}
+	gateway.ID, gateway.Host = "jump-b", "b.test"
+	payload.Profiles[0].ProxyJumpID = gateway.ID
+	payload.Profiles = append(payload.Profiles, gateway)
+	plan, err := a.planBackup(payload, "[]", "keep", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var profiles []types.Profile
+	if err := json.Unmarshal(plan.after["profiles.json"], &profiles); err != nil {
+		t.Fatal(err)
+	}
+	if len(profiles) != 4 || profiles[2].ProxyJumpID != profiles[3].ID || profiles[2].EndpointID != "" {
+		t.Fatal("different routes were merged or persisted with a derived endpoint")
+	}
+}
+
+func TestBackupKeepDoesNotRedirectImportedProfileThroughEditedGateway(t *testing.T) {
+	a := backupTestApp(t)
+	payload := backupTestPayload()
+	gateway := payload.Profiles[0]
+	gateway.ID, gateway.Host, gateway.Name = "gateway", "original.test", "Gateway"
+	payload.Profiles[0].ProxyJumpID = gateway.ID
+	payload.Profiles = append(payload.Profiles, gateway)
+	local := gateway
+	local.Host = "replacement.test"
+	if err := a.store.SaveProfiles([]types.Profile{local}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.planBackup(payload, "[]", "keep", false); err == nil || !strings.Contains(err.Error(), "jump host changed") {
+		t.Fatalf("kept an unrelated gateway for a new profile: %v", err)
+	}
+	plan, err := a.planBackup(payload, "[]", "copy", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var profiles []types.Profile
+	if err := json.Unmarshal(plan.after["profiles.json"], &profiles); err != nil {
+		t.Fatal(err)
+	}
+	if len(profiles) != 3 || profiles[1].ProxyJumpID != profiles[2].ID || profiles[2].Host != gateway.Host || profiles[1].EndpointID != "" {
+		t.Fatal("copy lost the original gateway or persisted a derived endpoint")
+	}
+}
 
 func TestBackupExportAfterDeletingWorkspaceServer(t *testing.T) {
 	a := backupTestApp(t)

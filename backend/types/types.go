@@ -14,6 +14,8 @@ const (
 )
 
 type Profile struct {
+	// EndpointID is derived for connection requests and UI views, never stored.
+	EndpointID           string   `json:"endpointId,omitempty"`
 	ID                   string   `json:"id"`
 	Name                 string   `json:"name"`
 	Group                string   `json:"group"`
@@ -245,14 +247,23 @@ type SessionInfo struct {
 	// RuntimeID is stable across physical SSH reconnects for the same saved
 	// profile. Generation identifies the particular SSH transport instance.
 	// Both fields are additive so existing sessionId consumers remain compatible.
-	RuntimeID  string       `json:"runtimeId,omitempty"`
-	Generation uint64       `json:"generation,omitempty"`
-	Name       string       `json:"name"`
-	State      SessionState `json:"state"`
-	Error      string       `json:"error,omitempty"`
-	Cols       int          `json:"cols"`
-	Rows       int          `json:"rows"`
-	StartedAt  time.Time    `json:"startedAt"`
+	RuntimeID  string `json:"runtimeId,omitempty"`
+	Generation uint64 `json:"generation,omitempty"`
+	// The connected endpoint stays fixed when a saved profile is edited.
+	EndpointID   string       `json:"endpointId,omitempty"`
+	Host         string       `json:"host,omitempty"`
+	Port         int          `json:"port,omitempty"`
+	Username     string       `json:"username,omitempty"`
+	Color        string       `json:"color,omitempty"`
+	Encoding     string       `json:"encoding,omitempty"`
+	CliMode      string       `json:"-"`
+	AttachedKind string       `json:"attachedKind,omitempty"`
+	Name         string       `json:"name"`
+	State        SessionState `json:"state"`
+	Error        string       `json:"error,omitempty"`
+	Cols         int          `json:"cols"`
+	Rows         int          `json:"rows"`
+	StartedAt    time.Time    `json:"startedAt"`
 }
 
 type RemoteFile struct {
@@ -620,18 +631,35 @@ type LocalPublicKey struct {
 
 // ChangeAuditEntry records a GUI/AI/CLI/MCP mutation for the audit timeline.
 type ChangeAuditEntry struct {
-	ID           string    `json:"id"`
-	Timestamp    time.Time `json:"timestamp"`
-	Source       string    `json:"source"`
-	Operation    string    `json:"operation"`
-	Target       string    `json:"target"`
-	SessionID    string    `json:"sessionId,omitempty"`
-	HostLabel    string    `json:"hostLabel,omitempty"`
-	Outcome      string    `json:"outcome"`
-	Verification string    `json:"verification,omitempty"`
-	DurationMs   int64     `json:"durationMs,omitempty"`
-	Detail       string    `json:"detail,omitempty"`
-	BackupPath   string    `json:"backupPath,omitempty"`
+	ID           string        `json:"id"`
+	Timestamp    time.Time     `json:"timestamp"`
+	Source       string        `json:"source"`
+	Operation    string        `json:"operation"`
+	Target       string        `json:"target"`
+	SessionID    string        `json:"sessionId,omitempty"`
+	HostLabel    string        `json:"hostLabel,omitempty"`
+	Outcome      string        `json:"outcome"`
+	Verification string        `json:"verification,omitempty"`
+	DurationMs   int64         `json:"durationMs,omitempty"`
+	Detail       string        `json:"detail,omitempty"`
+	BackupPath   string        `json:"backupPath,omitempty"`
+	Runbook      *RunbookAudit `json:"runbook,omitempty"`
+}
+
+// RunbookAudit keeps the exact citation and observed result without storing
+// commands, terminal output, absolute paths or AI conversations.
+type RunbookAudit struct {
+	RootID       string `json:"rootId,omitempty"`
+	RelPath      string `json:"relPath"`
+	Revision     string `json:"revision"`
+	StartLine    int    `json:"startLine"`
+	EndLine      int    `json:"endLine"`
+	Mode         string `json:"mode"`
+	InspectionID string `json:"inspectionId,omitempty"`
+	ExitCode     *int   `json:"exitCode,omitempty"`
+	Review       string `json:"review,omitempty"`
+	ReviewedAt   string `json:"reviewedAt,omitempty"`
+	Note         string `json:"note,omitempty"`
 }
 
 // OnePasswordVault describes a vault accessible to the local 1Password CLI.

@@ -1,9 +1,11 @@
 import { useMemo, useRef, useState } from "react";
 import { ArrowDownToLine, ArrowUpFromLine, ChevronRight, RefreshCw, Search } from "lucide-react";
-import { useTransfers, type TransferHistoryItem } from "../../hooks/useTransfers";
-import { inTransferScope, retrySessionId, retryTargets } from "../../utils/transferScope";
+import { useTransfers, type RetryConflict, type TransferHistoryItem } from "../../hooks/useTransfers";
+import { inTransferScope, retrySessionId, retryTargets, transferHost } from "../../utils/transferScope";
+import { formatFileSize } from "../../utils/format";
 import { t, type LangKey } from "../../i18n";
 import { ResultPager } from "../ResultPager";
+import { ConfirmDialog } from "../modals/ConfirmDialog";
 
 const pageSize = 8;
 const statusLabels = {
@@ -11,7 +13,17 @@ const statusLabels = {
   failed: "transferFailed",
   cancelled: "transferCancelled",
 } as const;
-type RetryState = "transferRetrying" | "transferRetryDone" | "transferRetryError";
+type RetryState = {
+  label: "transferRetrying" | "transferRetryDone" | "transferRetryError" | "transferRetrySourceChanged";
+  detail?: string;
+};
+type RetryPrompt = {
+  item: TransferHistoryItem;
+  choice?: string;
+  conflict: RetryConflict;
+  host: string;
+  changed: boolean;
+};
 
 function HistoryRow({ item, lang, origin, dateFormat, expanded, onToggle, retryState, onRetry }: {
   item: TransferHistoryItem;
@@ -23,18 +35,18 @@ function HistoryRow({ item, lang, origin, dateFormat, expanded, onToggle, retryS
   retryState?: RetryState;
   onRetry: (choice?: string) => void;
 }) {
-  const { sessions } = useTransfers();
+  const { sessions = [] } = useTransfers();
   const [choice, setChoice] = useState("");
   const Direction = item.direction === "upload" ? ArrowUpFromLine : ArrowDownToLine;
   const canRetry = !item.ok && item.retryable && item.sourcePath && item.targetPath;
-  const needsChoice = canRetry && sessions && !retrySessionId(item, sessions);
+  const needsChoice = canRetry && !retrySessionId(item, sessions);
   const candidates = needsChoice ? retryTargets(item, sessions) : [];
   const selected = candidates.find(session => session.id === choice);
-  const pending = retryState === "transferRetrying";
+  const pending = retryState?.label === "transferRetrying";
   const paths: [LangKey, string | undefined][] = [
     ["transferSource", item.sourcePath], ["transferTarget", item.targetPath],
   ];
-  if (origin) paths.unshift(["transferOrigin", origin]);
+  if (origin || needsChoice) paths.unshift(["transferOrigin", origin || transferHost(item) || item.sessionId]);
   if (!item.sourcePath && !item.targetPath) paths.push(["transferPath", item.path]);
   return (
     <div className="xfer-history-row" data-status={item.status}>
@@ -64,21 +76,26 @@ function HistoryRow({ item, lang, origin, dateFormat, expanded, onToggle, retryS
         <dl>{paths.map(([label, path]) => path && (
           <div key={label}><dt>{t(lang, label)}</dt><dd>{path}</dd></div>
         ))}</dl>
-        {item.error && <div className="xfer-history-error">{item.error}</div>}
+        {item.error && <div className="xfer-history-error">
+          {item.error.includes("GX_RETRY_SOURCE_CHANGED:") ? t(lang, "transferRetrySourceChanged") : item.error}
+        </div>}
+        {needsChoice && candidates.length > 0 && <div role="status" className="xfer-history-error">
+          {t(lang, item.endpointId && item.runtimeId ? "transferRetryChanged" : "transferRetryUnknown")}
+        </div>}
         {needsChoice && (candidates.length ? (
           <label className="xfer-retry-target">
             {t(lang, "transferRetryTarget")}
             <select value={selected?.id || ""} onChange={event => setChoice(event.target.value)} disabled={pending}>
               <option value="" disabled>{t(lang, "transferChooseTerminal")}</option>
               {candidates.map(session => (
-                <option key={session.id} value={session.id}>{session.title} · {session.id}</option>
+                <option key={session.id} value={session.id}>{transferHost(session) || session.title} · {session.id}</option>
               ))}
             </select>
           </label>
         ) : <div role="status" className="xfer-history-error">{t(lang, "transferReconnectFirst")}</div>)}
       </div>}
-      {retryState && <div role="status" className="xfer-retry-state" data-failed={retryState === "transferRetryError"}>
-        {t(lang, retryState)}
+      {retryState && <div role="status" className="xfer-retry-state" data-failed={retryState.label === "transferRetryError" || retryState.label === "transferRetrySourceChanged"}>
+        {t(lang, retryState.label)} {retryState.detail}
       </div>}
     </div>
   );
@@ -108,7 +125,8 @@ function HistoryList({ lang, sessionId, runtimeId = "", compact, onScopeChange }
   const [status, setStatus] = useState("");
   const [page, setPage] = useState(0);
   const [expanded, setExpanded] = useState<string>();
-  const [retries, setRetries] = useState<Record<string, RetryState>>({});
+  const [retries, setRetries] = useState<Record<string, RetryState | undefined>>({});
+  const [retryPrompts, setRetryPrompts] = useState<RetryPrompt[]>([]);
   const [confirmation, setConfirmation] = useState<number[]>();
   const [clearing, setClearing] = useState(false);
   const [error, setError] = useState("");
@@ -118,13 +136,14 @@ function HistoryList({ lang, sessionId, runtimeId = "", compact, onScopeChange }
   }), [lang]);
   const scoped = useMemo(() => history.filter(item => inTransferScope(item, sessionId, runtimeId)),
     [history, sessionId, runtimeId]);
+  const prompt = retryPrompts.find(entry => scoped.some(item => item.key === entry.item.key));
   const origins = useMemo(() => {
     const byJob = new Map<string, string>();
-    if (!sessionId) {
-      for (const item of scoped) {
-        const terminal = sessions?.find(session => inTransferScope(item, session.id, session.runtimeId));
-        byJob.set(item.key, terminal?.title ? `${terminal.title} · ${item.sessionId}` : item.sessionId);
-      }
+    for (const item of scoped) {
+      const exact = sessions?.find(session => session.id === item.sessionId);
+      if (sessionId && (exact || !item.host || retrySessionId(item, sessions || []))) continue;
+      const label = transferHost(item) || exact?.title;
+      byJob.set(item.key, label ? label + " · " + item.sessionId : item.sessionId);
     }
     return byJob;
   }, [scoped, sessionId, sessions]);
@@ -155,6 +174,7 @@ function HistoryList({ lang, sessionId, runtimeId = "", compact, onScopeChange }
         setStatus("");
         setExpanded(undefined);
         setRetries({});
+        setRetryPrompts([]);
         changePage(0);
       } else setError(t(lang, "transferHistoryChanged"));
     } catch (err) {
@@ -165,20 +185,44 @@ function HistoryList({ lang, sessionId, runtimeId = "", compact, onScopeChange }
     }
   };
 
-  const retry = async (item: TransferHistoryItem, choice?: string) => {
-    if (retries[item.key] === "transferRetrying") return;
-    const update = (state: RetryState) => setRetries(previous => ({ ...previous, [item.key]: state }));
+  const dismissPrompt = () => setRetryPrompts(current => current.filter(entry => entry !== prompt));
+  const retry = async (item: TransferHistoryItem, choice?: string, confirmed?: RetryConflict) => {
+    if (retries[item.key]?.label === "transferRetrying") return;
+    if (confirmed) dismissPrompt();
+    const update = (label?: RetryState["label"], detail?: string) => setRetries(previous => ({
+      ...previous, [item.key]: label && { label, detail },
+    }));
     update("transferRetrying");
     try {
-      update(await retryTransfer(item, choice) ? "transferRetryDone" : "transferRetryError");
-    } catch {
-      update("transferRetryError");
+      const outcome = await retryTransfer(item, choice, confirmed);
+      if (typeof outcome === "boolean") {
+        update(outcome ? "transferRetryDone" : "transferRetryError");
+        return;
+      }
+      const terminal = sessions?.find(session => session.id === outcome.sessionId);
+      const host = terminal && transferHost(terminal) || outcome.sessionId;
+      setRetryPrompts(current => [...current, { item, choice, host, conflict: outcome, changed: !!confirmed }]);
+      update();
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      if (detail.includes("GX_RETRY_SOURCE_CHANGED:")) update("transferRetrySourceChanged");
+      else update("transferRetryError", detail);
     }
   };
 
   if (compact && !scoped.length) return null;
   const content = (
     <section className="xfer-center-section xfer-history" aria-label={t(lang, "transferHistory")}>
+      {prompt && <ConfirmDialog key={prompt.conflict.overwriteVersion} locale={lang}
+        title={t(lang, "overwriteTitle")} confirmText={t(lang, "overwriteConfirm")}
+        body={(prompt.changed ? t(lang, "transferRetryFileChanged") + "\n" : "") + t(lang, "transferRetryOverwrite", {
+          host: t(lang, prompt.item.direction) + " · " + prompt.host,
+          source: prompt.item.sourcePath || "", target: prompt.item.targetPath || "",
+          size: formatFileSize(prompt.conflict.size),
+          time: prompt.conflict.modTime ? new Date(prompt.conflict.modTime).toLocaleString(lang) : "—",
+        })}
+        onClose={dismissPrompt}
+        onConfirm={() => retry(prompt.item, prompt.choice, prompt.conflict)} />}
       <div className="xfer-center-section-title">
         <span>{t(lang, "transferHistory")}</span>
         {onScopeChange && <select aria-label={t(lang, "transferHistoryScope")} value={sessionId ? "session" : "all"}

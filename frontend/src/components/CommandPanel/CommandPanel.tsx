@@ -1,10 +1,12 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import clsx from "clsx";
-import { Check, Command, Edit3, Play, Plus, Search, Trash2, Zap } from "lucide-react";
+import { BookOpen, Command, Edit3, Play, Plus, Search, Trash2, Zap } from "lucide-react";
 import { types } from "../../../wailsjs/go/models";
-import type { Tab } from "../../types";
+import type { RunbookLaunch, Tab } from "../../types";
 import { t } from "../../i18n";
 import { useActiveIndicator } from "../../hooks/useActiveIndicator";
+import { isRemoteSession, tabLabel } from "../../utils/sessionIdentity";
+import { commandTargetCount } from "../../utils/batchCommand";
 
 type CommandPanelProps = {
   commands: types.CommandTemplate[];
@@ -17,23 +19,19 @@ type CommandPanelProps = {
   onEdit: (cmd: types.CommandTemplate) => void;
   onDelete: (id: string) => void;
   onNew: () => void;
+  onOpenRunbooks?: (launch: RunbookLaunch) => void;
 };
 
 export function CommandPanel(props: CommandPanelProps) {
   const [query, setQuery] = useState("");
   const [category, setCategory] = useState("");
   const [target, setTarget] = useState("active");
-  const [ranId, setRanId] = useState("");
-  const ranTimerRef = useRef<number | null>(null);
   const categoryStripRef = useRef<HTMLDivElement>(null);
-  useEffect(() => () => {
-    if (ranTimerRef.current !== null) window.clearTimeout(ranTimerRef.current);
-  }, []);
   const connectedTabs = useMemo(
     () => props.tabs.filter((tab) => tab.type !== "markdown" && tab.state === "connected"),
     [props.tabs],
   );
-  const broadcastTabs = useMemo(() => connectedTabs.filter((tab) => !tab.local), [connectedTabs]);
+  const broadcastTabs = useMemo(() => connectedTabs.filter(isRemoteSession), [connectedTabs]);
   const categories = useMemo(() => {
     const seen = new Set<string>();
     const list: string[] = [];
@@ -62,13 +60,9 @@ export function CommandPanel(props: CommandPanelProps) {
     if (target === "all") props.onRunAll(cmd);
     else if (target === "active") props.onRun(cmd);
     else props.onRunInSession(cmd, target);
-    setRanId(cmd.id);
-    if (ranTimerRef.current !== null) window.clearTimeout(ranTimerRef.current);
-    ranTimerRef.current = window.setTimeout(() => {
-      ranTimerRef.current = null;
-      setRanId("");
-    }, 950);
   };
+  const runLabel = t(props.locale, target === "all" ? "runAll" : "run");
+  const newLabel = t(props.locale, "newCommand");
   const canRun = target === "all" ? broadcastTabs.length > 0 : target === "active" ? !!props.active && props.active.state === "connected" && props.active.type !== "markdown" : connectedTabs.some((tab) => tab.id === target);
 
   return (
@@ -78,17 +72,25 @@ export function CommandPanel(props: CommandPanelProps) {
           <span className="panel-page-icon"><Command size={14} /></span>
           <span><strong>{t(props.locale, "cmd")}</strong><small>{t(props.locale, "commandTemplateCount", { count: `${filtered.length}/${props.commands.length}` })}</small></span>
         </div>
-        <button className="panel-page-primary" onClick={props.onNew}><Plus size={12} /> {t(props.locale, "newCommand")}</button>
+        <div className="panel-page-actions">
+          {props.onOpenRunbooks && <button type="button" className="panel-page-primary" onClick={() => props.onOpenRunbooks?.({
+            query: query.trim(), sessionId: target === "active" ? props.active?.id : target === "all" ? undefined : target,
+          })}><BookOpen size={13} />{t(props.locale, "runbookTitle")}</button>}
+          <button type="button" className="panel-page-primary" aria-label={newLabel} title={newLabel} onClick={props.onNew}>
+            <Plus size={13} /><span>{newLabel}</span>
+          </button>
+        </div>
       </div>
       <div className="flex gap-2">
         <label className="relative flex-1 min-w-0">
           <Search size={12} className="absolute left-2 top-1/2 -translate-y-1/2 text-muted" />
-          <input className="input compact-input w-full command-search-input" value={query} onChange={(event) => setQuery(event.target.value)} placeholder={t(props.locale, "search")} />
+          <input className="input compact-input w-full command-search-input" value={query} onChange={(event) => setQuery(event.target.value)} aria-label={t(props.locale, "search")} placeholder={t(props.locale, "search")} />
         </label>
         <select className="input compact-input min-w-0 max-w-[45%]" value={target} onChange={(event) => setTarget(event.target.value)} title={t(props.locale, "runTarget")}>
           <option value="active">{t(props.locale, "activeSession")}</option>
-          <option value="all">{t(props.locale, "allSshCount", { count: String(broadcastTabs.length) })}</option>
-          {connectedTabs.map((tab) => <option key={tab.id} value={tab.id}>{tab.title}</option>)}
+          <option value="all">{t(props.locale, "allSshCount", { count: commandTargetCount(props.locale, broadcastTabs) })}</option>
+          {target !== "active" && target !== "all" && !canRun && <option value={target} disabled>{t(props.locale, "targetSessionDisconnected")}</option>}
+          {connectedTabs.map((tab) => <option key={tab.id} value={tab.id}>{tabLabel(tab)}</option>)}
         </select>
       </div>
       {categories.length > 0 && (
@@ -136,11 +138,13 @@ export function CommandPanel(props: CommandPanelProps) {
               <div className="panel-item-meta">{cmd.command}</div>
             </div>
             <div className="panel-item-actions">
-              <button className="mini-btn" disabled={!canRun} onClick={(event) => { event.stopPropagation(); run(cmd); }} title={target === "all" ? t(props.locale, "runAll") : t(props.locale, "run")}>
-                {ranId === cmd.id ? <span className="action-feedback-pop"><Check size={10} /></span> : target === "all" ? <Zap size={10} /> : <Play size={10} />}
+              <button className="mini-btn" disabled={!canRun} onClick={() => run(cmd)} title={runLabel} aria-label={runLabel + " · " + cmd.name}>
+                {target === "all" ? <Zap size={10} /> : <Play size={10} />}
               </button>
-              <button className="mini-btn" onClick={(event) => { event.stopPropagation(); props.onEdit(new types.CommandTemplate(cmd)); }}><Edit3 size={10} /></button>
-              <button className="mini-btn danger" onClick={(event) => { event.stopPropagation(); props.onDelete(cmd.id); }}><Trash2 size={10} /></button>
+              <button className="mini-btn" title={t(props.locale, "editCommand")} aria-label={t(props.locale, "editCommand") + " · " + cmd.name}
+                onClick={() => props.onEdit(new types.CommandTemplate(cmd))}><Edit3 size={10} /></button>
+              <button className="mini-btn danger" title={t(props.locale, "delete")} aria-label={t(props.locale, "delete") + " · " + cmd.name}
+                onClick={() => props.onDelete(cmd.id)}><Trash2 size={10} /></button>
             </div>
           </div>
         ))}

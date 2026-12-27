@@ -67,14 +67,20 @@ export function LogsPanel(props: { locale: string; onOpenLog: (name: string, ses
             <div className="flex items-center gap-1.5 pb-1.5 text-[10px] font-semibold text-muted"><Activity size={11} />{t(props.locale, "recentActivity")}</div>
             <div className="panel-list max-h-48 overflow-auto rounded border border-border/50">
               {props.activities.slice(0, 20).map((item, index) => {
-                const icon = item.phase === "started" ? <Loader2 size={11} className="animate-spin" /> : item.phase === "failed" ? <AlertCircle size={11} className="text-bad" /> : item.phase === "unverified" ? <AlertCircle size={11} className="text-warn" /> : <CheckCircle2 size={11} className="text-ok" />;
+                const icon = item.phase === "started" ? <Loader2 size={11} className="animate-spin" /> : item.phase === "failed" ? <AlertCircle size={11} className="text-bad" /> : item.phase === "completed" ? <CheckCircle2 size={11} className="text-ok" /> : <AlertCircle size={11} className="text-warn" />;
                 const summary = item.command || item.tool || (item.source === "ai" ? "AI" : "CLI");
                 return (
                   <div key={`${item.activityId}-${item.phase}-${item.timestamp}-${index}`} className="panel-item">
                     <span className="panel-item-icon">{icon}</span>
                     <div className="panel-item-copy">
                       <div className="panel-item-title">{item.source.toUpperCase()} · {item.title || item.sessionId}</div>
-                      <div className="panel-item-meta" title={summary}>{summary}{item.phase === "unverified" && ` · ${t(props.locale, "execSummaryUnverified")}`}{item.durationMs ? ` · ${item.durationMs}ms` : ""}{item.error ? ` · ${item.error}` : ""}</div>
+                      <div className="panel-item-meta" title={summary}>
+                        {summary}
+                        {item.phase === "unverified" && ` · ${t(props.locale, "execSummaryUnverified")}`}
+                        {item.phase === "cancelled" && ` · ${t(props.locale, "execSummaryItemCancelled")}`}
+                        {item.durationMs ? ` · ${item.durationMs}ms` : ""}
+                        {item.error ? ` · ${item.error}` : ""}
+                      </div>
                     </div>
                   </div>
                 );

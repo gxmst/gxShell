@@ -130,7 +130,7 @@ func (a *App) handleCliTransfer(w http.ResponseWriter, r *http.Request) {
 		writeCliError(w, http.StatusBadGateway, "daemon", "SFTP is unavailable")
 		return
 	}
-	sessionID, _, err := a.cliSessionForProfile(profile.ID)
+	sessionID, _, err := a.cliSessionForProfile(r.Context(), profile.ID, profile.EndpointID)
 	if err != nil {
 		writeCliError(w, http.StatusBadGateway, "connect", "failed to connect: "+err.Error())
 		return
@@ -206,7 +206,7 @@ func (a *App) handleCliTransfer(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if req.Operation == "push" {
-		a.rememberCliUploadedFile(profile.ID, req.RemotePath, uploadInfo)
+		a.rememberCliUploadedFile(profile, req.RemotePath, uploadInfo)
 	}
 	payload := map[string]any{
 		"outcome": "succeeded", "operation": req.Operation, "server": alias,
@@ -369,18 +369,23 @@ func (a *App) handleCliCopy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	sourceSession, _, err := a.cliSessionForProfile(sourceProfile.ID)
+	sourceSession, _, err := a.cliSessionForProfile(r.Context(), sourceProfile.ID, sourceProfile.EndpointID)
 	if err != nil {
 		writeCliError(w, http.StatusBadGateway, "connect", "failed to connect source: "+err.Error())
 		return
 	}
-	destinationSession, _, err := a.cliSessionForProfile(destinationProfile.ID)
+	destinationSession, _, err := a.cliSessionForProfile(r.Context(), destinationProfile.ID, destinationProfile.EndpointID)
 	if err != nil {
 		writeCliError(w, http.StatusBadGateway, "connect", "failed to connect destination: "+err.Error())
 		return
 	}
 	a.announceCliSession(sourceSession)
 	a.announceCliSession(destinationSession)
+	// The second handshake may have outlived the first alias's saved route.
+	if !a.cliTargetCurrent(sourceProfile.ID, sourceProfile.EndpointID) {
+		writeCliError(w, http.StatusBadGateway, "connect", "source SSH target changed")
+		return
+	}
 	result, err := a.sftp.CopyRemoteFile(r.Context(), sourceSession, req.SourcePath, destinationSession, req.DestinationPath, nil)
 	if err != nil {
 		writeCliError(w, http.StatusBadGateway, "sftp", err.Error())
@@ -457,7 +462,7 @@ func (a *App) openCliTunnel(w http.ResponseWriter, r *http.Request) {
 	if r.Context().Err() != nil {
 		return
 	}
-	sessionID, _, err := a.cliSessionForProfile(profile.ID)
+	sessionID, _, err := a.cliSessionForProfile(r.Context(), profile.ID, profile.EndpointID)
 	if err != nil {
 		writeCliError(w, http.StatusBadGateway, "connect", "failed to connect: "+err.Error())
 		return

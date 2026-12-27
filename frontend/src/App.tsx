@@ -1,6 +1,7 @@
 import clsx from "clsx";
 import "./workbench-styles.css";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import type { RunbookLaunch } from "./types";
 import { types } from "../wailsjs/go/models";
 import { ClearChangeAudit, ListChangeAudit, ListLocalShells, OpenConnectionWindow, OpenDockerExecTerminal, OpenSettingsWindow, FinishQuickConnection, TakeQuickConnection, OpenSessionPanel, OpenRemoteDocumentWindow, AnswerKeyboardInteractive, ApplyBackup, CloseWindow, CreateCommand, DeleteCommand, ExportProfiles, ImportOpenSSHConfig, ImportProfiles, IsRecording, ListCommands, OpenDataDir, ReadLocalFile, ReadLogFile, ReadRemoteTextFile, RegisterApprovalPanel, RevokeCliTrust, SendCommandToTerminal, StartMonitor, StartRecording, StopRecording, UpdateCommand, UpdateProfile } from "../wailsjs/go/app/App";
 import type { ConnectionForm } from "./components/ConnectionWindow/ConnectionWindow";
@@ -11,6 +12,7 @@ import { useProfiles } from "./hooks/useProfiles";
 import { useTerminal, type AppContextMenu, type TerminalPasteRequest } from "./hooks/useTerminal";
 import { useTerminalOutputFlow, useTerminalOutputReplay } from "./hooks/useTerminalOutputFlow";
 import { useSessions } from "./hooks/useSessions";
+import { useWorkbenchTabs } from "./hooks/useWorkbenchTabs";
 import { useSessionWindows } from "./hooks/useSessionWindows";
 import { ShowWorkbench } from "../wailsjs/go/app/App";
 import { useAppFileEvents } from "./hooks/useAppFileEvents";
@@ -26,16 +28,17 @@ import { useRenderedLinkGuard } from "./hooks/useRenderedLinkGuard";
 import { Sidebar } from "./components/Sidebar/Sidebar";
 import { AppTopBar } from "./components/AppTopBar/AppTopBar";
 import { TabBar } from "./components/TabBar/TabBar";
-import { orderTabs } from "./components/TabBar/tabLayout";
+import { filterTabsByHost, tabHostKey } from "./components/TabBar/tabLayout";
 import { TerminalArea } from "./components/TerminalArea/TerminalArea";
 import { NativeTerminalHost } from "./components/NativeTerminal/NativeTerminalHost";
 import { CommandModal } from "./components/modals/CommandModal";
 import { CommandVarsDialog } from "./components/modals/CommandVarsDialog";
 import { DeployKeyDialog } from "./components/modals/DeployKeyDialog";
 import { DiffModal } from "./components/MarkdownViewer/DiffModal";
-import { extractPlaceholderSpecs, resolveCommandContext, type CommandPlaceholder } from "./utils/commandVars";
+import { detectEol } from "./utils/eol";
+import { extractPlaceholderSpecs, fillPlaceholders, usesCommandDirectory, type CommandContext, type CommandPlaceholder } from "./utils/commandVars";
 import { isDangerousProdCommand, isProdProfile } from "./utils/prodGuard";
-import { compileAlertPatterns, TerminalAlertTracker } from "./utils/terminalAlerts";
+import { useTerminalAlerts } from "./hooks/useTerminalAlerts";
 import { SecretModal } from "./components/modals/SecretModal";
 import { UnsavedChangesDialog } from "./components/modals/UnsavedChangesDialog";
 import { KeyboardInteractiveDialog, type KiRequest } from "./components/modals/KeyboardInteractiveDialog";
@@ -54,11 +57,11 @@ import { BackupModal } from "./components/modals/BackupModal";
 import { PanelsTopLeft } from "lucide-react";
 import type { DocumentOutline } from "./utils/documentPresentation";
 import { shellQuote } from "./utils/shellQuote";
-import { t, type LangKey } from "./i18n";
-import { formatAutomationTerminalEvent } from "./utils/automation";
+import { paletteGroupLabel, t, type LangKey } from "./i18n";
+import { AutomationResults, type AutomationSummary, executionSummaryTitle, formatAutomationTerminalEvent } from "./utils/automation";
 import { CliApprovalQueue } from "./components/CliApprovalQueue/CliApprovalQueue";
 import { PasteConfirmDialog } from "./components/modals/PasteConfirmDialog";
-import { isHostTerminal, isRemoteSession } from "./utils/sessionIdentity";
+import { isHostTerminal, isRemoteSession, matchesEndpoint, sameLiveSession, sessionProfile, sessionTargetLabel, tabLabel, workbenchTabKey } from "./utils/sessionIdentity";
 import { sameTerminalPasteTargets, terminalPasteTargets } from "./utils/terminalPaste";
 import { TextInputDialog } from "./components/modals/TextInputDialog";
 import { ActivityCenter } from "./components/ActivityCenter/ActivityCenter";
@@ -68,9 +71,13 @@ import { appThemes, themeDisplayName } from "./constants";
 import { createDefaultActionRegistry, type ActionContext } from "./actions/actionRegistry";
 import { PanelLeftOpen, Type as TypeIcon } from "lucide-react";
 import { BatchCommandDialog, type BatchCommandRequest } from "./components/modals/BatchCommandDialog";
-import { sendBatchCommandDetailed, type BatchCommandOptions, type ExecutionSummary } from "./utils/batchCommand";
+import { sameBatchTarget, sameBatchTargets, sendBatchCommandDetailed, type BatchCommandOptions, type ExecutionSummary } from "./utils/batchCommand";
+import { commandTarget, sendCheckedCommand } from "./utils/terminalCommand";
 import { ShortcutHelpDialog } from "./components/modals/ShortcutHelpDialog";
 import { useAnimatedPresence } from "./hooks/useAnimatedPresence";
+import { hasActiveOverlay, subscribeOverlays } from "./utils/overlayManager";
+
+const RunbookDialog = lazy(() => import("./components/Runbooks/RunbookDialog"));
 
 function App() {
   const {
@@ -125,17 +132,17 @@ function App() {
   const [commandModal, setCommandModal] = useState<types.CommandTemplate | null>(null);
   const [deleteProfileRequest, setDeleteProfileRequest] = useState<{ id: string; name: string } | null>(null);
   const [deleteCommandRequest, setDeleteCommandRequest] = useState<{ id: string; name: string } | null>(null);
-  const [commandVars, setCommandVars] = useState<{ commandName: string; template: string; placeholders: string[]; placeholderSpecs: CommandPlaceholder[]; send: (command: string) => void } | null>(null);
+  const [commandVars, setCommandVars] = useState<{ commandName: string; template: string; context: CommandContext; placeholders: string[]; placeholderSpecs: CommandPlaceholder[]; send: (command: string) => void } | null>(null);
   const [prodCommandConfirm, setProdCommandConfirm] = useState<{ commandName: string; command: string; targetTitle: string; run: () => Promise<void> } | null>(null);
   const [auditEntries, setAuditEntries] = useState<types.ChangeAuditEntry[]>([]);
+  const auditRevision = useRef(0);
+  const auditDuringClear = useRef<Set<string> | null>(null);
   const [localShells, setLocalShells] = useState<types.LocalShellOption[]>([]);
   const localShellsLoadedRef = useRef(false);
   const [deployKeyTab, setDeployKeyTab] = useState<Tab | null>(null);
-  const [compareDiff, setCompareDiff] = useState<{ leftTitle: string; rightTitle: string; leftText: string; rightText: string } | null>(null);
-  const [watchedTabIds, setWatchedTabIds] = useState<string[]>([]);
-  const watchedTabIdsRef = useRef<string[]>([]);
-  watchedTabIdsRef.current = watchedTabIds;
-  const alertTrackerRef = useRef(new TerminalAlertTracker());
+  const [compareDiff, setCompareDiff] = useState<{ leftTitle: string; rightTitle: string; leftText: string; rightText: string; leftEol: string; rightEol: string } | null>(null);
+  const markdownDraftsRef = useRef<Record<string, { text: string; eol: string }>>({});
+  const comparisonRequest = useRef(0);
   const [globalSearchOpen, setGlobalSearchOpen] = useState(false);
   const [terminalSearchOpen, setTerminalSearchOpen] = useState(false);
   const [terminalSearch, setTerminalSearch] = useState("");
@@ -144,22 +151,36 @@ function App() {
   const [terminalSearchTab, setTerminalSearchTab] = useState("");
   const [terminalSearchResult, setTerminalSearchResult] = useState<{ id: string; index: number; count: number } | null>(null);
   const [sidebarCollapsed, setSidebarCollapsed] = usePersistedState("gx:sidebarCollapsed", false);
+  const [zenMode, setZenMode] = useState(false);
+  // Explicit navigation should reveal the requested panel. Automatic tab
+  // changes still use requestDrawer and respect the user's collapsed layout.
+  const showDrawer = useCallback((next: Drawer) => {
+    setZenMode(false);
+    setSidebarCollapsed(false);
+    requestDrawer(next);
+  }, [requestDrawer, setSidebarCollapsed]);
   const openSettingsWindow = useCallback(() => {
-    void OpenSettingsWindow(tr("settings")).catch(() => {
-      requestDrawer("settings");
-      setSidebarCollapsed(false);
-    });
-  }, [requestDrawer, setSidebarCollapsed, tr]);
+    void OpenSettingsWindow(tr("settings")).catch(() => showDrawer("settings"));
+  }, [showDrawer, tr]);
   const [replay, setReplay] = useState<string | null>(null);
   const [logViewer, setLogViewer] = useState<{ name: string; content: string } | null>(null);
+  const logRequest = useRef(0);
+  const dismissViewer = useCallback(() => {
+    logRequest.current++;
+    setLogViewer(null);
+    setReplay(null);
+  }, []);
   const { floatingTabIds, floatingTabIdsRef, detach, dock, prune, onSessionReplaced } = useSessionWindows(notify);
-  const [splitPane, setSplitPane] = useState<SplitPane | null>(null);
+  const [requestedScope, setRequestedScope] = useState("");
+  const [storedSplit, setSplitPane] = useState<SplitPane | null>(null);
+  const [zoomedPane, setZoomedPane] = useState("");
   const layoutTabsRef = useRef<Tab[]>([]);
   const [ctxMenu, setCtxMenu] = useState<AppContextMenu | null>(null);
   const ctxMenuPresence = useAnimatedPresence(ctxMenu);
   const visibleCtxMenu = ctxMenuPresence.rendered;
   const [pasteRequest, setPasteRequest] = useState<TerminalPasteRequest | null>(null);
   const [batchCommandRequest, setBatchCommandRequest] = useState<BatchCommandRequest | null>(null);
+  const [runbook, setRunbook] = useState<RunbookLaunch | null>(null);
   const [batchCommandProgress, setBatchCommandProgress] = useState({ running: false, sent: 0, total: 0 });
   const [executionSummary, setExecutionSummary] = useState<ExecutionSummary | null>(null);
   const executionSummaryTimer = useRef<number | null>(null);
@@ -188,7 +209,6 @@ function App() {
   const batchCommandAbort = useRef<AbortController | null>(null);
   const [renameTabRequest, setRenameTabRequest] = useState<Tab | null>(null);
   const [activityCenterOpen, setActivityCenterOpen] = useState(false);
-  const [zenMode, setZenMode] = useState(false);
   const [windowMaximized, setWindowMaximized] = useState(false);
   const [fontSizeHud, setFontSizeHud] = useState<number | null>(null);
   const fontSizeHudTimer = useRef<number | null>(null);
@@ -202,6 +222,7 @@ function App() {
   const recordingCheckedRef = useRef<Set<string>>(new Set());
   const [automationActivity, setAutomationActivity] = useState<Record<string, AutomationIndicator>>({});
   const [activityHistory, setActivityHistory] = useState<AutomationActivityRecord[]>([]);
+  const [automationResults] = useState(() => new AutomationResults());
   const [cliApprovals, setCliApprovals] = useState<CliApprovalEvent[]>([]);
   const automationRunningRef = useRef<Record<string, Map<string, AutomationIndicator["source"]>>>({});
   const automationClearTimers = useRef<Record<string, number>>({});
@@ -238,6 +259,10 @@ function App() {
       return prev;
     });
   }, []);
+  const handleMarkdownDraftChange = useCallback((id: string, text: string | null, eol: string) => {
+    if (text === null) delete markdownDraftsRef.current[id];
+    else markdownDraftsRef.current[id] = { text, eol };
+  }, []);
 
   useEffect(() => {
     const hide = () => setCtxMenu(null);
@@ -245,21 +270,25 @@ function App() {
     return () => window.removeEventListener("click", hide);
   }, []);
 
-  const terminalBridge = useRef<{ disposeTerminal: (id: string) => void }>({ disposeTerminal: () => undefined });
+  const terminalBridge = useRef<{ disposeTerminal: (id: string) => void; activateTab: (id: string, markerId?: number) => void }>({
+    disposeTerminal: () => undefined, activateTab: () => undefined,
+  });
   const sessions = useSessions({
     profiles: profileState.profiles,
     notify,
     reload: profileReload,
     disposeTerminal: (id) => terminalBridge.current.disposeTerminal(id),
+    floatingTabIds,
+    isTabInScope: (tab) => !requestedScope || tabHostKey(tab) === requestedScope,
+    onSelectExisting: (id) => terminalBridge.current.activateTab(id),
     onSessionReplaced,
     restoreWorkspace: profileSettings?.restoreWorkspace,
     language: profileSettings?.language,
     beforeCloseTab,
   });
   const {
-    tabs: sessionTabs,
+    sessionsHydrated,
     activeTab: sessionActiveTab,
-    active: sessionActive,
     setActiveTab: sessionSetActiveTab,
     setTabs: sessionSetTabs,
     restoreActiveTab: sessionRestoreActiveTab,
@@ -269,7 +298,7 @@ function App() {
     reopenClosedTab: sessionReopenClosedTab,
     connectLocal: sessionConnectLocal,
     connectLocalShell: sessionConnectLocalShell,
-    attachExternalSession: sessionAttachExternal,
+    openAttachedSession: sessionOpenAttached,
     connectProfile: sessionConnectProfile,
     closeTabs: sessionCloseTabs,
     closingTabs: sessionClosingTabs,
@@ -283,22 +312,54 @@ function App() {
     submitSecret: sessionSubmitSecret,
     setSecretRequest: sessionSetSecretRequest,
   } = sessions;
+  const { sessionTabs, sessionActive, mainTabs, visibleTabs, hostScope, mostRecentTab } = useWorkbenchTabs(
+    sessions.tabs, sessionActiveTab, floatingTabIds, requestedScope,
+  );
+  useLayoutEffect(() => {
+    if (hostScope !== requestedScope) setRequestedScope(hostScope);
+  }, [hostScope, requestedScope]);
   const tabsRef = useRef(sessionTabs);
   tabsRef.current = sessionTabs;
+  const actionTab = replay || logViewer ? undefined : sessionActive;
+  useEffect(dismissViewer, [dismissViewer, sessionActiveTab]);
   const activeTabIdRef = useRef(sessionActiveTab);
   activeTabIdRef.current = sessionActiveTab;
-  const splitPaneRef = useRef(splitPane);
-  splitPaneRef.current = splitPane;
-  // Whether any tab has ever been present, so persisted floating ids are not
-  // pruned against the empty list the first render always sees.
-  const hadTabsRef = useRef(false);
+  // Filtering and zoom only change presentation. Keep the complete layout for
+  // restore, workspace snapshots, and reconciliation after a reconnect.
+  const splitPane = useMemo(() => reconcileSplit(storedSplit, layoutTabsRef.current, sessionTabs, floatingTabIds),
+    [storedSplit, sessionTabs, floatingTabIds]);
+  useLayoutEffect(() => {
+    layoutTabsRef.current = sessionTabs;
+    if (storedSplit !== splitPane) setSplitPane(splitPane);
+  }, [sessionTabs, splitPane, storedSplit]);
+  const paneIds = splitPaneIds(splitPane);
+  const scopedSplit = paneIds.every(id => visibleTabs.some(tab => tab.id === id)) ? splitPane : null;
+  const activePane = scopedSplit && sessionActive && paneIds.includes(sessionActiveTab) ? workbenchTabKey(sessionActive) : "";
+  const zoomed = !!zoomedPane && zoomedPane === activePane;
+  const renderedSplit = activePane && !zoomed ? scopedSplit : null;
+  const splitPaneRef = useRef(renderedSplit);
+  splitPaneRef.current = renderedSplit;
+  useLayoutEffect(() => {
+    if (zoomedPane && !zoomed) setZoomedPane("");
+  }, [zoomedPane, zoomed]);
+  const visibleOutput = useMemo(() => {
+    const ids = new Set(floatingTabIds);
+    if (actionTab && actionTab.type !== "markdown") {
+      ids.add(actionTab.id);
+      const panes = splitPaneIds(renderedSplit);
+      if (panes.includes(actionTab.id)) panes.forEach(id => ids.add(id));
+    }
+    return ids;
+  }, [actionTab, floatingTabIds, renderedSplit]);
+  const visibleOutputRef = useRef(visibleOutput);
+  visibleOutputRef.current = visibleOutput;
   const previousSessionStates = useRef<Record<string, string>>({});
 
   useEffect(() => {
     const next: Record<string, string> = {};
     for (const tab of sessionTabs) {
       if (tab.local || tab.type === "markdown") continue;
-      const identity = tab.runtimeId || tab.profileId || tab.id;
+      const identity = workbenchTabKey(tab);
       next[identity] = tab.state;
       const previous = previousSessionStates.current[identity];
       if (!previous || previous === tab.state) continue;
@@ -313,11 +374,11 @@ function App() {
       };
       recordActivity({
         text: tab.error || stateText[tab.state] || tab.state,
-        title: tab.title,
+        title: tabLabel(tab),
         tone: severity,
         category: "connection",
         scope: identity,
-        scopeLabel: tab.title,
+        scopeLabel: tabLabel(tab),
         dedupeKey: `connection-state:${identity}:${tab.state}`,
         toast: false,
       });
@@ -325,55 +386,30 @@ function App() {
     previousSessionStates.current = next;
   }, [tr, recordActivity, sessionTabs]);
 
-  const prodProfileIds = useMemo(
-    () => new Set(profileState.profiles.filter(isProdProfile).map((p) => p.id)),
-    [profileState.profiles],
-  );
   const profileById = useMemo(
     () => new Map(profileState.profiles.map((p) => [p.id, p])),
     [profileState.profiles],
   );
+  const prodSessionIds = useMemo(() => new Set(sessionTabs
+    .filter(tab => isProdProfile(sessionProfile(tab, profileById.get(tab.profileId))))
+    .map(tab => tab.id)), [sessionTabs, profileById]);
   const getSessionProdInfo = useCallback((sessionId: string) => {
     const tab = tabsRef.current.find((item) => item.id === sessionId);
-    const profile = tab ? profileById.get(tab.profileId) : undefined;
-    return { isProd: isProdProfile(profile), name: tab?.title };
-  }, [profileById]);
+    const address = tab && !tab.local ? sessionTargetLabel(tab, profileById.get(tab.profileId), lang) : tab?.title;
+    const name = tab?.displayTitle && address && address !== tab.title ? tab.displayTitle + " · " + address : tab?.displayTitle || address;
+    return { isProd: prodSessionIds.has(sessionId), name };
+  }, [lang, prodSessionIds, profileById]);
 
   const {
-    connectedSshTabs, connectedSshCount, excludedProdCount, includeProd, toggleIncludeProd,
+    connectedSshTabs, batchTargets, broadcastTargets, connectedSshCount, excludedProdCount, includeProd, toggleIncludeProd,
     broadcastAvailable, broadcastRef, broadcastInput, handleToggleBroadcast, handleSendBroadcast,
-  } = useTerminalBroadcast(sessionTabs, floatingTabIds, notify, tr, showExecutionSummary, prodProfileIds);
+  } = useTerminalBroadcast(sessionTabs, floatingTabIds, notify, tr, showExecutionSummary, profileById);
 
-  const toggleWatchTab = useCallback((tabId: string) => {
-    setWatchedTabIds((prev) => {
-      const adding = !prev.includes(tabId);
-      if (adding) {
-        try {
-          if (typeof Notification !== "undefined" && Notification.permission === "default") {
-            void Notification.requestPermission();
-          }
-        } catch { /* ignore notification permission errors */ }
-      }
-      return adding ? [...prev, tabId] : prev.filter((id) => id !== tabId);
-    });
-  }, []);
-  useEffect(() => {
-    const alive = new Set(sessionTabs.map((tab) => tab.id));
-    const connected = new Set(sessionTabs.filter((tab) => tab.state === "connected").map((tab) => tab.id));
-    alertTrackerRef.current.prune(connected);
-    setWatchedTabIds((prev) => {
-      const next = prev.filter((id) => alive.has(id));
-      return next.length === prev.length ? prev : next;
-    });
-  }, [sessionTabs]);
-  const compiledAlerts = useMemo(
-    () => compileAlertPatterns(profileSettings?.terminal?.alertKeywords),
-    [profileSettings?.terminal?.alertKeywords],
-  );
-  const compiledAlertsRef = useRef(compiledAlerts);
-  compiledAlertsRef.current = compiledAlerts;
-  const notifyOnLongRef = useRef(Boolean(profileSettings?.terminal?.notifyOnLongCommand));
-  notifyOnLongRef.current = Boolean(profileSettings?.terminal?.notifyOnLongCommand);
+  const navigateTerminal = useCallback((id: string, markerId?: number) => terminalBridge.current.activateTab(id, markerId), []);
+  const { commands: shellCommands, watchedTabIds, toggleWatchTab, onShellCommand, trackOutput } = useTerminalAlerts({
+    tabs: sessionTabs, visible: visibleOutputRef, keywords: profileSettings?.terminal?.alertKeywords,
+    automatic: profileSettings?.terminal?.notifyOnLongCommand, tr, navigate: navigateTerminal, notify, recordActivity,
+  });
 
   // Drop recording flags for sessions that no longer exist (closed/disconnected).
   useEffect(() => {
@@ -410,7 +446,7 @@ function App() {
         setRecordingIds((prev) => prev.filter((id) => id !== sessionId));
         notify(t(profileSettings?.language || "en", "recordingSaved", { name: file }), "success");
       } else {
-        const title = tab.title || "session";
+        const title = tabLabel(tab) || "session";
         await StartRecording(sessionId, title);
         setRecordingIds((prev) => prev.includes(sessionId) ? prev : [...prev, sessionId]);
         notify(t(profileSettings?.language || "en", "recordingStarted"), "info");
@@ -436,8 +472,8 @@ function App() {
       const tab = tabsRef.current.find((item) => item.id === sessionId);
       if (!isRemoteSession(tab)) return;
       const dir = path.replace(/\/+$/, "").replace(/\/[^/]*$/, "") || "/";
-      sessionSetActiveTab(sessionId);
-      requestDrawer("sftp");
+      activateTab(sessionId);
+      showDrawer("sftp");
       sftpRefreshSftp(dir, sessionId);
     },
   };
@@ -453,14 +489,94 @@ function App() {
     return terminal ? [[tab.id, terminal]] : [];
   })), [sessionTabs, terminalPreferences]);
   const acknowledgeOutput = useTerminalOutputFlow();
+  // Restored window IDs can arrive before ListSessions renders their hosts.
+  // Attach each mirror once the corresponding DOM node is available.
+  const detachedIds = useMemo(() => {
+    const mounted = floatingTabIds.filter(id => sessionTabs.some(tab => tab.id === id));
+    return mounted.length === floatingTabIds.length ? floatingTabIds : mounted;
+  }, [floatingTabIds, sessionTabs]);
   const activeTerminal = useTerminal(sessionActiveTab, activeIsTerminal, profileSettings, notify, {
-    splitPane, broadcastRef, linkHandlersRef, setContextMenu: setCtxMenu, onSearchResults: handleTerminalSearchResults,
-    onPasteRequest: setPasteRequest, terminalOverrides, detachedIds: floatingTabIds, onOutputConsumed: acknowledgeOutput,
-    getSessionProdInfo,
+    splitPane: renderedSplit, broadcastRef, linkHandlersRef, setContextMenu: setCtxMenu, onSearchResults: handleTerminalSearchResults,
+    onPasteRequest: setPasteRequest, terminalOverrides, detachedIds, onOutputConsumed: acknowledgeOutput,
+    getSessionProdInfo, onShellCommand,
   });
   const { adjustFontSize: terminalAdjustFontSize, resetFontSize: terminalResetFontSize, getCurrentDirectory: terminalGetCurrentDirectory } = activeTerminal;
   const { writeOutput, disposeTerminal, findNext, findPrev, focusTerminal, refitTerminal } = activeTerminal;
-  terminalBridge.current.disposeTerminal = disposeTerminal;
+  // Transfer input in the same commit as the active pane. Even a short timer
+  // can send the next key to the previously focused, still-mounted xterm.
+  const tabFocusRequest = useRef<{ id: string; keepFocus?: boolean }>();
+  const lastTerminal = useRef("");
+  useLayoutEffect(() => {
+    const id = actionTab && actionTab.type !== "markdown" ? actionTab.id : "";
+    const changed = lastTerminal.current !== id;
+    lastTerminal.current = id;
+    const request = tabFocusRequest.current;
+    tabFocusRequest.current = undefined;
+    if (!id) {
+      const focused = document.activeElement;
+      if (focused instanceof HTMLElement && focused.closest(".terminal-host .xterm")) focused.blur();
+      return;
+    }
+    if (request?.id === id ? request.keepFocus : !changed) return;
+    if (!hasActiveOverlay()) {
+      focusTerminal(id);
+      return;
+    }
+    // Palette actions run before their dialog unregisters. A later selection
+    // cancels this subscription before it can return focus to a stale pane.
+    const unsubscribe = subscribeOverlays(() => {
+      if (hasActiveOverlay()) return;
+      unsubscribe();
+      focusTerminal(id);
+    });
+    return () => {
+      unsubscribe();
+    };
+  });
+  const activateTab = useCallback((id: string, options: { keepFocus?: boolean; preserveSplit?: boolean } = {}) => {
+    const target = tabsRef.current.find((tab) => tab.id === id);
+    if (!target) {
+      notify(tr("navigationTabClosed"), "info");
+      return;
+    }
+    if (floatingTabIdsRef.current.includes(id)) {
+      sessionBeginFocusRequest();
+      void OpenTerminalWindow(id, tabLabel(target)).catch(error => notify(String(error), "error"));
+      return;
+    }
+    dismissViewer();
+    const split = splitPaneRef.current;
+    if (split && !options.preserveSplit && target.type !== "markdown" && !splitPaneIds(split).includes(id)) {
+      const ids = splitPaneIds(split);
+      ids[Math.max(0, ids.indexOf(activeTabIdRef.current))] = id;
+      setSplitPane(replaceSplitIds(split, ids));
+    }
+    tabFocusRequest.current = { id, keepFocus: options.keepFocus };
+    sessionSetActiveTab(id);
+    sessionSetTabs((items) => items.map((tab) => tab.id === id && tab.unread ? { ...tab, unread: false } : tab));
+  }, [dismissViewer, floatingTabIdsRef, notify, sessionBeginFocusRequest, sessionSetActiveTab, sessionSetTabs, tr]);
+  terminalBridge.current = {
+    disposeTerminal,
+    activateTab: (id, markerId) => {
+      activateTab(id);
+      if (markerId === undefined || floatingTabIdsRef.current.includes(id) || !tabsRef.current.some(tab => tab.id === id)) return;
+      requestAnimationFrame(() => {
+        if (activeTabIdRef.current === id && !activeTerminal.revealOutput(id, markerId)) notify(tr("shellOutputExpired"), "info");
+      });
+    },
+  };
+  const changeHostScope = useCallback((scope: string) => {
+    const candidates = filterTabsByHost(mainTabs, scope);
+    const target = mostRecentTab(candidates) || candidates[0];
+    if (!target) return;
+    setRequestedScope(scope);
+    activateTab(target.id, { preserveSplit: true });
+  }, [activateTab, mainTabs, mostRecentTab]);
+  const togglePaneZoom = useCallback(() => {
+    if (!activePane || !actionTab) return;
+    tabFocusRequest.current = { id: actionTab.id };
+    setZoomedPane(zoomed ? "" : activePane);
+  }, [activePane, actionTab, zoomed]);
   const {
     effectiveSidebarWidth, sidebarResizing, beginSidebarResize, resetSidebarResize,
     adjustSidebarWidth, sidebarPanelMin, sidebarPanelMax,
@@ -527,13 +643,12 @@ function App() {
   const handleTearOff = useCallback((tab: Tab) => {
     detach(tab.id);
     if (sessionActiveTab === tab.id) {
-      const remaining = sessionTabs.filter((t) => t.id !== tab.id && !floatingTabIdsRef.current.includes(t.id));
-      if (remaining.length > 0) {
-        sessionSetActiveTab(remaining[0].id);
-      }
+      const remaining = visibleTabs.filter(item => item.id !== tab.id);
+      const next = mostRecentTab(remaining) || remaining[0] || mainTabs.find(item => item.id !== tab.id);
+      sessionSetActiveTab(next?.id || "");
     }
     setTimeout(() => refitTerminal(tab.id), 50);
-  }, [refitTerminal, sessionActiveTab, sessionTabs, sessionSetActiveTab, detach, floatingTabIdsRef]);
+  }, [refitTerminal, sessionActiveTab, visibleTabs, mainTabs, mostRecentTab, sessionSetActiveTab, detach]);
 
   const handleDockFloating = useCallback((id: string) => {
     dock([id]);
@@ -544,25 +659,10 @@ function App() {
     return sessionReconnectTab(tab, { preserveActiveTab: true });
   }, [sessionReconnectTab]);
 
-  // Closing a tab that is floating must also clear its floating flag, and only
-  // when the close really happened: closeTab returns false when the disconnect
-  // confirmation was cancelled, and undocking a still-live session back into the
-  // main area is not what "cancel" means.
-  const closeTabForgettingFloating = useCallback(async (id: string) => {
-    if (!id) return;
-    if (await sessionCloseTab(id)) dock([id]);
-  }, [sessionCloseTab, dock]);
-
-
   useEffect(() => {
     const tabIds = new Set(sessionTabs.map((t) => t.id));
-    // The workspace restores asynchronously, so the first render sees an empty
-    // tab list. Pruning the persisted floating ids against it erased them before
-    // their tabs existed — which is why a floating layout never survived a
-    // restart. Once any tab has existed, pruning means "the user closed it".
-    if (tabIds.size === 0 && !hadTabsRef.current) return;
-    hadTabsRef.current = true;
-    prune(tabIds);
+    // A document or a CLI event may arrive before the initial session list.
+    if (sessionsHydrated) prune(tabIds);
     setAutomationActivity((prev) => {
       const next = Object.fromEntries(Object.entries(prev).filter(([id]) => tabIds.has(id)));
       return Object.keys(next).length === Object.keys(prev).length ? prev : next;
@@ -575,10 +675,7 @@ function App() {
         delete automationClearTimers.current[id];
       }
     }
-    const before = layoutTabsRef.current;
-    layoutTabsRef.current = sessionTabs;
-    setSplitPane((split) => reconcileSplit(split, before, sessionTabs, floatingTabIds));
-  }, [sessionTabs, floatingTabIds, prune]);
+  }, [sessionTabs, sessionsHydrated, prune]);
 
   const outputSessionIds = useMemo(() => sessionTabs.filter(tab => tab.type !== "markdown").map(tab => tab.id), [sessionTabs]);
   const receiveTerminalOutput = useTerminalOutputReplay(outputSessionIds, writeOutput);
@@ -587,10 +684,7 @@ function App() {
     const offData = EventsOn("terminal:data", (payload: { sessionId: string; data: string; seq?: number; outputOffset?: number; runtimeId?: string; generation?: number }) => {
       if (!sessionIsCurrentRuntimeEvent(payload)) return;
       receiveTerminalOutput(payload.sessionId, payload.data, payload.seq, payload.outputOffset);
-      const split = splitPaneRef.current;
-      const visibleInWorkspace = payload.sessionId === activeTabIdRef.current
-        || (splitPaneIds(split).includes(activeTabIdRef.current) && splitPaneIds(split).includes(payload.sessionId))
-        || floatingTabIdsRef.current.includes(payload.sessionId);
+      const visibleInWorkspace = visibleOutputRef.current.has(payload.sessionId);
       const userCanSeeOutput = document.visibilityState === "visible" && document.hasFocus() && visibleInWorkspace;
       if (!userCanSeeOutput) {
         sessionSetTabs((items) => {
@@ -603,89 +697,38 @@ function App() {
           return changed ? next : items;
         });
       }
-      const isWatched = watchedTabIdsRef.current.includes(payload.sessionId);
-      const patterns = compiledAlertsRef.current;
-      if (isWatched || notifyOnLongRef.current || patterns.length > 0) {
-        const match = alertTrackerRef.current.recordOutput(payload.sessionId, payload.data, Date.now(), patterns);
-        if (match && !userCanSeeOutput) {
-          const tab = tabsRef.current.find((item) => item.id === match.sessionId);
-          const title = tab?.title || match.sessionId;
-          const msg = tr("alertKeywordMatched", { host: title, keyword: match.keyword });
-          notify(msg, "info");
-          recordActivity({
-            title,
-            text: match.excerpt || msg,
-            tone: "warning",
-            category: "terminal",
-            scope: match.sessionId,
-            scopeLabel: title,
-            dedupeKey: `alert-kw:${match.sessionId}:${match.keyword}`,
-            toast: false,
-            actions: [{ id: "switch-tab", label: tr("switchToTab"), onClick: () => sessionSetActiveTab(match.sessionId) }],
-          });
-          try {
-            if (typeof Notification !== "undefined" && Notification.permission === "granted") {
-              new Notification(title, { body: msg });
-            }
-          } catch { /* ignore notification failures */ }
-        }
-      }
+      trackOutput(payload.sessionId, payload.data, payload.outputOffset);
     });
     const offNotice = EventsOn("terminal:notice", (payload: { message?: string }) => {
       if (payload?.message) notify(payload.message, "info");
     });
-    const quietTimer = window.setInterval(() => {
-      if (!alertTrackerRef.current.hasPending()) return;
-      const done = alertTrackerRef.current.collectQuietSessions(Date.now());
-      for (const sid of done) {
-        const wasWatched = watchedTabIdsRef.current.includes(sid);
-        if (!wasWatched && !notifyOnLongRef.current) continue;
-        const tab = tabsRef.current.find((item) => item.id === sid);
-        if (!tab || tab.state !== "connected") continue;
-        const split = splitPaneRef.current;
-        const visibleInWorkspace = sid === activeTabIdRef.current
-          || (splitPaneIds(split).includes(activeTabIdRef.current) && splitPaneIds(split).includes(sid))
-          || floatingTabIdsRef.current.includes(sid);
-        const focusedHere = document.visibilityState === "visible" && document.hasFocus() && visibleInWorkspace;
-        if (wasWatched) {
-          setWatchedTabIds((prev) => prev.filter((id) => id !== sid));
-        }
-        if (focusedHere) continue;
-        const title = tab?.title || sid;
-        const msg = tr("alertCommandFinished", { host: title });
-        notify(msg, "success");
-        recordActivity({
-          title,
-          text: msg,
-          tone: "success",
-          category: "terminal",
-          scope: sid,
-          scopeLabel: title,
-          dedupeKey: `alert-done:${sid}:${Math.floor(Date.now() / 5000)}`,
-          toast: false,
-          actions: [{ id: "switch-tab", label: tr("switchToTab"), onClick: () => sessionSetActiveTab(sid) }],
-        });
-        try {
-          if (typeof Notification !== "undefined" && Notification.permission === "granted") {
-            new Notification(title, { body: msg });
-          }
-        } catch { /* ignore notification failures */ }
-      }
-    }, 1500);
     return () => {
       offData();
       offNotice();
-      window.clearInterval(quietTimer);
     };
-  }, [sessionIsCurrentRuntimeEvent, sessionSetTabs, sessionSetActiveTab, receiveTerminalOutput, floatingTabIdsRef, notify, recordActivity, tr]);
+  }, [sessionIsCurrentRuntimeEvent, sessionSetTabs, receiveTerminalOutput, notify, trackOutput]);
 
   useEffect(() => {
-    void ListChangeAudit(100).then((items) => setAuditEntries(items || [])).catch(() => undefined);
+    let active = true;
+    const revision = auditRevision.current;
     const offAudit = EventsOn("audit:recorded", (entry: types.ChangeAuditEntry) => {
       if (!entry?.id) return;
-      setAuditEntries((prev) => [entry, ...prev.filter((item) => item.id !== entry.id)].slice(0, 200));
+      auditDuringClear.current?.add(entry.id);
+      setAuditEntries(prev => {
+        const index = prev.findIndex(item => item.id === entry.id);
+        if (index < 0) return [entry, ...prev].slice(0, 200);
+        if (prev[index].runbook?.review && !entry.runbook?.review) return prev;
+        return prev.map((item, i) => i === index ? entry : item);
+      });
     });
-    return () => offAudit();
+    void ListChangeAudit(200).then(items => {
+      if (!active || revision !== auditRevision.current) return;
+      setAuditEntries(current => {
+        const seen = new Set(current.map(entry => entry.id));
+        return [...current, ...(items || []).filter(entry => !seen.has(entry.id))].slice(0, 200);
+      });
+    }).catch(() => undefined);
+    return () => { active = false; offAudit(); };
   }, []);
 
   useEffect(() => {
@@ -693,7 +736,8 @@ function App() {
     const offMonitor = EventsOn("monitor:update", (metrics: types.Metrics) => {
       if (!metrics?.sessionId || !isValidOsType(metrics.os)) return;
       const tab = tabsRef.current.find((t) => t.id === metrics.sessionId);
-      if (tab?.profileId && detectedOsRef.current.get(tab.profileId) !== metrics.os) {
+      const saved = tab && profilesRef.current.find(profile => profile.id === tab.profileId);
+      if (tab && saved && matchesEndpoint(tab, saved) && detectedOsRef.current.get(tab.profileId) !== metrics.os) {
         const os = metrics.os;
         detectedOsRef.current.set(tab.profileId, os);
         saveStoredServerOs(tab.profileId, os);
@@ -705,11 +749,7 @@ function App() {
 
   const clearVisibleUnread = useCallback(() => {
     if (document.visibilityState !== "visible" || !document.hasFocus()) return;
-    const visible = new Set<string>();
-    if (activeTabIdRef.current) visible.add(activeTabIdRef.current);
-    const panes = splitPaneIds(splitPaneRef.current);
-    if (panes.includes(activeTabIdRef.current)) panes.forEach((id) => visible.add(id));
-    floatingTabIdsRef.current.forEach((id) => visible.add(id));
+    const visible = visibleOutputRef.current;
     sessionSetTabs((items) => {
       let changed = false;
       const next = items.map((tab) => {
@@ -719,11 +759,11 @@ function App() {
       });
       return changed ? next : items;
     });
-  }, [sessionSetTabs, floatingTabIdsRef]);
+  }, [sessionSetTabs]);
 
   useEffect(() => {
     clearVisibleUnread();
-  }, [clearVisibleUnread, floatingTabIds, sessionActiveTab, splitPane]);
+  }, [clearVisibleUnread, visibleOutput]);
 
   useEffect(() => {
     window.addEventListener("focus", clearVisibleUnread);
@@ -735,11 +775,45 @@ function App() {
   }, [clearVisibleUnread]);
 
   useEffect(() => {
-    const offAutomation = EventsOn("terminal:automation", (payload: AutomationActivityEvent) => {
-      if (!payload?.sessionId || !payload.activityId) return;
-      if (!sessionIsCurrentRuntimeEvent(payload)) return;
+    // Retain only the summary for replay, never the terminal output payload.
+    const publishResult = (summary: AutomationSummary) => {
+      showExecutionSummary(summary);
+      const { highlighted } = summary;
+      const tone = highlighted.status === "failed" ? "error"
+        : highlighted.status === "unverified" ? "warning"
+        : highlighted.status === "cancelled" || summary.pending ? "info" : "success";
+      recordActivity({
+        text: summary.command,
+        title: `${summary.source.toUpperCase()} · ${executionSummaryTitle(langRef.current, summary)}`,
+        tone,
+        category: "automation",
+        scope: highlighted.sessionId,
+        scopeLabel: highlighted.title,
+        detail: highlighted.error,
+        actions: [{
+          id: "switch-tab", label: t(langRef.current, "switchToTab"),
+          onClick: () => {
+            setActivityCenterOpen(false);
+            showExecutionSummary({ ...summary });
+            activateTab(highlighted.sessionId);
+          },
+        }],
+      }, `automation:${summary.id}`);
+    };
+
+    const offAutomation = EventsOn("terminal:automation", (event: AutomationActivityEvent) => {
+      if (!event?.sessionId || !event.activityId) return;
+      // A reconnect can overtake a completion. Finish the original batch but
+      // keep the old transport's output and status out of the new terminal.
+      const current = sessionIsCurrentRuntimeEvent(event);
+      if (!current && !automationResults.isKnownBatchResult(event)) return;
+      const tab = current && tabsRef.current.find((item) => item.id === event.sessionId);
+      const title = tab ? tabLabel(tab) : undefined;
+      const { payload, summary, duplicate } = automationResults.accept(event, title);
+      if (duplicate) return;
+      if (summary) publishResult(summary);
+      if (!current) return;
       writeOutput(payload.sessionId, formatAutomationTerminalEvent(payload));
-      const title = tabsRef.current.find((tab) => tab.id === payload.sessionId)?.title;
       setActivityHistory((previous) => [{
         ...payload,
         command: payload.command?.slice(0, 400),
@@ -754,37 +828,6 @@ function App() {
       if (payload.phase === "started") running.set(payload.activityId, payload.source);
       else running.delete(payload.activityId);
 
-      if (payload.phase !== "started") {
-        const status = payload.phase === "completed" ? "succeeded" : payload.phase;
-        showExecutionSummary({
-          id: `auto-${payload.activityId}-${payload.phase}`,
-          source: payload.source === "ai" ? "ai" : "cli",
-          label: payload.source === "ai" ? "AI" : "CLI",
-          command: (payload.command || payload.tool || payload.activityId).slice(0, 140),
-          status,
-          targets: [{
-            sessionId: payload.sessionId,
-            title: title || payload.sessionId,
-            status,
-            error: payload.phase === "failed" ? payload.error?.slice(0, 200) : undefined,
-          }],
-          finishedAt: Date.now(),
-        });
-        recordActivity({
-          text: payload.phase === "failed"
-            ? (payload.error || payload.command || payload.tool || payload.activityId)
-            : (payload.command || payload.tool || payload.activityId),
-          title: title || (payload.source === "ai" ? "AI" : "CLI"),
-          tone: payload.phase === "failed" ? "error" : payload.phase === "unverified" ? "warning" : "success",
-          category: "automation",
-          scope: payload.sessionId,
-          scopeLabel: title,
-          detail: payload.phase === "failed" ? payload.error?.slice(0, 800) : undefined,
-          dedupeKey: `automation:${payload.activityId}:${payload.phase}`,
-          toast: false,
-        });
-      }
-
       const existingTimer = automationClearTimers.current[payload.sessionId];
       if (existingTimer) {
         window.clearTimeout(existingTimer);
@@ -797,11 +840,12 @@ function App() {
       const runningSource = runningCount > 0
         ? runningSources[runningSources.length - 1] || payload.source
         : payload.source;
+      const failedOnSession = summary?.targets.some(target => target.sessionId === payload.sessionId && target.status === "failed");
       setAutomationActivity((prev) => ({
         ...prev,
         [payload.sessionId]: {
           source: runningSource,
-          phase: runningCount > 0 ? "started" : payload.phase,
+          phase: runningCount > 0 ? "started" : failedOnSession ? "failed" : payload.phase,
           running: runningCount,
           updatedAt,
         },
@@ -820,7 +864,7 @@ function App() {
       }
     });
     return () => offAutomation();
-  }, [recordActivity, sessionIsCurrentRuntimeEvent, showExecutionSummary, writeOutput]);
+  }, [activateTab, automationResults, recordActivity, sessionIsCurrentRuntimeEvent, showExecutionSummary, writeOutput]);
 
   useEffect(() => {
     const offApproval = EventsOn("cli:approval", (payload: CliApprovalEvent) => {
@@ -888,34 +932,10 @@ function App() {
   // Keyboard tab navigation walks the tab strip, so it has to see the same order
   // and the same membership the strip shows: torn-off terminals live in their own
   // windows and are not in it.
-  const tabFocusTimer = useRef<number>();
-  useEffect(() => () => window.clearTimeout(tabFocusTimer.current), []);
-  const activateTab = useCallback((id: string, options: { keepFocus?: boolean } = {}) => {
-    const target = tabsRef.current.find((tab) => tab.id === id);
-    if (!target) return;
-    setReplay(null);
-    setSplitPane((current) => {
-      if (!current || target.type === "markdown" || splitPaneIds(current).includes(id)) return current;
-      const ids = splitPaneIds(current);
-      const index = Math.max(0, ids.indexOf(activeTabIdRef.current));
-      ids[index] = id;
-      return replaceSplitIds(current, ids);
-    });
-    sessionSetActiveTab(id);
-    sessionSetTabs((items) => items.map((tab) => tab.id === id && tab.unread ? { ...tab, unread: false } : tab));
-    // Supersede any pending click focus, including when keyboard navigation
-    // deliberately leaves focus on the newly selected tab.
-    window.clearTimeout(tabFocusTimer.current);
-    if (!options.keepFocus && target.type !== "markdown") {
-      tabFocusTimer.current = window.setTimeout(() => {
-        if (activeTabIdRef.current === id) focusTerminal(id);
-      }, 10);
-    }
-  }, [focusTerminal, sessionSetActiveTab, sessionSetTabs]);
 
   const activateTabByOffset = useCallback((offset: number) => {
-    const visible = orderTabs(sessionTabs.filter((tab) => !floatingTabIds.includes(tab.id)));
-    if (visible.length < 2) return;
+    const visible = visibleTabs;
+    if (!visible.length) return;
     const current = visible.findIndex((tab) => tab.id === sessionActiveTab);
     // Wrap around; from an unknown/floating active tab, step in from the edge.
     const next = current === -1
@@ -923,14 +943,13 @@ function App() {
       : (current + offset + visible.length) % visible.length;
     const target = visible[next];
     activateTab(target.id);
-  }, [activateTab, sessionTabs, sessionActiveTab, floatingTabIds]);
+  }, [activateTab, visibleTabs, sessionActiveTab]);
 
   const activateTabByIndex = useCallback((index: number) => {
-    const visible = orderTabs(sessionTabs.filter((tab) => !floatingTabIds.includes(tab.id)));
-    const target = visible[index];
+    const target = visibleTabs[index];
     if (!target) return;
     activateTab(target.id);
-  }, [activateTab, sessionTabs, floatingTabIds]);
+  }, [activateTab, visibleTabs]);
 
   const togglePinTab = useCallback((tab: Tab) => {
     sessionSetTabs((items) => {
@@ -939,32 +958,29 @@ function App() {
     });
   }, [sessionSetTabs]);
 
-  // Torn-off terminals live in their own windows, so the strip and every action
-  // that walks it must see the same membership.
-  const visibleTabs = useMemo(
-    () => orderTabs(sessionTabs.filter((tab) => !floatingTabIds.includes(tab.id))),
-    [floatingTabIds, sessionTabs],
-  );
   const namedWorkspaces = useNamedWorkspaces({
-    sessions, profiles: profileState.profiles, floating: floatingTabIds, split: splitPane, setSplit: setSplitPane,
+    sessions, profiles: profileState.profiles, floating: floatingTabIds, split: splitPane,
+    setSplit: split => {
+      setRequestedScope("");
+      setZoomedPane("");
+      setSplitPane(split);
+    },
     dock,
     language: profileSettings?.language || "en",
   });
-  const workspaceEligible = visibleTabs.filter((tab) => tab.type === "markdown"
+  const workspaceEligible = mainTabs.filter((tab) => tab.type === "markdown"
     ? tab.markdownSource !== "remote" && !!tab.filePath
-    : isHostTerminal(tab) && profileState.profiles.some((profile) => profile.id === tab.profileId)).length;
+    : isHostTerminal(tab) && profileState.profiles.some((profile) => profile.id === tab.profileId && matchesEndpoint(tab, profile))).length;
 
   // Split toggling moved up here with the tab strip. Toggling off refits both
   // panes after the layout settles; toggling on picks the neighbour that is not
   // already the active tab so the split never pairs a tab with itself.
   const handleSplitToggle = useCallback((tabId: string, direction: SplitDirection) => {
-    const visible = tabsRef.current.filter((tab) => !floatingTabIdsRef.current.includes(tab.id) && tab.type !== "markdown");
+    const visible = visibleTabs.filter((tab) => tab.type !== "markdown");
     if (!visible.some((tab) => tab.id === tabId)) return;
-    const current = splitPaneRef.current;
-    const splitLive = !!current
-      && visible.some((tab) => tab.id === current.left)
-      && visible.some((tab) => tab.id === current.right);
-    if (splitLive && current && current.direction === direction) {
+    setZoomedPane("");
+    const current = scopedSplit;
+    if (current?.direction === direction && splitPaneIds(current).includes(tabId)) {
       setSplitPane(null);
       window.setTimeout(() => splitPaneIds(current).forEach(refitTerminal), 80);
       return;
@@ -980,7 +996,7 @@ function App() {
     if (!rightId) return;
     setSplitPane({ left: tabId, right: rightId, direction, ratio: 0.5 });
     window.setTimeout(() => { refitTerminal(tabId); refitTerminal(rightId); }, 120);
-  }, [refitTerminal, floatingTabIdsRef]);
+  }, [refitTerminal, scopedSplit, visibleTabs]);
 
   // ── Sidebar width ─────────────────────────────────────────────────────────
   // Runtime font changes are deliberately session-local: they update every
@@ -1029,13 +1045,39 @@ function App() {
     const registry = createDefaultActionRegistry({
       onGlobalSearch: () => setGlobalSearchOpen(true),
       onTerminalSearch: (tabId) => { setTerminalSearchTab(tabId); setTerminalSearchOpen(true); },
-      onCloseTab: (tabId) => { void closeTabForgettingFloating(tabId); },
+      onCloseTab: (tabId) => { void sessionCloseTab(tabId); },
       onNextTab: () => activateTabByOffset(1),
       onPrevTab: () => activateTabByOffset(-1),
       onSelectTab: activateTabByIndex,
       locale: lang,
     });
     registry.registerMany([
+      {
+        id: "workspace.last-used-tab",
+        label: tr("actionLastTab"),
+        category: "Tabs",
+        scope: "global",
+        defaultShortcuts: ["Ctrl+Shift+E"],
+        shortcuts: [{ key: "e", mod: true, shift: true }],
+        allowInEditable: true,
+        availability: context => context.isTerminalInput || !!mostRecentTab(visibleTabs, sessionActiveTab),
+        run: () => {
+          const target = mostRecentTab(visibleTabs, sessionActiveTab);
+          if (target) activateTab(target.id);
+        },
+      },
+      {
+        id: "workspace.zoom-pane",
+        label: tr(zoomed ? "actionRestorePanes" : "actionZoomPane"),
+        category: "Layout",
+        scope: "workspace",
+        defaultShortcuts: ["Ctrl+Shift+Enter"],
+        shortcuts: [{ key: "Enter", mod: true, shift: true }],
+        // A single pane still owns this chord. Letting it reach xterm would
+        // submit the current input as if the user had pressed plain Enter.
+        availability: context => context.isTerminalInput || (!!activePane && !!context.activeTab),
+        run: togglePaneZoom,
+      },
       {
         id: "workspace.reopen-closed-tab",
         label: tr("actionReopenClosedTab"),
@@ -1142,11 +1184,11 @@ function App() {
       },
     ]);
     return registry;
-  }, [activityCenterOpen, activateTabByIndex, activateTabByOffset, adjustTerminalFontSize, closeTabForgettingFloating, lang, tr, openSettingsWindow, renameActiveTab, reopenClosedTab, resetTerminalFontSize, setActivityCenterOpen, zenMode]);
+  }, [activityCenterOpen, activateTab, activateTabByIndex, activateTabByOffset, activePane, adjustTerminalFontSize, mostRecentTab, sessionActiveTab, sessionCloseTab, lang, tr, openSettingsWindow, renameActiveTab, reopenClosedTab, resetTerminalFontSize, setActivityCenterOpen, togglePaneZoom, visibleTabs, zenMode, zoomed]);
 
   useHotkeys({
-    activeTab: replay ? "" : sessionActiveTab,
-    activeIsMarkdown: sessionActive?.type === "markdown",
+    activeTab: actionTab?.id || "",
+    activeIsMarkdown: actionTab?.type === "markdown",
     registry: appActionRegistry,
   });
 
@@ -1154,7 +1196,8 @@ function App() {
     const byProfile: Record<string, AutomationIndicator> = {};
     for (const tab of sessionTabs) {
       const activity = automationActivity[tab.id];
-      if (!activity || !tab.profileId) continue;
+      const saved = profileById.get(tab.profileId);
+      if (!activity || !saved || !matchesEndpoint(tab, saved)) continue;
       const current = byProfile[tab.profileId];
       const activityRunning = activity.phase === "started";
       const currentRunning = current?.phase === "started";
@@ -1163,7 +1206,7 @@ function App() {
       }
     }
     return byProfile;
-  }, [automationActivity, sessionTabs]);
+  }, [automationActivity, profileById, sessionTabs]);
 
   const profileStates = useMemo(() => {
     const states: Record<string, { state: string; count: number; error?: string }> = {};
@@ -1176,7 +1219,8 @@ function App() {
       connected: 4,
     };
     for (const tab of sessionTabs) {
-      if (!tab.profileId || !isHostTerminal(tab)) continue;
+      const saved = profileById.get(tab.profileId);
+      if (!saved || !isHostTerminal(tab) || !matchesEndpoint(tab, saved)) continue;
       const current = states[tab.profileId];
       const count = (current?.count || 0) + 1;
       if (!current || (priority[tab.state] || 0) > (priority[current.state] || 0)) {
@@ -1186,7 +1230,7 @@ function App() {
       }
     }
     return states;
-  }, [sessionTabs]);
+  }, [profileById, sessionTabs]);
 
   const importProfiles = useCallback(async (openSSH = false) => {
     try {
@@ -1251,9 +1295,16 @@ function App() {
   }, []);
 
   const handleClearAudit = useCallback(() => {
+    if (auditDuringClear.current) return;
+    const incoming = new Set<string>();
+    auditDuringClear.current = incoming;
     void ClearChangeAudit()
-      .then(() => setAuditEntries([]))
-      .catch((err) => notify(String(err), "error"));
+      .then(() => {
+        auditRevision.current++;
+        setAuditEntries(current => current.filter(entry => incoming.has(entry.id)));
+      })
+      .catch((err) => notify(String(err), "error"))
+      .finally(() => { auditDuringClear.current = null; });
   }, [notify]);
 
   const handleExecContainer = useCallback(async (container: types.ContainerInfo) => {
@@ -1262,175 +1313,179 @@ function App() {
       return;
     }
     try {
-      const info = await OpenDockerExecTerminal(sessionActive.id, container.id, container.names?.[0] || container.id, 120, 36);
-      sessionAttachExternal(info);
-      setTimeout(() => focusTerminal(info.id), 40);
+      await sessionOpenAttached(sessionActive, () =>
+        OpenDockerExecTerminal(sessionActive.id, container.id, container.names?.[0] || container.id, 120, 36));
     } catch (err) {
       notify(String(err), "error");
     }
-  }, [focusTerminal, notify, sessionActive, sessionAttachExternal, tr]);
+  }, [notify, sessionActive, sessionOpenAttached, tr]);
 
-  const handleCompareDocuments = useCallback(async (leftTab: Tab, rightTab: Tab) => {
+  const handleCompareDocuments = useCallback(async (leftTab: Tab, rightTab: Tab, savedOnly: boolean) => {
+    const request = ++comparisonRequest.current;
     const readTab = async (tab: Tab) => {
-      if (tab.markdownSource === "remote" && tab.remoteSessionId && tab.remotePath) {
-        const res = await ReadRemoteTextFile(tab.remoteSessionId, tab.remotePath);
-        return res.content;
-      }
-      if (tab.filePath) {
-        const res = await ReadLocalFile(tab.filePath);
-        return res.content;
-      }
-      return "";
+      const draft = !savedOnly && markdownDraftsRef.current[tab.id];
+      const title = leftTab.title === rightTab.title ? tab.remotePath || tab.filePath || tab.title : tab.title;
+      if (draft) return { ...draft, title: title + " · " + tr("diffDraft") };
+      const remote = tab.markdownSource === "remote" || !!tab.remotePath;
+      const result = remote
+        ? tab.remoteSessionId && tab.remotePath && await ReadRemoteTextFile(tab.remoteSessionId, tab.remotePath)
+        : tab.filePath && await ReadLocalFile(tab.filePath);
+      if (!result) throw new Error(tr("documentProcessingFailed"));
+      return { text: result.content, eol: detectEol(result.content), title: title + " · " + tr("diffOriginal") };
     };
     try {
-      const [leftText, rightText] = await Promise.all([readTab(leftTab), readTab(rightTab)]);
-      setCompareDiff({ leftTitle: leftTab.title, rightTitle: rightTab.title, leftText, rightText });
+      const [left, right] = await Promise.all([readTab(leftTab), readTab(rightTab)]);
+      if (request !== comparisonRequest.current) return;
+      setCompareDiff({ leftTitle: left.title, rightTitle: right.title, leftText: left.text, rightText: right.text, leftEol: left.eol, rightEol: right.eol });
     } catch (err) {
-      notify(String(err), "error");
+      if (request === comparisonRequest.current) notify(String(err), "error");
     }
-  }, [notify]);
+  }, [notify, tr]);
 
-  // Running a saved command first resolves session context variables
-  // ({{host}}, {{user}}, {{port}}, {{name}}, {{cwd}}), then checks for any
-  // remaining <name> or {{name:default}} placeholders.
-  const runCommandTemplate = useCallback((cmd: types.CommandTemplate, send: (command: string) => void, rawTemplate?: string) => {
-    const template = rawTemplate ?? cmd.command;
-    const specs = extractPlaceholderSpecs(template);
+  // Parse the original template only. A directory containing "<name>" or
+  // "{{host}}" is literal text, even when the user also fills in parameters.
+  const runCommandTemplate = useCallback((cmd: types.CommandTemplate, context: CommandContext, send: (command: string) => void) => {
+    const template = cmd.command;
+    const specs = extractPlaceholderSpecs(template, "all", context);
     if (specs.length === 0) {
-      send(template);
+      send(fillPlaceholders(template, {}, context));
       return;
     }
     setCommandVars({
       commandName: cmd.name,
       template,
+      context,
       placeholders: specs.map((spec) => spec.name),
       placeholderSpecs: specs,
       send,
     });
   }, []);
 
-  const runOnActive = useCallback((cmd: types.CommandTemplate) => {
-    const target = sessionActive;
+  const runCommandInTab = useCallback((cmd: types.CommandTemplate, target: Tab | undefined, activate: boolean) => {
     if (!target || target.type === "markdown" || target.state !== "connected") {
-      notify(tr("selectConnectedTerminal"), "error");
+      notify(tr(activate ? "targetSessionDisconnected" : "selectConnectedTerminal"), "error");
       return;
     }
-    const profile = profileById.get(target.profileId);
-    const resolvedTemplate = resolveCommandContext(cmd.command, {
-      host: profile?.host,
-      user: profile?.username,
-      port: profile?.port ? String(profile.port) : undefined,
-      name: profile?.name || target.title,
-      cwd: terminalGetCurrentDirectory(target.id)?.path,
-    });
-    runCommandTemplate(cmd, async (command) => {
+    const saved = profileById.get(target.profileId);
+    const approved = commandTarget(target, saved);
+    const usesDirectory = usesCommandDirectory(cmd.command);
+    const context = {
+      ...approved.context,
+      cwd: usesDirectory ? terminalGetCurrentDirectory(target.id)?.path : undefined,
+    };
+    const targetTitle = approved.title;
+    const stillCurrent = () => {
+      const current = tabsRef.current.find(tab => tab.id === target.id);
+      const latest = profilesRef.current.find(item => item.id === target.profileId);
+      if (!sameLiveSession(target, current) || !sameBatchTarget(approved, commandTarget(current, latest))) {
+        notify(tr("commandTargetChanged"), "error");
+        return false;
+      }
+      if (usesDirectory && context.cwd !== terminalGetCurrentDirectory(target.id)?.path) {
+        notify(tr("commandDirectoryChanged"), "error");
+        return false;
+      }
+      return true;
+    };
+    runCommandTemplate(cmd, context, (command) => {
       const deliver = async () => {
+        if (!stillCurrent()) return;
         try {
-          await SendCommandToTerminal(target.id, command);
-          notify(`${cmd.name} → ${target.title}`, "success");
-          setTimeout(() => focusTerminal(target.id), 10);
+          await sendCheckedCommand(approved, command, tr);
+          notify(tr("commandQueuedOn", { name: cmd.name, host: targetTitle }), "info");
+          if (activate) activateTab(target.id);
+          else setTimeout(() => {
+            if (activeTabIdRef.current === target.id) focusTerminal(target.id);
+          }, 10);
         } catch (err) {
           notify(String(err), "error");
         }
       };
-      if (isProdProfile(profile) && isDangerousProdCommand(command)) {
-        setProdCommandConfirm({ commandName: cmd.name, command, targetTitle: target.title, run: deliver });
+      if (isProdProfile(approved) && isDangerousProdCommand(command)) {
+        if (stillCurrent()) setProdCommandConfirm({ commandName: cmd.name, command, targetTitle, run: deliver });
         return;
       }
-      await deliver();
-    }, resolvedTemplate);
-  }, [runCommandTemplate, sessionActive, profileById, terminalGetCurrentDirectory, focusTerminal, notify, tr]);
+      void deliver();
+    });
+  }, [activateTab, runCommandTemplate, profileById, terminalGetCurrentDirectory, focusTerminal, notify, tr]);
+
+  const runOnActive = useCallback((cmd: types.CommandTemplate) => {
+    runCommandInTab(cmd, actionTab, false);
+  }, [runCommandInTab, actionTab]);
 
   const runInSession = useCallback((cmd: types.CommandTemplate, sessionId: string) => {
-    const target = sessionTabs.find((tab) => tab.id === sessionId);
-    if (!target || target.type === "markdown" || target.state !== "connected") {
-      notify(tr("targetSessionDisconnected"), "error");
-      return;
-    }
-    const profile = profileById.get(target.profileId);
-    const resolvedTemplate = resolveCommandContext(cmd.command, {
-      host: profile?.host,
-      user: profile?.username,
-      port: profile?.port ? String(profile.port) : undefined,
-      name: profile?.name || target.title,
-      cwd: terminalGetCurrentDirectory(sessionId)?.path,
-    });
-    runCommandTemplate(cmd, async (command) => {
-      const deliver = async () => {
-        try {
-          await SendCommandToTerminal(sessionId, command);
-          notify(`${cmd.name} → ${target.title}`, "success");
-          sessionSetActiveTab(sessionId);
-          setTimeout(() => focusTerminal(sessionId), 10);
-        } catch (err) {
-          notify(String(err), "error");
-        }
-      };
-      if (isProdProfile(profile) && isDangerousProdCommand(command)) {
-        setProdCommandConfirm({ commandName: cmd.name, command, targetTitle: target.title, run: deliver });
-        return;
-      }
-      await deliver();
-    }, resolvedTemplate);
-  }, [focusTerminal, notify, tr, runCommandTemplate, sessionSetActiveTab, sessionTabs, profileById, terminalGetCurrentDirectory]);
+    runCommandInTab(cmd, tabsRef.current.find(tab => tab.id === sessionId), true);
+  }, [runCommandInTab]);
+
+  const batchTargetsRef = useRef(batchTargets);
+  batchTargetsRef.current = batchTargets;
+  const snapshotBatchTargets = useCallback((command: string) => {
+    if (!usesCommandDirectory(command)) return batchTargets;
+    return batchTargets.map(target => ({
+      ...target, context: { ...target.context, cwd: terminalGetCurrentDirectory(target.id)?.path },
+    }));
+  }, [batchTargets, terminalGetCurrentDirectory]);
+  useEffect(() => {
+    if (!batchCommandRequest || batchCommandProgress.running || sameBatchTargets(batchCommandRequest.targets, batchTargets)) return;
+    setBatchCommandRequest({ ...batchCommandRequest, targets: snapshotBatchTargets(batchCommandRequest.command) });
+    setBatchCommandProgress({ running: false, sent: 0, total: 0 });
+    notify(tr("onlineTargetsChanged"), "error");
+  }, [batchCommandProgress.running, batchCommandRequest, batchTargets, notify, snapshotBatchTargets, tr]);
 
   const runOnAll = useCallback((cmd: types.CommandTemplate) => {
-    runCommandTemplate(cmd, (command) => {
-      const targets = connectedSshTabs.map((tab) => ({
-        id: tab.id,
-        title: tab.title,
-        color: profileById.get(tab.profileId)?.color,
-      }));
-      if (targets.length === 0) {
-        notify(tr("noConnectedSshSessions"), "error");
-        return;
-      }
-      setBatchCommandProgress({ running: false, sent: 0, total: 0 });
-      setBatchCommandRequest({ commandName: cmd.name, command, targets });
-    });
-  }, [connectedSshTabs, notify, profileById, tr, runCommandTemplate]);
-
-  const startBatchCommand = useCallback(async (options: BatchCommandOptions, selectedTargetIds?: string[]) => {
-    const request = batchCommandRequest;
-    if (!request || batchCommandProgress.running) return;
-    const currentTargets = connectedSshTabs.map((tab) => ({
-      id: tab.id,
-      title: tab.title,
-      color: profileById.get(tab.profileId)?.color,
-    }));
-    if (!sameTerminalPasteTargets(request.targets.map((target) => target.id), currentTargets.map((target) => target.id))) {
-      setBatchCommandRequest({ ...request, targets: currentTargets });
-      setBatchCommandProgress({ running: false, sent: 0, total: 0 });
-      notify(tr("onlineTargetsChanged"), "error");
+    const targets = snapshotBatchTargets(cmd.command);
+    if (targets.length === 0) {
+      notify(tr("noConnectedSshSessions"), "error");
       return;
     }
-    const chosenIds = selectedTargetIds && selectedTargetIds.length > 0
-      ? selectedTargetIds
-      : request.targets.filter((target) => target.color !== "red").map((target) => target.id);
+    setBatchCommandProgress({ running: false, sent: 0, total: 0 });
+    setBatchCommandRequest({ commandName: cmd.name, command: cmd.command, targets });
+  }, [notify, snapshotBatchTargets, tr]);
+
+  const startBatchCommand = useCallback(async (options: BatchCommandOptions, commands: ReadonlyMap<string, string>) => {
+    const request = batchCommandRequest;
+    if (!request || batchCommandProgress.running || batchCommandAbort.current) return;
+    if (!sameBatchTargets(request.targets, batchTargets)) return;
+    const chosenIds = batchTargets.filter(target => commands.has(target.id)).map(target => target.id);
     if (chosenIds.length === 0) return;
+    const usesDirectory = usesCommandDirectory(request.command);
+    const latest = snapshotBatchTargets(request.command);
+    if (latest.some(target => commands.has(target.id) && target.context?.cwd !== request.targets.find(item => item.id === target.id)?.context?.cwd)) {
+      setBatchCommandRequest({ ...request, targets: latest });
+      notify(tr("commandDirectoryChanged"), "error");
+      return;
+    }
 
     const controller = new AbortController();
     batchCommandAbort.current = controller;
     setBatchCommandProgress({ running: true, sent: 0, total: 0 });
     try {
       const result = await sendBatchCommandDetailed({
-        command: request.command,
+        command: commands,
         targetIds: chosenIds,
         options,
         signal: controller.signal,
-        send: SendCommandToTerminal,
+        send: async (id, command) => {
+          const approved = request.targets.find(target => target.id === id);
+          const live = batchTargetsRef.current.find(target => target.id === id);
+          if (!approved || !live || !sameBatchTarget(approved, live)) throw new Error(tr("commandTargetChanged"));
+          if (usesDirectory && approved.context?.cwd !== terminalGetCurrentDirectory(id)?.path) throw new Error(tr("commandDirectoryChanged"));
+          return sendCheckedCommand(approved, command, tr);
+        },
         onProgress: (sent, total) => setBatchCommandProgress({ running: true, sent, total }),
       });
       const titleMap = new Map(request.targets.map((target) => [target.id, target.title]));
+      const commonCommand = new Set(commands.values()).size === 1;
       const targetOutcomes = result.targets.map((item) => ({
         ...item,
+        command: commonCommand ? undefined : commands.get(item.sessionId),
         title: titleMap.get(item.sessionId) || item.sessionId,
       }));
       showExecutionSummary({
         id: `batch-${Date.now()}`,
         source: "batch",
         label: request.commandName,
-        command: request.command,
+        command: commonCommand ? commands.get(chosenIds[0])! : request.commandName,
         status: result.status,
         targets: targetOutcomes,
         finishedAt: Date.now(),
@@ -1454,7 +1509,7 @@ function App() {
     } finally {
       if (batchCommandAbort.current === controller) batchCommandAbort.current = null;
     }
-  }, [batchCommandProgress.running, batchCommandRequest, connectedSshTabs, notify, profileById, showExecutionSummary, tr]);
+  }, [batchCommandProgress.running, batchCommandRequest, batchTargets, notify, showExecutionSummary, snapshotBatchTargets, terminalGetCurrentDirectory, tr]);
 
   const stopBatchCommand = useCallback(() => {
     batchCommandAbort.current?.abort();
@@ -1482,28 +1537,42 @@ function App() {
       notify(String(err), "error");
       return false;
     }
-    sessionSetActiveTab(sessionId);
-    setTimeout(() => focusTerminal(sessionId), 30);
+    activateTab(sessionId);
     return true;
-  }, [terminalGetCurrentDirectory, focusTerminal, notify, tr, sessionSetActiveTab]);
+  }, [terminalGetCurrentDirectory, activateTab, notify, tr]);
   const handleOpenCurrentDirectory = useCallback((sessionId: string, dirPath: string) => {
     const tab = tabsRef.current.find((item) => item.id === sessionId);
     if (!isRemoteSession(tab)) return;
-    sessionSetActiveTab(sessionId);
-    requestDrawer("sftp");
+    activateTab(sessionId);
+    showDrawer("sftp");
     void sftpRefreshSftp(dirPath, sessionId);
-  }, [requestDrawer, sessionSetActiveTab, sftpRefreshSftp]);
+  }, [showDrawer, activateTab, sftpRefreshSftp]);
+  const openRunbooks = useCallback((launch: RunbookLaunch) => {
+    sessionBeginFocusRequest();
+    setRunbook(launch);
+  }, [sessionBeginFocusRequest]);
   // Stable identities so an App re-render does not break the memo(TerminalArea)
   // boundary and re-render the whole terminal/markdown subtree. (Metrics no
   // longer live in App state; monitor:update consumers subscribe individually
   // via useSessionMetrics.)
   const playRecording = useCallback((name: string) => {
+    sessionBeginFocusRequest();
+    logRequest.current++;
     setLogViewer(null);
     setReplay(name);
-  }, []);
-  const closeReplay = useCallback(() => setReplay(null), []);
-  useEffect(() => setReplay(null), [sessionActiveTab]);
-  const handleCloseLogViewer = useCallback(() => setLogViewer(null), []);
+  }, [sessionBeginFocusRequest]);
+  const openLog = useCallback(async (name: string, sessionLog?: boolean) => {
+    sessionBeginFocusRequest();
+    const request = ++logRequest.current;
+    try {
+      const content = await (sessionLog ? ReadSessionLogFile(name) : ReadLogFile(name));
+      if (request !== logRequest.current) return;
+      setReplay(null);
+      setLogViewer({ name, content });
+    } catch {
+      if (request === logRequest.current) notify(tr("logReadFailed"), "error");
+    }
+  }, [notify, sessionBeginFocusRequest, tr]);
   const activeKiRequest = kiRequests[0] || null;
   useEffect(() => {
     if (sessionSecretRequest?.preserveActiveTab || (activeKiRequest && floatingTabIds.length > 0)) {
@@ -1518,6 +1587,10 @@ function App() {
   const searchConnectProfile = sessionConnectProfile;
   const searchSetActiveTab = activateTab;
   const searchTabs = sessionTabs;
+  const openSessionPanel = useCallback((kind: "sftp" | "monitor", tab: Tab) => {
+    const title = tabLabel(tab) + " · " + (kind === "sftp" ? "SFTP" : tr("monitor"));
+    void OpenSessionPanel(kind, tab.id, title).catch(error => notify(String(error), "error"));
+  }, [notify, tr]);
 
   const globalResults = useMemo(() => {
     if (!globalSearchOpen) return [];
@@ -1527,8 +1600,8 @@ function App() {
       isTerminalInput: false,
       isEditable: false,
       isOverlay: false,
-      activeTab: sessionActiveTab,
-      activeIsMarkdown: sessionActive?.type === "markdown",
+      activeTab: actionTab?.id || "",
+      activeIsMarkdown: actionTab?.type === "markdown",
       floatingTabId: "",
     };
     const registeredActionResults = appActionRegistry.list()
@@ -1537,7 +1610,7 @@ function App() {
       .map((action) => ({
         type: "action",
         title: action.label,
-        subtitle: tr("actionSubtitle", { category: action.category }),
+        subtitle: tr("actionSubtitle", { category: paletteGroupLabel(lang, action.category) }),
         keywords: `${action.id} ${action.category} ${action.label}`,
         category: action.category,
         scope: action.scope,
@@ -1547,19 +1620,28 @@ function App() {
       }));
     const openSessionWindow = (kind: "sftp" | "monitor", tab?: Tab) => {
       if (isRemoteSession(tab)) {
-        void OpenSessionPanel(kind, tab.id, `${tab.title} · ${kind === "sftp" ? "SFTP" : tr("monitor")}`).catch((error) => notify(String(error), "error"));
+        openSessionPanel(kind, tab);
       } else {
-        requestDrawer(kind);
+        showDrawer(kind);
       }
     };
     const powerActionResults = [
+      {
+        type: "action",
+        title: tr("runbookTitle"),
+        subtitle: tr("runbookSearch"),
+        keywords: "runbooks playbook markdown 运维手册 具名步骤",
+        category: "Commands",
+        mruKey: "action:workspace.runbooks",
+        action: () => openRunbooks({ sessionId: isRemoteSession(actionTab) ? actionTab.id : undefined }),
+      },
       {
         type: "action",
         title: tr("paletteOpenSftpWindow"),
         subtitle: "SFTP",
         keywords: "sftp files transfer 远程 文件 传输",
         category: "Workspace",
-        action: () => openSessionWindow("sftp", sessionActive),
+        action: () => openSessionWindow("sftp", actionTab),
       },
       {
         type: "action",
@@ -1567,7 +1649,7 @@ function App() {
         subtitle: t(lang, "monitor"),
         keywords: "monitor metrics cpu memory 监控 性能",
         category: "Workspace",
-        action: () => openSessionWindow("monitor", sessionActive),
+        action: () => openSessionWindow("monitor", actionTab),
       },
       {
         type: "action",
@@ -1577,7 +1659,7 @@ function App() {
         category: "Terminal",
         action: toggleSnippetBar,
       },
-      ...(connectedSshCount > 1 ? [{
+      ...(broadcastAvailable ? [{
         type: "action",
         title: tr("paletteToggleBroadcast"),
         subtitle: `${connectedSshCount} SSH`,
@@ -1589,7 +1671,7 @@ function App() {
         {
           type: "action",
           title: tr("paletteSplitHorizontal"),
-          subtitle: "Split",
+          subtitle: tr("paletteLayout"),
           keywords: "split horizontal side by side 分屏 左右",
           category: "Layout",
           action: () => handleSplitToggle(sessionActive.id, "horizontal"),
@@ -1597,16 +1679,16 @@ function App() {
         {
           type: "action",
           title: tr("paletteSplitVertical"),
-          subtitle: "Split",
+          subtitle: tr("paletteLayout"),
           keywords: "split vertical top bottom 分屏 上下",
           category: "Layout",
           action: () => handleSplitToggle(sessionActive.id, "vertical"),
         },
       ] : []),
-      ...(splitPane ? [{
+      ...(activePane && actionTab ? [{
         type: "action",
         title: tr("paletteSplitClose"),
-        subtitle: "Split",
+        subtitle: tr("paletteLayout"),
         keywords: "split close unsplit 关闭 分屏",
         category: "Layout",
         action: () => setSplitPane(null),
@@ -1649,16 +1731,19 @@ function App() {
         action: () => searchConnectProfile(profile),
       }));
 
+    // Keep palette history across launches for a unique SSH runtime. Two
+    // coexisting tabs can share that runtime after a disconnect and reopen.
+    const runtimeCounts = new Map<string, number>();
+    for (const tab of searchTabs) {
+      if (isHostTerminal(tab) && tab.runtimeId) runtimeCounts.set(tab.runtimeId, (runtimeCounts.get(tab.runtimeId) || 0) + 1);
+    }
     const tabResults = searchTabs.map((tab) => ({
       type: "terminal",
-      mruKey: `tab:${tab.runtimeId || tab.id}`,
-      title: tab.title,
-      subtitle: floatingTabIds.includes(tab.id) ? tr("paletteDetached") : tab.filePath || tr("paletteSwitchTab"),
+      mruKey: "tab:" + (isHostTerminal(tab) && tab.runtimeId && runtimeCounts.get(tab.runtimeId) === 1 ? tab.runtimeId : workbenchTabKey(tab)),
+      title: tabLabel(tab),
+      subtitle: floatingTabIds.includes(tab.id) ? tr("paletteDetached") : tab.filePath || tab.remotePath || (tab.host ? sessionTargetLabel(tab, profileById.get(tab.profileId), lang) : tr("paletteSwitchTab")),
       keywords: `${tab.title} ${tab.local ? "local terminal 本地终端" : "terminal session 终端 会话"}`,
-      action: () => {
-        if (!floatingTabIds.includes(tab.id)) return searchSetActiveTab(tab.id);
-        void OpenTerminalWindow(tab.id, tab.title).catch(error => notify(String(error), "error"));
-      },
+      action: () => searchSetActiveTab(tab.id),
     }));
 
     const commandResults = profileState.commands
@@ -1674,7 +1759,8 @@ function App() {
     const drawerMeta: Array<{ drawer: Drawer; title: string; keywords: string }> = [
       { drawer: "monitor", title: t(lang, "monitor"), keywords: "monitor metrics cpu memory 监控 指标" },
       { drawer: "sftp", title: "SFTP", keywords: "files remote transfer 文件 远程 传输" },
-      { drawer: "commands", title: t(lang, "cmd"), keywords: "commands templates 命令 模板" },
+      { drawer: "documents", title: tr("documentsNav"), keywords: "documents recent outline 文档 最近 大纲" },
+      { drawer: "commands", title: tr("paletteCommands"), keywords: "commands templates 命令 模板" },
       { drawer: "tunnels", title: t(lang, "sshTunnels"), keywords: "tunnel forwarding socks 隧道 转发" },
       { drawer: "containers", title: t(lang, "containers"), keywords: "docker containers 容器" },
       { drawer: "services", title: t(lang, "services"), keywords: "systemd service 服务" },
@@ -1693,12 +1779,12 @@ function App() {
       keywords: `${item.title} ${item.drawer} ${item.keywords}`,
       action: () => {
         if (item.drawer === "settings") openSettingsWindow();
-        else requestDrawer(item.drawer);
+        else showDrawer(item.drawer);
       },
     }));
 
     return [...actionResults, ...tabResults, ...registeredActionResults, ...powerActionResults, ...serverResults, ...commandResults, ...areaResults];
-  }, [appActionRegistry, connectedSshCount, floatingTabIds, globalSearchOpen, handleNewConnection, handleOpenMarkdown, handleSplitToggle, handleToggleBroadcast, lang, notify, openConnectionForm, openSettingsWindow, profileSaveSettings, profileSettings, profileState.commands, profileState.profiles, requestDrawer, runOnActive, searchConnectLocal, searchConnectProfile, searchSetActiveTab, searchTabs, sessionActive, sessionActiveTab, splitPane, toggleSnippetBar, tr, visibleTabs]);
+  }, [actionTab, activePane, appActionRegistry, broadcastAvailable, connectedSshCount, floatingTabIds, globalSearchOpen, handleNewConnection, handleOpenMarkdown, handleSplitToggle, handleToggleBroadcast, lang, notify, openConnectionForm, openRunbooks, openSessionPanel, openSettingsWindow, profileById, profileSaveSettings, profileSettings, profileState.commands, profileState.profiles, showDrawer, runOnActive, searchConnectLocal, searchConnectProfile, searchSetActiveTab, searchTabs, sessionActive, toggleSnippetBar, tr, visibleTabs]);
 
   const openPaletteTarget = useCallback((target: string) => {
     void OpenConnectionWindow("quick", target, tr("quickConnect")).catch(error => notify(String(error), "error"));
@@ -1738,7 +1824,9 @@ function App() {
         language={profileSettings?.language || "en"}
         onMaximizedChange={setWindowMaximized}
         tabbar={<TabBar
-          tabs={visibleTabs}
+          tabs={mainTabs}
+          hostScope={hostScope}
+          onHostScopeChange={changeHostScope}
           activeTab={sessionActiveTab}
           profiles={profileState.profiles}
           detectedOsMap={detectedOsMap}
@@ -1747,9 +1835,13 @@ function App() {
           onCloseMany={sessionCloseTabs}
           closingTabs={sessionClosingTabs}
           onReconnect={sessionReconnectTab}
-          onNewTerminal={(tab) => { const profile = profileState.profiles.find((p) => p.id === tab.profileId); if (profile) void sessionConnectProfile(profile, { instanceId: crypto.randomUUID() }); }}
+          onNewTerminal={(tab) => {
+            const profile = profileById.get(tab.profileId);
+            if (!profile || !matchesEndpoint(tab, profile)) { notify(tr("sessionTargetChanged"), "error"); return; }
+            void sessionConnectProfile(profile, { instanceId: crypto.randomUUID() });
+          }}
           onTearOff={handleTearOff}
-          onOpenPanel={(kind, tab) => void OpenSessionPanel(kind, tab.id, tab.title + " · " + (kind === "sftp" ? "SFTP" : tr("monitor"))).catch(error => notify(String(error), "error"))}
+          onOpenPanel={openSessionPanel}
           onReorder={sessionReorderTabs}
           onSplitToggle={handleSplitToggle}
           onNewConnection={handleNewConnection}
@@ -1758,7 +1850,7 @@ function App() {
           onRequestLocalShells={handleRequestLocalShells}
           onNewLocalShell={(shellId) => { void sessionConnectLocalShell(shellId).catch((err) => notify(String(err), "error")); }}
           onDeployKey={setDeployKeyTab}
-          onCompareDocuments={(left, right) => { void handleCompareDocuments(left, right); }}
+          onCompareDocuments={handleCompareDocuments}
           onOpenMarkdown={handleOpenMarkdown}
           onRename={setRenameTabRequest}
           onTogglePin={togglePinTab}
@@ -1781,6 +1873,7 @@ function App() {
             onDismiss={removeActivity}
             onClear={clearActivities}
             auditEntries={auditEntries}
+            onReviewRunbook={entry => openRunbooks({ entry })}
             onClearAudit={handleClearAudit}
             onJumpToSession={(sid) => activateTab(sid)}
           /></>}
@@ -1797,7 +1890,8 @@ function App() {
           panelWidthMin={sidebarPanelMin}
           panelWidthMax={sidebarPanelMax}
           setCtxMenu={setCtxMenu}
-          drawer={drawer}          setDrawer={requestDrawer}
+          drawer={drawer}
+          setDrawer={requestDrawer}
           onSettingsDirtyChange={handleSettingsDirtyChange}
           profiles={profileState.profiles}
           commands={profileState.commands}
@@ -1856,6 +1950,7 @@ function App() {
           onNotify={notify}
           onRunCommand={runOnActive}
           onRunCommandInSession={runInSession}
+          onOpenRunbooks={openRunbooks}
           onRunCommandAll={runOnAll}
           onEditCommand={(cmd) => setCommandModal(cmd)}
           onDeleteCommand={(id) => {
@@ -1866,7 +1961,7 @@ function App() {
           onSaveSettings={async (next) => {
             // Failures propagate: SettingsPanel awaits this to decide whether
             // the unsaved-changes prompt may close, and it owns the error toast.
-            await profileSaveSettings(next);
+            const saved = await profileSaveSettings(next);
             if (next.terminal?.notifyOnLongCommand) {
               try {
                 if (typeof Notification !== "undefined" && Notification.permission === "default") {
@@ -1875,20 +1970,18 @@ function App() {
               } catch { /* ignore notification permission errors */ }
             }
             notify(t(profileSettings?.language || "en", "settingsSaved"), "success");
+            return saved;
           }}
           onOpenSettingsWindow={openSettingsWindow}
           onSelectTab={activateTab}
-          onOpenSessionPanel={(kind, tab) => void OpenSessionPanel(kind, tab.id, `${tab.title} · ${kind === "sftp" ? "SFTP" : tr("monitor")}`).catch((error) => notify(String(error), "error"))}
+          mainTabs={mainTabs}
+          hostScope={hostScope}
+          onHostScopeChange={changeHostScope}
+          onOpenSessionPanel={openSessionPanel}
           onOpenData={OpenDataDir}
           onPlayRecording={playRecording}
           onExecContainer={(container) => { void handleExecContainer(container); }}
-          onOpenLog={async (name, sessionLog) => {
-            try {
-              const content = await (sessionLog ? ReadSessionLogFile(name) : ReadLogFile(name));
-              setReplay(null);
-              setLogViewer({ name, content });
-            } catch { notify(t(profileSettings?.language || "en", "logReadFailed"), "error"); }
-          }}
+          onOpenLog={openLog}
           getTerminalLines={activeTerminal.getTerminalLines}
           activeTabId={sessionActiveTab}
           tabs={sessionTabs}
@@ -1921,21 +2014,27 @@ function App() {
           language={profileSettings?.language || "en"}
           replay={replay}
           settings={profileSettings}
-          onCloseReplay={closeReplay}
+          onCloseReplay={dismissViewer}
           logViewer={logViewer}
-          onCloseLogViewer={handleCloseLogViewer}
+          onCloseLogViewer={dismissViewer}
           floatingTabIds={floatingTabIds}
-          splitPane={splitPane}
+          splitPane={renderedSplit}
+          paneZoomed={zoomed}
+          onTogglePaneZoom={activePane ? togglePaneZoom : undefined}
           onSplitChange={setSplitPane}
           refitTerminal={refitTerminal}
           broadcastInput={broadcastInput}
           broadcastCount={connectedSshCount}
+          broadcastTargets={broadcastTargets}
+          broadcastOutsideScope={hostScope ? broadcastTargets.filter(target => !visibleTabs.some(tab => tab.id === target.id)).length : 0}
           broadcastExcludedProd={excludedProdCount}
           broadcastIncludeProd={includeProd}
           onToggleBroadcastIncludeProd={toggleIncludeProd}
           onToggleBroadcast={handleToggleBroadcast}
           onSendBroadcast={handleSendBroadcast}
           watchedTabIds={watchedTabIds}
+          shellCommand={shellCommands.get(sessionActiveTab)}
+          onRevealCommand={navigateTerminal}
           onToggleWatchTab={toggleWatchTab}
           commands={profileState.commands}
           onRunCommand={runOnActive}
@@ -1944,22 +2043,23 @@ function App() {
           executionSummary={executionSummary}
           onDismissExecutionSummary={dismissExecutionSummary}
           onMarkdownDirtyChange={handleMarkdownDirtyChange}
+          onMarkdownDraftChange={handleMarkdownDraftChange}
           onDocumentOutlineChange={handleDocumentOutlineChange}
           onQuickOpenSftp={(tab) => {
-            sessionSetActiveTab(tab.id);
-            setSidebarCollapsed(false);
-            requestDrawer("sftp");
+            activateTab(tab.id);
+            showDrawer("sftp");
             sftpRefreshSftp("", tab.id);
           }}
-          onQuickSplit={(tabId) => handleSplitToggle(tabId, "horizontal")}
+          onQuickSplit={visibleTabs.filter(tab => tab.type !== "markdown").length > 1 ? (tabId) => handleSplitToggle(tabId, "horizontal") : undefined}
         />
       </main>
       <CliApprovalQueue approvals={cliApprovals} locale={profileSettings?.language || "en"} />
-      {floatingTabIds.map((id) => {
+      {detachedIds.map((id) => {
         const tab = sessionTabs.find((t) => t.id === id);
         if (!tab) return null;
         if (!profileSettings) return null;
-        return <NativeTerminalHost key={id} tab={tab} settings={profileSettings} override={terminalOverrides[id]}
+        const target = getSessionProdInfo(id);
+        return <NativeTerminalHost key={id} tab={tab} settings={profileSettings} override={terminalOverrides[id]} isProd={target.isProd} target={target.name}
           terminal={activeTerminal} onDock={handleDockFloating} onReconnect={reconnectFloating} notify={notify} />;
       })}
       {globalSearchOpen && <GlobalSearchModal results={globalResults} onQuickConnect={openPaletteTarget} onClose={() => setGlobalSearchOpen(false)} locale={lang} />}
@@ -1972,7 +2072,11 @@ function App() {
         }}
         onNext={() => findNext(terminalSearchTab, terminalSearch)}
         onPrev={() => findPrev(terminalSearchTab, terminalSearch)}
-        onClose={() => { setTerminalSearchOpen(false); setTerminalSearchResult(null); }}
+        onClose={() => {
+          tabFocusRequest.current = { id: terminalSearchTab };
+          setTerminalSearchOpen(false);
+          setTerminalSearchResult(null);
+        }}
         matchIndex={terminalSearchResult?.id === terminalSearchTab ? terminalSearchResult.index : undefined}
         matchCount={terminalSearchResult?.id === terminalSearchTab ? terminalSearchResult.count : undefined}
         locale={profileSettings?.language || "en"}
@@ -1988,8 +2092,10 @@ function App() {
           const currentTargets = request.broadcast
             ? (broadcastRef.current.enabled ? terminalPasteTargets(request.sessionId, broadcastRef.current) : [])
             : [request.sessionId];
+          const currentProdTargets = currentTargets.filter(id => prodSessionIds.has(id));
           const targetsChanged = !sameTerminalPasteTargets(request.targetIds, currentTargets)
-            || request.targetIds.some((id) => !connected.has(id));
+            || request.targetIds.some((id) => !connected.has(id) || floatingTabIdsRef.current.includes(id))
+            || !sameTerminalPasteTargets(request.prodTargetIds, currentProdTargets);
           if (targetsChanged) {
             notify(tr("pasteTargetsChanged"), "error");
             return;
@@ -1997,6 +2103,10 @@ function App() {
           request.commit();
         }}
       />}
+      {runbook && <Suspense fallback={null}><RunbookDialog
+        launch={runbook} locale={profileSettings?.language || "en"} tabs={sessionTabs} profiles={profileState.profiles}
+        onClose={() => setRunbook(null)} onJump={id => { setRunbook(null); activateTab(id); }}
+      /></Suspense>}
       {batchCommandRequest && <BatchCommandDialog
         request={batchCommandRequest}
         language={profileSettings?.language || "en"}
@@ -2004,7 +2114,7 @@ function App() {
         sent={batchCommandProgress.sent}
         total={batchCommandProgress.total}
         onClose={() => setBatchCommandRequest(null)}
-        onStart={(options, selectedTargetIds) => { void startBatchCommand(options, selectedTargetIds); }}
+        onStart={startBatchCommand}
         onStop={stopBatchCommand}
       />}
       {shortcutHelpOpen && <ShortcutHelpDialog
@@ -2024,7 +2134,7 @@ function App() {
           setRenameTabRequest(null);
         }}
       />}
-      {workspacesOpen && <WorkspacesModal manager={namedWorkspaces} language={profileSettings?.language || "en"} eligible={workspaceEligible} excluded={visibleTabs.length - workspaceEligible} onClose={() => setWorkspacesOpen(false)} />}
+      {workspacesOpen && <WorkspacesModal manager={namedWorkspaces} language={profileSettings?.language || "en"} eligible={workspaceEligible} excluded={mainTabs.length - workspaceEligible} onClose={() => setWorkspacesOpen(false)} />}
       {backupMode && <BackupModal
         mode={backupMode}
         language={profileSettings?.language || "en"}
@@ -2071,7 +2181,7 @@ function App() {
         onClose={() => { quitConfirmOpenRef.current = false; setQuitConfirmOpen(false); }}
         onConfirm={() => CloseWindow()}
       />}
-      {commandVars && <CommandVarsDialog commandName={commandVars.commandName} template={commandVars.template} placeholders={commandVars.placeholders} placeholderSpecs={commandVars.placeholderSpecs} locale={profileSettings?.language || "en"} onClose={() => setCommandVars(null)} onSubmit={(resolved) => { const send = commandVars.send; setCommandVars(null); send(resolved); }} />}
+      {commandVars && <CommandVarsDialog {...commandVars} locale={profileSettings?.language || "en"} onClose={() => setCommandVars(null)} onSubmit={(resolved) => { setCommandVars(null); commandVars.send(resolved); }} />}
       {prodCommandConfirm && <ConfirmDialog
         locale={profileSettings?.language || "en"}
         title={tr("prodCmdConfirmTitle", { host: prodCommandConfirm.targetTitle })}
@@ -2086,14 +2196,14 @@ function App() {
       />}
       {deployKeyTab && <DeployKeyDialog
         sessionId={deployKeyTab.id}
-        hostTitle={deployKeyTab.title}
-        profile={profileById.get(deployKeyTab.profileId)}
+        hostTitle={tabLabel(deployKeyTab)}
+        profile={sessionProfile(deployKeyTab, profileById.get(deployKeyTab.profileId))}
         locale={profileSettings?.language || "en"}
         onNotify={notify}
         onClose={() => setDeployKeyTab(null)}
         onSwitchToKeyAuth={async (privateKeyPath) => {
-          const profile = profileById.get(deployKeyTab.profileId);
-          if (!profile) return;
+          const profile = profilesRef.current.find(item => item.id === deployKeyTab.profileId);
+          if (!profile || !matchesEndpoint(deployKeyTab, profile)) throw new Error(tr("sessionTargetChanged"));
           await UpdateProfile(new types.Profile({ ...profile, authType: "privateKey", privateKeyPath }));
           await profileReload();
           notify(tr("deployKeyAuthSwitched"), "success");
@@ -2106,6 +2216,8 @@ function App() {
         rightLabel={compareDiff.rightTitle}
         oldText={compareDiff.leftText}
         newText={compareDiff.rightText}
+        oldEol={compareDiff.leftEol}
+        newEol={compareDiff.rightEol}
         locale={profileSettings?.language || "en"}
         onClose={() => setCompareDiff(null)}
       />}
@@ -2134,6 +2246,7 @@ function App() {
         }}
       />}
       {unsavedPrompt && <UnsavedChangesDialog
+        key={unsavedPrompt.tab.id}
         title={unsavedPrompt.tab.title}
         locale={profileSettings?.language || "en"}
         onCancel={() => { unsavedPrompt.resolve(false); setUnsavedPrompt(null); }}
@@ -2153,7 +2266,7 @@ function App() {
       {disconnectPrompt && <ConfirmDialog
         locale={profileSettings?.language || "en"}
         title={tr("disconnectConfirm")}
-        body={tr("disconnectConfirmBody", { title: disconnectPrompt.tab.title })}
+        body={tr("disconnectConfirmBody", { title: tabLabel(sessionTabs.find(tab => tab.id === disconnectPrompt.tab.id) || disconnectPrompt.tab) })}
         confirmText={tr("disconnectAction")}
         onClose={() => { disconnectPrompt.resolve(false); setDisconnectPrompt(null); }}
         onConfirm={() => { disconnectPrompt.resolve(true); setDisconnectPrompt(null); }}

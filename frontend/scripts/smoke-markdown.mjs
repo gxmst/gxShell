@@ -6,7 +6,7 @@ import { mkdtemp, readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createServer } from 'vite';
+import { createServer, preview } from 'vite';
 
 const require = createRequire(import.meta.url);
 const { chromium } = require('playwright');
@@ -14,8 +14,11 @@ const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const sample = await readFile(join(root, 'src/test/fixtures/mermaid-workflows.md'), 'utf8');
 const source = sample.split('```mermaid')[1].split('```')[0].trim().replace(/\r\n/g, '\n');
 const out = await mkdtemp(join(tmpdir(), 'gxshell-markdown-'));
-const server = await createServer({ root, server: { host: '127.0.0.1', port: 0 }, logLevel: 'error' });
-await server.listen();
+const production = process.argv.includes('--preview');
+const server = production
+  ? await preview({ root, preview: { host: '127.0.0.1', port: 0 }, logLevel: 'error' })
+  : await createServer({ root, server: { host: '127.0.0.1', port: 0 }, logLevel: 'error' });
+if (!production) await server.listen();
 let browser;
 let page;
 try {
@@ -38,6 +41,7 @@ try {
       '/errors.md': '# Errors\n\n```mermaid\nflowchart TD\n A[broken --> B\n```\n\n正文仍可阅读。\n\n```mermaid\nsequenceDiagram\n participant A as 用户\n participant B as 服务\n A->>B: 提问\n B-->>A: 回答\n```',
       '/wide.md': '# Wide diagram\n\n```mermaid\nflowchart LR\n A[开始] --> B[提取文本] --> C[分块] --> D[向量化] --> E[索引] --> F[检索] --> G[模型] --> H[检查引用] --> I[回答]\n```',
       '/other.md': '# Other\n\n普通文档内容。',
+      '/pie.md': '# Checks\n\n```mermaid\npie title Checks\n  "Passed" : 4\n  "Pending" : 1\n```',
       ...Object.fromEntries(Array.from({ length: 40 }, (_, index) => [`/note-${index}.md`, `# Note ${index}\n\n用于检查长文件列表的自动定位。`])),
       '/labels.md': '# Label variants\n\n```mermaid\nflowchart LR\n A["中文<br/>换行"] -->|证据| B["`**模型** 回答`"]\n```\n\n```mermaid\nstateDiagram-v2\n state "中文状态" as Ready\n [*] --> Ready\n Ready --> [*]\n```\n\n```mermaid\nclassDiagram\n class Document["文档"]\n class Answer["回答"]\n Document --> Answer : 引用\n```',
     };
@@ -59,6 +63,11 @@ try {
   }, { sample });
   page = await context.newPage();
   const errors = [];
+  const scripts = new Set();
+  page.on('request', request => {
+    const path = new URL(request.url()).pathname;
+    if (path.endsWith('.js')) scripts.add(path.split('/').pop());
+  });
   page.on('pageerror', (error) => errors.push(String(error)));
   await page.goto(server.resolvedUrls.local[0]);
   await page.waitForFunction(() => window.mdSmokeReady, null, { timeout: 30000 });
@@ -113,6 +122,12 @@ try {
   const labels = ['文档入库：资料新增或更新时', '选择授权资料', '提取和清理文本', '分块并保留来源', '建立检索索引', '在线问答：用户提问时', '用户问题', '在可见范围内检索', '挑选证据并控制长度', '问题与证据送入模型', '回答、引用、原文与运行记录'];
   await setSidebarCollapsed(true);
   await assertNavigationVisible('Collapsed sidebar before opening Markdown');
+  if (production) {
+    await open('/other.md');
+    await active().getByText('普通文档内容。', { exact: true }).waitFor();
+    const eager = [...scripts].filter(name => /^(xterm|terminalRuntime|re2js|mermaid[.-])/.test(name));
+    assert.deepEqual(eager, [], 'Plain Markdown loaded terminal or diagram code');
+  }
   await open('/workflows.md');
   await active().locator('.md-mermaid[data-md-rendered="true"]').waitFor({ timeout: 30000 });
   await assertNavigationVisible('Opening Markdown with the sidebar collapsed');
@@ -234,13 +249,25 @@ try {
   await navigation.getByRole('button', { name: '文档', exact: true }).click();
   await assertCurrentFileVisible();
   await assertNavigationVisible('Navigating between connections and documents');
+  await open('/pie.md');
+  await active().locator('.md-mermaid[data-md-rendered="true"]').waitFor();
+  assert.match(await drawing().textContent(), /Passed/);
   assert.deepEqual(errors, []);
-  console.log(JSON.stringify({ status: 'passed', screenshots: out, checks: ['11 Chinese flowchart labels', 'light and dark themes', '1440/900/540px reading', 'navigation remains reachable when opening/switching documents with a collapsed sidebar', 'long-folder current-file reveal after expansion', 'restored sidebar and navigation between sections', 'sidebar outline navigation and folding', 'independent diagram zoom', 'copy source', 'expanded dialog and scroll restoration', 'document search and zoom reset', 'cached diagrams across tab switches', 'wide diagram scrolling and fit', 'parse-error source and retry', 'sequence/state/class diagrams and multiline labels', 'render container cleanup'] }));
+  console.log(JSON.stringify({ status: 'passed', mode: production ? 'production' : 'development', screenshots: out, checks: [
+    ...(production ? ['plain Markdown defers terminal and diagram scripts'] : []),
+    '11 Chinese flowchart labels', 'light and dark themes', '1440/900/540px reading',
+    'navigation remains reachable when opening/switching documents with a collapsed sidebar', 'long-folder current-file reveal after expansion',
+    'restored sidebar and navigation between sections', 'sidebar outline navigation and folding', 'independent diagram zoom', 'copy source',
+    'expanded dialog and scroll restoration', 'document search and zoom reset', 'cached diagrams across tab switches', 'wide diagram scrolling and fit',
+    'parse-error source and retry', 'sequence/state/class diagrams and multiline labels', 'pie diagram', 'render container cleanup',
+  ] }));
 } catch (error) {
   if (page) await page.screenshot({ path: join(out, 'failure.png'), animations: 'disabled' }).catch(() => undefined);
   console.error(JSON.stringify({ status: 'failed', screenshots: out }));
   throw error;
 } finally {
   if (browser) await browser.close();
-  await server.close();
+  if (production) {
+    await new Promise((resolve, reject) => server.httpServer.close(error => error ? reject(error) : resolve()));
+  } else await server.close();
 }

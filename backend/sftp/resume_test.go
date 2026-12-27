@@ -176,6 +176,57 @@ func TestRemovablePartsNeverDeletesSimilarlyNamedUserFiles(t *testing.T) {
 	}
 }
 
+type downloadRaceFS struct {
+	localOSFiles
+	target string
+	backup string
+}
+
+func (fs *downloadRaceFS) Rename(from, to string) error {
+	if err := os.Rename(from, to); err != nil {
+		return err
+	}
+	if from == fs.target {
+		fs.backup = to
+		return os.WriteFile(fs.target, []byte("concurrent save"), 0600)
+	}
+	return nil
+}
+
+func TestDownloadCleanupKeepsRollbackBackups(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "report.csv")
+	part := localPartPath(target, resumeKey{source: "remote"})
+	if err := os.WriteFile(target, []byte("original"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(part, []byte("download"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	// Renaming the old file aside preserves its mtime. Even a brand-new
+	// rollback backup may be older than the cleanup threshold.
+	old := time.Now().Add(-partSweepAge - time.Hour)
+	if err := os.Chtimes(target, old, old); err != nil {
+		t.Fatal(err)
+	}
+	fs := &downloadRaceFS{target: target}
+	if err := replaceLocalTempWithFS(fs, part, target, true); err == nil || fs.backup == "" || !strings.Contains(err.Error(), fs.backup) {
+		t.Fatalf("expected the path of the retained backup, got %v", err)
+	}
+	if got, err := os.ReadFile(target); err != nil || string(got) != "concurrent save" {
+		t.Fatalf("lost a concurrent edit: %q, %v", got, err)
+	}
+	if got, err := os.ReadFile(fs.backup); err != nil || string(got) != "original" {
+		t.Fatalf("lost the original: %q, %v", got, err)
+	}
+	m := &Manager{}
+	for _, destination := range []string{target, filepath.Join(dir, "other.csv")} {
+		if got := m.localRemovableParts(destination, part); len(got) != 0 {
+			t.Fatalf("download to %s would delete a rollback backup: %v", destination, got)
+		}
+	}
+}
+
 // A part file for another destination is swept only once it is old enough that
 // no one could still be intending to resume it.
 func TestRemovablePartsSweepsOnlyAgedForeignParts(t *testing.T) {

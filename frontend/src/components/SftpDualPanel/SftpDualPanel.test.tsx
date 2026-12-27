@@ -15,21 +15,27 @@ const mocks = vi.hoisted(() => ({
     new types.RemoteFile({ name: "app.conf", path: `${dir === "/" ? "" : dir}/app.conf`, size: 256, isDir: false }),
     new types.RemoteFile({ name: "var", path: `${dir === "/" ? "" : dir}/var`, size: 0, isDir: true }),
   ])),
-  uploadFile: vi.fn(() => Promise.resolve()),
-  downloadFile: vi.fn(() => Promise.resolve()),
+  transfer: vi.fn(() => Promise.resolve()),
   compress: vi.fn(),
+  extract: vi.fn(),
+  preview: vi.fn(),
+  apply: vi.fn(),
   createRemoteDir: vi.fn(() => Promise.resolve()),
   deleteRemoteFile: vi.fn(() => Promise.resolve()),
+  compare: vi.fn(() => Promise.resolve({ local: "local-v1", remote: "remote-v1" })),
 }));
 
 vi.mock("../../../wailsjs/go/app/App", () => ({
   LocalHomeDir: mocks.localHomeDir,
   ListLocalDir: mocks.listLocalDir,
   ListRemoteDir: mocks.listRemoteDir,
-  UploadFileWithPolicy: mocks.uploadFile,
-  DownloadFileWithPolicy: mocks.downloadFile,
+  TransferPlannedFile: mocks.transfer,
+  CompareSftpTextFiles: mocks.compare,
   CreateRemoteDir: mocks.createRemoteDir,
   CompressRemoteEntries: mocks.compress,
+  ExtractRemoteArchive: mocks.extract,
+  PreviewRemoteArchiveMerge: mocks.preview,
+  ApplyRemoteArchiveMerge: mocks.apply,
   DeleteRemoteFile: mocks.deleteRemoteFile,
 }));
 
@@ -73,6 +79,223 @@ describe("SftpDualPanel full-featured dual-pane operations", () => {
     await act(async () => fireEvent.click(overwrite));
     expect(mocks.compress).toHaveBeenLastCalledWith("s1", "/", ["app.conf"], "app.conf.tar.gz", true);
     expect(notify).toHaveBeenCalledWith("Created archive app.conf.tar.gz", "success");
+  });
+
+  it("reports text content checks and marks equal-size files with different content", async () => {
+    const matchingLocalListing = [new types.LocalFile({
+      name: "settings.txt", path: "/home/alice/settings.txt", size: 4, isDir: false,
+    })];
+    mocks.listLocalDir.mockResolvedValueOnce(matchingLocalListing).mockResolvedValueOnce([...matchingLocalListing]);
+    mocks.listRemoteDir.mockResolvedValueOnce([new types.RemoteFile({
+      name: "settings.txt", path: "/settings.txt", size: 4, isDir: false,
+    })]);
+    const notify = vi.fn();
+    render(<SftpDualPanel active={activeTab} locale="en" onNotify={notify} />);
+    await screen.findAllByText("settings.txt");
+    fireEvent.click(screen.getByRole("button", { name: "Highlight directory differences" }));
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Verify same-size text files by content" }));
+    });
+    expect(mocks.compare).toHaveBeenCalledWith("s1", "/home/alice", "/", "settings.txt", 4);
+    expect(screen.getAllByText("Diff")).toHaveLength(2);
+    expect(notify).toHaveBeenCalledWith("Verified 1 files · 0 unavailable", "info");
+    mocks.compare.mockRejectedValueOnce(new Error("File is no longer readable"));
+    fireEvent.click(screen.getByRole("button", { name: "Verify same-size text files by content" }));
+    expect(await screen.findAllByText("Unknown")).toHaveLength(2);
+    expect(notify).toHaveBeenCalledWith("Verified 0 files · 1 unavailable", "warning");
+    fireEvent.click(screen.getByRole("button", { name: "Verify same-size text files by content" }));
+    expect(await screen.findAllByText("Diff")).toHaveLength(2);
+    fireEvent.click(screen.getAllByRole("button", { name: "Refresh" })[0]);
+    expect(await screen.findAllByText("Unknown")).toHaveLength(2);
+  });
+
+  it("bounds simultaneous document reads and ignores a check superseded by refresh", async () => {
+    const files = Array.from({ length: 40 }, (_, n) => ({ name: n + ".txt", path: "/" + n + ".txt", size: 4, isDir: false }));
+    const remote = files.map(file => new types.RemoteFile(file));
+    mocks.listLocalDir.mockResolvedValueOnce(files.map(file => new types.LocalFile(file)));
+    mocks.listRemoteDir.mockResolvedValueOnce(remote).mockResolvedValueOnce([...remote]);
+    let finish!: () => void;
+    mocks.compare.mockReturnValueOnce(new Promise(resolve => {
+      finish = () => resolve({ local: "late", remote: "old" });
+    }));
+    const notify = vi.fn();
+    render(<SftpDualPanel active={activeTab} locale="en" onNotify={notify} />);
+    await screen.findAllByText("0.txt");
+    fireEvent.click(screen.getByRole("button", { name: "Highlight directory differences" }));
+    const verify = screen.getByRole("button", { name: "Verify same-size text files by content" });
+    fireEvent.click(verify);
+    expect(verify).toBeDisabled();
+    const started = mocks.compare.mock.calls.length;
+    expect(started).toBeGreaterThan(0);
+    expect(started).toBeLessThanOrEqual(3);
+    fireEvent.click(screen.getByRole("button", { name: "Remote Refresh" }));
+    await waitFor(() => expect(verify).toBeEnabled());
+    await act(async () => finish());
+    expect(mocks.compare).toHaveBeenCalledTimes(started);
+    expect(screen.queryByText("Diff")).not.toBeInTheDocument();
+    expect(notify).not.toHaveBeenCalled();
+  });
+
+  it("keeps successful comparisons and sends both reviewed versions for overwrite", async () => {
+    const localTime = "2026-03-12T11:11:11.1234567Z";
+    const remoteTime = "2026-03-12T11:11:11Z";
+    const files = ["image.bin", "settings.txt"].map(name => ({ name, size: 4, isDir: false }));
+    mocks.listLocalDir.mockResolvedValueOnce(files.map(file => new types.LocalFile({
+      ...file, path: "/home/alice/" + file.name, modTime: localTime,
+    })));
+    mocks.listRemoteDir.mockResolvedValueOnce(files.map(file => new types.RemoteFile({
+      ...file, path: "/" + file.name, modTime: remoteTime,
+    })));
+    mocks.compare.mockRejectedValueOnce(new Error("invalid text file comparison"));
+    const notify = vi.fn();
+    render(<SftpDualPanel active={activeTab} locale="en" onNotify={notify} />);
+    const local = within(screen.getByRole("listbox", { name: "Local" }));
+    fireEvent.click(await local.findByText("settings.txt"));
+    fireEvent.click(screen.getByRole("button", { name: "Highlight directory differences" }));
+    fireEvent.click(screen.getByRole("button", { name: "Verify same-size text files by content" }));
+    expect(await local.findByText("Diff")).toBeVisible();
+    expect(notify).toHaveBeenCalledWith("Verified 1 files · 1 unavailable", "warning");
+    fireEvent.click(screen.getByRole("button", { name: "Upload" }));
+    expect(mocks.transfer).not.toHaveBeenCalled();
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Overwrite" })));
+    expect(mocks.transfer).toHaveBeenCalledExactlyOnceWith("s1", {
+      direction: "upload", localDir: "/home/alice", remoteDir: "/", name: "settings.txt",
+      source: { size: 4, modTime: localTime, sha256: "local-v1" },
+      destination: { size: 4, modTime: remoteTime, sha256: "remote-v1" },
+    });
+  });
+
+  it("requires a fresh decision for the new destination after a rejected download", async () => {
+    const name = "settings.txt";
+    const first = { size: 4, modTime: "2026-03-12T11:11:11.1234567Z" };
+    const changed = { size: 9, modTime: "2026-03-12T11:11:11.1234568Z" };
+    const source = { size: 8, modTime: "2026-03-11T09:00:00Z" };
+    const local = { name, path: "/home/alice/settings.txt", isDir: false };
+    const remote = new types.RemoteFile({ name, path: "/settings.txt", isDir: false, ...source });
+    mocks.listLocalDir.mockResolvedValueOnce([new types.LocalFile({ ...local, ...first })])
+      .mockResolvedValueOnce([new types.LocalFile({ ...local, ...changed })]);
+    mocks.listRemoteDir.mockResolvedValueOnce([remote]).mockResolvedValueOnce([remote]);
+    mocks.transfer.mockRejectedValueOnce(new Error("GX_PLAN_CHANGED: destination changed"));
+    const notify = vi.fn();
+    render(<SftpDualPanel active={activeTab} locale="en" onNotify={notify} />);
+    const download = async () => {
+      const remoteList = within(screen.getByRole("listbox", { name: "Remote" }));
+      fireEvent.click(await remoteList.findByText(name));
+      fireEvent.click(screen.getByRole("button", { name: "Download" }));
+      const dialog = within(screen.getByRole("dialog"));
+      await act(async () => fireEvent.click(dialog.getByRole("button", { name: "Overwrite" })));
+    };
+    await download();
+    expect(notify).toHaveBeenCalledWith(expect.stringContaining("Refresh both directories"), "error");
+    expect(screen.queryByRole("button", { name: "Retry failed files" })).toBeNull();
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+      fireEvent.click(screen.getByRole("button", { name: "Remote Refresh" }));
+    });
+    expect(mocks.transfer).toHaveBeenCalledTimes(1);
+    await download();
+    const plan = { direction: "download", localDir: "/home/alice", remoteDir: "/", name, source };
+    expect(mocks.transfer).toHaveBeenNthCalledWith(1, "s1", { ...plan, destination: first });
+    expect(mocks.transfer).toHaveBeenNthCalledWith(2, "s1", { ...plan, destination: changed });
+    expect(notify).toHaveBeenLastCalledWith("Downloaded 1 files", "success");
+  });
+
+  it("extracts to a new sibling folder, and lets the user rename it after a conflict", async () => {
+    mocks.listRemoteDir.mockResolvedValueOnce([new types.RemoteFile({
+      name: "daily.tar.gz", path: "/backup/daily.tar.gz", size: 1500, isDir: false,
+    })]);
+    mocks.extract.mockRejectedValueOnce(new Error("GX_EXTRACT_EXISTS: /backup/daily")).mockResolvedValueOnce(undefined);
+    const notify = vi.fn();
+    render(<SftpDualPanel active={activeTab} locale="en" standalone onNotify={notify} />);
+    fireEvent.click(await screen.findByText("daily.tar.gz"));
+    fireEvent.click(screen.getByRole("button", { name: "Extract to a new folder" }));
+    const field = within(screen.getByRole("dialog")).getByRole("textbox");
+    expect(field).toHaveValue("daily");
+    fireEvent.change(field, { target: { value: ".." } });
+    fireEvent.click(screen.getByRole("button", { name: "Extract" }));
+    expect(mocks.extract).not.toHaveBeenCalled();
+    fireEvent.change(field, { target: { value: "daily" } });
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Extract" })));
+    expect(mocks.extract).toHaveBeenCalledExactlyOnceWith("s1", "/backup/daily.tar.gz", "/backup/daily");
+    expect(screen.getByRole("alert")).toHaveTextContent("/backup/daily already exists");
+    expect(notify).not.toHaveBeenCalled();
+    fireEvent.change(field, { target: { value: "daily copy" } });
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Extract" })));
+    expect(mocks.extract).toHaveBeenLastCalledWith("s1", "/backup/daily.tar.gz", "/backup/daily copy");
+    expect(notify).toHaveBeenCalledExactlyOnceWith("Extracted daily.tar.gz to /backup/daily copy", "success");
+  });
+
+  it("refreshes the listing and keeps partial merge errors visible without replaying the request", async () => {
+    mocks.listRemoteDir.mockResolvedValueOnce([new types.RemoteFile({
+      name: "export.zip", path: "/export.zip", size: 1500, isDir: false,
+    })]);
+    mocks.preview.mockResolvedValueOnce({ version: "version", total: 3, conflicts: [{ path: "old.txt", canReplace: true }] });
+    let finish!: () => void;
+    mocks.apply.mockReturnValueOnce(new Promise(resolve => {
+      finish = () => resolve({ written: 1, skipped: 1, failed: 1, errors: ["data/locked.txt: permission denied"] });
+    }));
+    const notify = vi.fn();
+    render(<SftpDualPanel standalone active={activeTab} locale="zh-CN" onNotify={notify} />);
+    fireEvent.click(await screen.findByText("export.zip"));
+    fireEvent.click(screen.getByRole("button", { name: "解压到新目录" }));
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "预览合并到当前目录" })));
+    expect(mocks.preview).toHaveBeenCalledExactlyOnceWith("s1", "/export.zip");
+    fireEvent.click(screen.getByRole("button", { name: "合并" }));
+    expect(mocks.apply).toHaveBeenCalledExactlyOnceWith("s1", "/export.zip", "version", [{ path: "old.txt", action: "skip" }]);
+    expect(screen.getByRole("button", { name: "取消" })).toBeDisabled();
+    await act(async () => finish());
+    expect(mocks.listRemoteDir.mock.calls).toEqual([["s1", "/"], ["s1", "/"]]);
+    const summary = "已写入 1 项，跳过 1 项，失败 1 项";
+    expect(notify).toHaveBeenCalledExactlyOnceWith(summary, "error");
+    const dialog = within(screen.getByRole("dialog"));
+    expect(dialog.getByRole("alert")).toHaveTextContent(summary);
+    expect(dialog.getByRole("alert")).toHaveTextContent("data/locked.txt: permission denied");
+    expect(dialog.queryByRole("button", { name: "合并" })).toBeNull();
+    fireEvent.click(dialog.getByRole("button", { name: "关闭" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  });
+
+  it("ignores a late merge result after switching terminals even at the same path", async () => {
+    mocks.listRemoteDir.mockResolvedValueOnce([new types.RemoteFile({
+      name: "export.zip", path: "/export.zip", size: 1500, isDir: false,
+    })]);
+    mocks.preview.mockResolvedValueOnce({ version: "version", total: 2, conflicts: [] });
+    let finish!: () => void;
+    mocks.apply.mockReturnValueOnce(new Promise(resolve => {
+      finish = () => resolve({ written: 2, skipped: 0, failed: 0, errors: [] });
+    }));
+    const notify = vi.fn();
+    const panel = (id: string) => <SftpDualPanel standalone active={{ ...activeTab, id }} locale="en" onNotify={notify} />;
+    const { rerender } = render(panel("s1"));
+    fireEvent.click(await screen.findByText("export.zip"));
+    fireEvent.click(screen.getByRole("button", { name: "Extract to a new folder" }));
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Preview merge here" })));
+    fireEvent.click(screen.getByRole("button", { name: "Merge" }));
+    expect(mocks.apply).toHaveBeenCalledExactlyOnceWith("s1", "/export.zip", "version", []);
+    rerender(panel("s2"));
+    await act(async () => finish());
+    expect(mocks.listRemoteDir.mock.calls).toEqual([["s1", "/"], ["s2", "/"]]);
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(notify).not.toHaveBeenCalled();
+  });
+
+  it("ignores a late extraction result when the user switches sessions", async () => {
+    mocks.listRemoteDir.mockResolvedValueOnce([new types.RemoteFile({
+      name: "export.zip", path: "/export.zip", size: 1500, isDir: false,
+    })]);
+    let finish!: () => void;
+    mocks.extract.mockReturnValueOnce(new Promise<void>(resolve => { finish = resolve; }));
+    const notify = vi.fn();
+    const panel = (id: string) => <SftpDualPanel standalone active={{ ...activeTab, id }} locale="en" onNotify={notify} />;
+    const { rerender } = render(panel("s1"));
+    fireEvent.click(await screen.findByText("export.zip"));
+    fireEvent.click(screen.getByRole("button", { name: "Extract to a new folder" }));
+    fireEvent.click(screen.getByRole("button", { name: "Extract" }));
+    rerender(panel("s2"));
+    await act(async () => finish());
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(notify).not.toHaveBeenCalled();
+    expect(mocks.extract).toHaveBeenCalledExactlyOnceWith("s1", "/export.zip", "/export");
   });
 
   it("dismisses a late archive conflict after changing sessions", async () => {
@@ -127,7 +350,9 @@ describe("SftpDualPanel full-featured dual-pane operations", () => {
     expect(localPath).toHaveValue("/home/alice");
     expect(notify).toHaveBeenCalledTimes(2);
     await act(async () => { fireEvent.click(upload); });
-    expect(mocks.uploadFile).toHaveBeenCalledWith("s1", "/home/alice/alpha.txt", "/alpha.txt", false);
+    expect(mocks.transfer).toHaveBeenCalledWith("s1", {
+      direction: "upload", localDir: "/home/alice", remoteDir: "/", name: "alpha.txt", source: { size: 512 },
+    });
   });
 
   it("ignores a late directory error after a newer navigation succeeds", async () => {
@@ -175,9 +400,10 @@ describe("SftpDualPanel full-featured dual-pane operations", () => {
     await act(async () => {
       fireEvent.click(screen.getByRole("button", { name: "Upload" }));
     });
-    expect(mocks.uploadFile).toHaveBeenCalledTimes(2);
-    expect(mocks.uploadFile).toHaveBeenNthCalledWith(1, "s1", "/home/alpha.txt", "/alpha.txt", false);
-    expect(mocks.uploadFile).toHaveBeenNthCalledWith(2, "s1", "/home/beta.log", "/beta.log", false);
+    expect(mocks.transfer).toHaveBeenCalledTimes(2);
+    const upload = { direction: "upload", localDir: "/home", remoteDir: "/" };
+    expect(mocks.transfer).toHaveBeenNthCalledWith(1, "s1", { ...upload, name: "alpha.txt", source: { size: 512 } });
+    expect(mocks.transfer).toHaveBeenNthCalledWith(2, "s1", { ...upload, name: "beta.log", source: { size: 2048 } });
 
     // Remote New Folder
     fireEvent.click(screen.getByRole("button", { name: "New folder" }));

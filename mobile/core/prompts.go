@@ -74,17 +74,15 @@ func (b *PromptBroker) enqueue(prompt PendingPrompt) (promptReply, bool) {
 
 	b.emit("mobile:prompt", prompt)
 
-	timer := time.NewTimer(b.timeout)
+	// Approval, timeout and shutdown compete for the same pending entry.
+	// Publish the close after the prompt even if a reply arrived immediately.
+	timer := time.AfterFunc(b.timeout, func() {
+		_ = b.resolve(prompt.ID, promptReply{canceled: true})
+	})
 	defer timer.Stop()
-	select {
-	case reply := <-entry.ch:
-		return reply, !reply.canceled
-	case <-timer.C:
-		b.mu.Lock()
-		delete(b.pending, prompt.ID)
-		b.mu.Unlock()
-		return promptReply{}, false
-	}
+	reply := <-entry.ch
+	b.emit("mobile:prompt-closed", map[string]string{"id": prompt.ID})
+	return reply, !reply.canceled
 }
 
 func (b *PromptBroker) ConfirmHostKey(host, fingerprint string) bool {
@@ -131,6 +129,10 @@ func (b *PromptBroker) KeyboardInteractive(sessionID, name, instruction string, 
 }
 
 func (b *PromptBroker) Resolve(id string, approved bool, answers []string) error {
+	return b.resolve(id, promptReply{approved: approved, answers: answers})
+}
+
+func (b *PromptBroker) resolve(id string, reply promptReply) error {
 	b.mu.Lock()
 	entry, ok := b.pending[id]
 	if ok {
@@ -140,10 +142,7 @@ func (b *PromptBroker) Resolve(id string, approved bool, answers []string) error
 	if !ok {
 		return errors.New("prompt not found or already expired")
 	}
-	select {
-	case entry.ch <- promptReply{approved: approved, answers: answers}:
-	default:
-	}
+	entry.ch <- reply
 	return nil
 }
 

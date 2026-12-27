@@ -4,7 +4,7 @@ import { StartAiInspectionBatch, ListAiInspectionBatches, CancelAiInspectionBatc
 import { EventsOn } from "../../../wailsjs/runtime/runtime";
 import type { InspectionBatch, InspectionRun } from "../../../wailsjs/go/workflow";
 import type { Tab, Toast } from "../../types";
-import { isRemoteSession } from "../../utils/sessionIdentity";
+import { isRemoteSession, tabLabel } from "../../utils/sessionIdentity";
 import { t } from "../../i18n";
 import { ModalShell } from "../modals/ModalShell";
 import { InspectionReport } from "./InspectionReport";
@@ -120,7 +120,7 @@ export function InspectionBatchPanel({ locale, tabs, history, onUpdated, onNotif
       {targets.map((tab) => {
         const occupied = history.some((run) => !terminal.has(run.state) && (tab.profileId ? run.profileId === tab.profileId : run.sessionId === tab.id));
         return <label key={tab.id}><input type="checkbox" checked={selectedTargets.some((value) => value.id === tab.id)} disabled={occupied || (!selected.includes(tab.id) && selectedTargets.length >= 12)}
-          onChange={(event) => setSelected((values) => event.target.checked ? [...values.filter((id) => targets.some((target) => target.id === id)), tab.id] : values.filter((id) => id !== tab.id))} />{tab.title}{occupied && <small>{t(locale, "inspectionCollecting")}</small>}</label>;
+          onChange={(event) => setSelected((values) => event.target.checked ? [...values.filter((id) => targets.some((target) => target.id === id)), tab.id] : values.filter((id) => id !== tab.id))} />{tabLabel(tab)}{occupied && <small>{t(locale, "inspectionCollecting")}</small>}</label>;
       })}
       {!targets.length && <p>{t(locale, "aiNoConnectedTarget")}</p>}
     </fieldset>

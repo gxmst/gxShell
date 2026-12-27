@@ -53,17 +53,22 @@ try {
         sessionLog: { enabled: false, timestamps: true, maxFileMb: 10, maxSessionMb: 100 },
         terminal: { fontFamily: 'Consolas, monospace', fontSize: 14, lineHeight: 1.25, cursorStyle: 'block', cursorBlink: true, themeName: cfg.theme || 'Dark', backgroundOpacity: 1, scrollbackLines: 5000 },
       };
-      const sessions = [{ id: 's1', profileId: 'p1', name: 'prod-api', state: 'connected', cols: 100, rows: 30 }];
-      const profiles = [{ id: 'p1', name: 'prod-api', group: 'Prod', host: 'prod.test', port: 22, username: 'ops', authType: 'agent', rememberPassword: false, favorite: true, tags: [], tunnels: [], cliEnabled: false, autoReconnect: false, description: '' }];
+      const route = { endpointId: 'route-prod', host: 'prod.test', port: 22, username: 'ops' };
+      const sessions = [{ ...route, id: 's1', profileId: 'p1', runtimeId: 'profile:p1', generation: 2, name: 'prod-api', state: 'connected', cols: 100, rows: 30 }];
+      const profiles = [{ ...route, id: 'p1', name: 'prod-api', group: 'Prod', authType: 'agent', rememberPassword: false, favorite: true, tags: [], tunnels: [], cliEnabled: false, autoReconnect: false, description: '' }];
       for (let index = 2; index <= cfg.profileCount; index++) {
-        profiles.push({ ...profiles[0], id: `p${index}`, host: `prod-${index}.test` });
+        profiles.push({ ...profiles[0], id: `p${index}`, host: `prod-${index}.test`, endpointId: `route-${index}` });
       }
       window.__downloads = [];
+      window.__acknowledgements = [];
+      window.__retries = [];
       window.__transferControls = [];
       let speedRevision = 0;
       let speedLimit = 0;
       const app = {
         GetSettings: () => settings,
+        AcknowledgeTerminalOutput: (id, offset) => window.__acknowledgements.push([id, offset]),
+        SelectDownloadPath: name => '/downloads/' + name,
         ListProfiles: () => profiles,
         ListCommands: () => [],
         ListSessions: () => sessions,
@@ -78,10 +83,18 @@ try {
           topProcesses: [{ pid: '101', user: 'root', command: 'nginx', cpu: 3.2, memory: 1.5 }],
         }),
         ListRemoteDir: (_id, path) => Array.from({ length: cfg.files || 1 }, (_, index) => {
-          const name = cfg.files ? `report-${index + 1}.csv` : 'README.md';
+          const name = cfg.archive || (cfg.files ? `report-${index + 1}.csv` : 'README.md');
           return { name, path: `${path}/${name}`, isDir: false, size: 512, modTime: '2026-12-12T00:00:00Z' };
         }),
         GetTransferSnapshot: () => ({ revision: 1, events: cfg.history || [], speedLimit, speedLimitRevision: speedRevision }),
+        PreviewRemoteArchiveMerge: () => ({ version: 'reviewed', total: 4, conflicts: [
+          { path: 'etc/app.conf', canReplace: true }, { path: 'reports/summary.csv', canReplace: true },
+          { path: 'release.zip', canReplace: false },
+        ] }),
+        ApplyRemoteArchiveMerge: (...args) => {
+          window.__merge = args;
+          return { written: 3, skipped: 1, failed: 0, errors: [] };
+        },
         SetTransferSpeedLimit: (limit) => {
           speedLimit = limit;
           window.__emit('sftp:speed-limit', { bytesPerSecond: limit, revision: ++speedRevision });
@@ -89,9 +102,15 @@ try {
         PauseTransfer: (id) => { window.__transferControls.push(['pause', id]); return true; },
         ResumeTransfer: (id) => { window.__transferControls.push(['resume', id]); return true; },
         CancelTransfer: (id) => { window.__transferControls.push(['cancel', id]); return true; },
-        DownloadFileWithPolicy: (...args) => {
-          window.__downloads.push(args);
-          if (cfg.batch && !window.__retriedBatch && args[1].endsWith('report-2.csv')) {
+        RetryTransfer: (...args) => {
+          window.__retries.push(args);
+          if (cfg.conflict && !args[3]) return { overwriteVersion: 'current', size: 512 };
+          return {};
+        },
+        DownloadFileWithPolicy: (...args) => window.__downloads.push(args),
+        TransferPlannedFile: (sessionId, plan) => {
+          window.__downloads.push([sessionId, plan]);
+          if (cfg.batch && !window.__retriedBatch && plan.name === 'report-2.csv') {
             throw new Error('Connection interrupted while downloading report-2.csv');
           }
         },
@@ -115,9 +134,17 @@ try {
       }, { get: (t, k) => t[k] || (() => undefined) });
     }, setup);
     const page = await context.newPage();
+    let resumeTerminal;
+    if (production && setup.holdTerminal) {
+      const pending = new Promise(resolve => { resumeTerminal = resolve; });
+      await page.route('**/assets/xterm-*.js', async route => {
+        await pending;
+        await route.continue();
+      });
+    }
     page.on('pageerror', (e) => errors.push(`${query}: ${e}`));
-    await page.goto(`${baseUrl}/${query}`);
-    return { context, page };
+    await page.goto(`${baseUrl}/${query}`, { waitUntil: 'domcontentloaded' });
+    return { context, page, resumeTerminal };
   }
 
   // 1. Every native background update during dark boot must match the themed root.
@@ -189,10 +216,51 @@ try {
     await context.close();
   }
 
-  // 5. Detached terminal stays in restoring before handshake.
+  // The standalone route has no workbench CSS. Its floating transfer card
+  // must still be positioned over the file list after a download.
   {
-    const { context, page } = await openRoute('?terminal=s1&title=prod-api&theme=Dark&lang=zh-CN', { theme: 'Dark', lang: 'zh-CN' });
+    const { context, page } = await openRoute('?sftp=s1&theme=Light&lang=en', { theme: 'Light', lang: 'en', archive: 'report.bin' });
+    await page.locator('.sftp-file-row').getByTitle('Download', { exact: true }).click();
+    const card = page.locator('.floating-card');
+    await card.locator('.xfer-center').waitFor();
+    assert.equal(await card.evaluate(node => window.getComputedStyle(node).position), 'fixed');
+    await card.locator('.floating-card-close').click();
+    await card.waitFor({ state: 'hidden' });
+    await context.close();
+  }
+
+  // Force the snapshot and live bytes to arrive before the terminal renderer.
+  {
+    const { context, page, resumeTerminal } = await openRoute('?terminal=s1&title=prod-api&theme=Dark&lang=zh-CN', { theme: 'Dark', lang: 'zh-CN', holdTerminal: true });
     await page.locator('.terminal-statusbar[data-state="restoring"]').waitFor();
+    await page.evaluate(async () => {
+      const peer = new window.BroadcastChannel('gx:terminal-window:s1');
+      const settings = await window.go.app.App.GetSettings();
+      peer.onmessage = ({ data }) => {
+        if (data.kind === 'ready' && !window.__terminalClient) {
+          window.__terminalClient = data.client;
+          peer.postMessage({ kind: 'screen', client: data.client, info: { state: 'connected', title: 'prod-api', settings },
+            snapshot: { screen: 'hello', cols: 80, rows: 24, seq: 5, outputOffset: 5 } });
+        } else if (data.kind === 'restored' && data.client === window.__terminalClient) {
+          window.__restored = true;
+          peer.close();
+        }
+      };
+    });
+    await page.locator('.terminal-statusbar[data-state="connected"]').waitFor();
+    await page.evaluate(() => window.__emit('terminal:data', { sessionId: 's1', data: ' world', seq: 6, outputOffset: 11 }));
+    if (resumeTerminal) {
+      assert.equal(await page.locator('.xterm').count(), 0);
+      assert.equal(await page.evaluate(() => !!window.__restored), false, 'Child confirmed an unrendered snapshot');
+      resumeTerminal();
+    }
+    await page.waitForFunction(() => window.__restored);
+    await page.waitForFunction(() => window.__acknowledgements.some(([id, offset]) => id === 's1' && offset === 11));
+    await page.keyboard.press('Control+f');
+    await page.locator('.cmdk-find input').fill('hello world');
+    await page.locator('.cmdk-find').getByText('1/1', { exact: true }).waitFor();
+    await page.keyboard.press('Escape');
+    await page.locator('.xterm-helper-textarea:focus').waitFor({ state: 'attached' });
     await context.close();
   }
 
@@ -203,6 +271,7 @@ try {
     const targetPath = `C:/Downloads/${name}`;
     const history = [{
       sessionId: 's1', jobId: 'download-1', path: sourcePath, sourcePath, targetPath,
+      runtimeId: 'profile:p1', endpointId: 'route-prod',
       revision: 1, direction: 'download', status: 'failed', error: `Interrupted while downloading ${name}`,
       done: 0, total: 1024, retryable: true, finishedAt: 1797033600000,
     }];
@@ -222,7 +291,39 @@ try {
     await retry.click({ trial: true });
     await page.keyboard.press('Enter');
     await row.locator('.xfer-retry-state[data-failed="false"]').waitFor();
-    assert.deepEqual(await page.evaluate(() => window.__downloads), [['s1', sourcePath, targetPath, false]]);
+    assert.deepEqual(await page.evaluate(() => window.__retries), [['download-1', 's1', false, '']]);
+    assert.deepEqual(await page.evaluate(() => window.__downloads), []);
+    await context.close();
+  }
+
+  // Reusing the same terminal slot must not silently move an overwrite to another host.
+  {
+    const history = [{
+      sessionId: 'old', jobId: 'upload-1', profileId: 'p1', runtimeId: 'profile:p1', generation: 1,
+      endpointId: 'route-old', host: 'old.test', username: 'ops', port: 22, direction: 'upload',
+      path: '/srv/report.csv', sourcePath: 'report.csv', targetPath: '/srv/report.csv',
+      revision: 1, status: 'failed', retryable: true, overwrite: true, done: 0, total: 1024,
+    }];
+    const { context, page } = await openRoute('?transfers=s1&lang=en', { lang: 'en', history, conflict: true });
+    await page.setViewportSize({ width: 360, height: 640 });
+    const row = page.locator('.xfer-history-row');
+    const retry = row.locator('.mini-btn');
+    await retry.click();
+    await row.getByText('ops@old.test:22 · old', { exact: true }).first().waitFor();
+    assert(await retry.isDisabled());
+    assert.deepEqual(await page.evaluate(() => window.__retries), []);
+    const choice = row.locator('.xfer-retry-target select');
+    assert.match(await choice.innerText(), /ops@prod.test:22/);
+    await choice.selectOption('s1');
+    await retry.click();
+    const prompt = page.getByRole('dialog');
+    await prompt.getByText(/ops@prod.test:22/).waitFor();
+    assert.deepEqual(await page.evaluate(() => window.__retries), [['upload-1', 's1', true, '']]);
+    await prompt.locator('.btn-danger').click();
+    await row.locator('.xfer-retry-state[data-failed="false"]').waitFor();
+    assert.deepEqual(await page.evaluate(() => window.__retries), [
+      ['upload-1', 's1', true, ''], ['upload-1', 's1', true, 'current'],
+    ]);
     await context.close();
   }
 
@@ -264,6 +365,38 @@ try {
     await context.close();
   }
 
+  {
+    const { context, page } = await openRoute('?sftp=s1&theme=Light&lang=en', { theme: 'Light', lang: 'en', archive: 'release.zip' });
+    await page.locator('.sftp-mode-switch [role="tab"]').last().click();
+    await page.locator('.sftp-dual-standalone [role="listbox"]').last().getByRole('option').first().click();
+    await page.getByRole('button', { name: 'Extract to a new folder' }).click();
+    const dialog = page.getByRole('dialog');
+    await dialog.getByRole('button', { name: 'Preview merge here' }).click();
+    const conflicts = dialog.locator('.sftp-merge-conflicts select');
+    await conflicts.first().waitFor();
+    assert.deepEqual(await conflicts.evaluateAll(nodes => nodes.map(node => node.value)), ['skip', 'skip', 'skip']);
+    assert.equal(await conflicts.last().locator('option[value="replace"]').count(), 0);
+    await conflicts.nth(0).selectOption('replace');
+    await conflicts.nth(1).selectOption('rename');
+    const confirm = dialog.getByRole('button', { name: 'Confirm replacement (1)' });
+    assert(await confirm.isDisabled());
+    await dialog.getByRole('textbox').fill('new-summary.csv');
+    await page.setViewportSize({ width: 360, height: 640 });
+    assert(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth + 1), 'Archive merge dialog overflows');
+    await confirm.click();
+    await dialog.waitFor({ state: 'hidden' });
+    const [id, archive, version, choices] = await page.evaluate(() => window.__merge);
+    assert.equal(id, 's1');
+    assert(archive.endsWith('/release.zip'));
+    assert.equal(version, 'reviewed');
+    assert.deepEqual(choices, [
+      { path: 'etc/app.conf', action: 'replace' },
+      { path: 'reports/summary.csv', action: 'rename', name: 'new-summary.csv' },
+      { path: 'release.zip', action: 'skip' },
+    ]);
+    await context.close();
+  }
+
   for (const [theme, lang] of [['Dark', 'zh-CN'], ['Light', 'en']]) {
     const { context, page } = await openRoute('?sftp=s1&theme=' + theme + '&lang=' + lang, { theme, lang, files: 3, batch: true });
     await page.locator('.sftp-mode-switch [role="tab"]').last().click();
@@ -287,15 +420,18 @@ try {
     await page.evaluate(() => { window.__retriedBatch = true; });
     await batch.locator('.sftp-batch-retry').click();
     await page.waitForFunction(() => window.__downloads.length === 4);
-    assert((await page.evaluate(() => window.__downloads[3]))[1].endsWith('/report-2.csv'), 'Retry included a successful file');
+    assert.deepEqual(await page.evaluate(() => window.__downloads[3]), ['s1', {
+      direction: 'download', localDir: '/home/smoke', remoteDir: '/', name: 'report-2.csv',
+      source: { size: 512, modTime: '2026-12-12T00:00:00Z' },
+    }]);
     await context.close();
   }
 
   assert.equal(errors.length, 0, 'Unexpected page errors\n' + errors.join('\n'));
   console.log(JSON.stringify({ status: 'passed', mode: production ? 'production' : 'development', screenshots: out,
-    checks: ['dark boot', 'quick connect', 'monitor trends', '10,000-file virtual list', 'terminal handshake',
+    checks: ['dark boot', 'quick connect', 'monitor trends', '10,000-file virtual list', 'standalone transfer card', 'terminal restore acknowledgement and queued output', 'focus after terminal search',
       'shared speed limit revisions', 'scoped bulk controls and cancel confirmation', 'batch failure continuation and retry',
-      '360px transfer layouts in both themes and languages'] }));
+      'route-bound retry and overwrite confirmation', 'previewed archive conflicts', '360px transfer layouts in both themes and languages'] }));
 } finally {
   if (browser) await browser.close();
   if (production) {

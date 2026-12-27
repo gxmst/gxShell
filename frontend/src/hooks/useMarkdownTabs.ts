@@ -13,7 +13,7 @@ import type { Drawer, MarkdownOpenTarget, RecentMarkdownItem, Tab } from "../typ
 import { isWindowsPlatform } from "../utils/clipboard";
 import { usePersistedState } from "./usePersistedState";
 import { t } from "../i18n";
-import { isRemoteSession } from "../utils/sessionIdentity";
+import { isRemoteSession, sessionProfile } from "../utils/sessionIdentity";
 import { documentDirectory } from "../utils/textFiles";
 
 const normalizeLocalPath = (filePath: string) => filePath.replace(/\\/g, "/");
@@ -36,9 +36,9 @@ const readWorkspaceFiles = (): { paths: string[]; activePath: string } => {
   }
 };
 
-const recentMarkdownId = (item: Pick<RecentMarkdownItem, "source" | "path" | "profileId" | "sessionId">) => {
+const recentMarkdownId = (item: Omit<RecentMarkdownItem, "id" | "openedAt">) => {
   if (item.source === "local") return `local:${localPathKey(item.path)}`;
-  return `remote:${item.profileId || item.sessionId || ""}:${item.path}`;
+  return `remote:${item.endpointId || item.sessionId || ""}:${item.runtimeId || item.profileId || ""}:${item.path}`;
 };
 
 interface UseMarkdownTabsParams {
@@ -187,14 +187,16 @@ export function useMarkdownTabs({
 
   const rememberRemote = useCallback((sessionID: string, remotePath: string) => {
     const sessionTab = tabsRef.current.find((tab) => tab.id === sessionID);
-    const profile = sessionTab ? profilesRef.current.find((item) => item.id === sessionTab.profileId) : undefined;
+    const profile = sessionTab && sessionProfile(sessionTab, profilesRef.current.find((item) => item.id === sessionTab.profileId));
     rememberMarkdown({
       source: "remote",
       path: remotePath,
       title: fileNameFromPath(remotePath),
       sessionId: sessionID,
       profileId: sessionTab?.profileId,
-      host: profile ? `${profile.username}@${profile.host}` : sessionTab?.title,
+      runtimeId: sessionTab?.runtimeId,
+      endpointId: sessionTab?.endpointId,
+      host: profile ? `${profile.username}@${profile.host}${profile.port && profile.port !== 22 ? `:${profile.port}` : ""}` : sessionTab?.title,
     });
   }, [rememberMarkdown]);
 
@@ -217,6 +219,10 @@ export function useMarkdownTabs({
     const newTab: Tab = {
       id: newMarkdownTabId(),
       profileId: sessionTab?.profileId || "",
+      endpointId: sessionTab?.endpointId,
+      host: sessionTab?.host,
+      username: sessionTab?.username,
+      port: sessionTab?.port,
       title: fileNameFromPath(remotePath),
       state: "connected",
       type: "markdown",
@@ -257,9 +263,9 @@ export function useMarkdownTabs({
         return;
       }
 
-      const liveSession = tabsRef.current.find((tab) => (
-        isRemoteSession(tab) && (tab.id === item.sessionId || (!!item.profileId && tab.profileId === item.profileId))
-      ));
+      const candidates = tabsRef.current.filter(tab => isRemoteSession(tab) && (!item.endpointId || item.endpointId === tab.endpointId));
+      const liveSession = candidates.find(tab => tab.id === item.sessionId)
+        || candidates.find(tab => item.endpointId && tab.profileId === item.profileId && (!item.runtimeId || tab.runtimeId === item.runtimeId));
       if (!liveSession) {
         notify(t(language, "connectServerFirstTextFile"), "info");
         return;

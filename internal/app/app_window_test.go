@@ -5,11 +5,69 @@ import (
 	"testing"
 	"time"
 
+	sshmanager "gxShell/backend/ssh"
 	"gxShell/backend/types"
 	"gxShell/internal/desktop"
 
 	"github.com/wailsapp/wails/v3/pkg/application"
 )
+
+func TestRemoteDocumentSessionFollowsOnlyTheSameEndpointAndInstance(t *testing.T) {
+	const file = "/same.txt"
+	profile := types.Profile{ID: "prod", Host: "a.example.test", Username: "ops", Port: 22}
+	jump := types.Profile{ID: "hop", Host: "jump.example.test", Username: "ops", Port: 22}
+	old := types.SessionInfo{
+		ID: "first", ProfileID: profile.ID, RuntimeID: "profile:prod:terminal:2", InstanceID: "2",
+		EndpointID: sshmanager.EndpointID(profile, jump), Generation: 1, State: types.SessionDisconnected,
+	}
+	key := remoteDocumentWindowKey(old, file)
+	next := old
+	next.ID, next.Generation, next.State = "replacement", 2, types.SessionConnected
+	if remoteDocumentWindowKey(next, file) != key {
+		t.Fatal("reopening after reconnect would create a second editor")
+	}
+	other := next
+	other.ID, other.InstanceID = "sibling", "3"
+	if got := remoteDocumentSession(key, file, []types.SessionInfo{other, old, next}); got != next.ID {
+		t.Fatalf("selected %q instead of the matching replacement", got)
+	}
+	if got := remoteDocumentSession(key, "/other.txt", []types.SessionInfo{next}); got != "" {
+		t.Fatal("window resolved another file")
+	}
+	for name, change := range map[string]func(*types.SessionInfo){
+		"changed host": func(s *types.SessionInfo) {
+			changed := profile
+			changed.Host = "b.example.test"
+			s.EndpointID = sshmanager.EndpointID(changed, jump)
+		},
+		"changed jump": func(s *types.SessionInfo) {
+			changed := jump
+			changed.Port = 2222
+			s.EndpointID = sshmanager.EndpointID(profile, changed)
+		},
+		"different instance": func(s *types.SessionInfo) { s.InstanceID = "3" },
+		"different runtime":  func(s *types.SessionInfo) { s.RuntimeID = "profile:other" },
+		"missing endpoint":   func(s *types.SessionInfo) { s.EndpointID = "" },
+		"disconnected":       func(s *types.SessionInfo) { s.State = types.SessionDisconnected },
+	} {
+		t.Run(name, func(t *testing.T) {
+			candidate := next
+			change(&candidate)
+			if got := remoteDocumentSession(key, file, []types.SessionInfo{candidate}); got != "" {
+				t.Fatalf("picked an unrelated session: %q", got)
+			}
+		})
+	}
+	duplicate := next
+	duplicate.ID = "duplicate"
+	if got := remoteDocumentSession(key, file, []types.SessionInfo{next, duplicate}); got != "" {
+		t.Fatal("picked an ambiguous session")
+	}
+	old.EndpointID, next.EndpointID = "", ""
+	if remoteDocumentWindowKey(old, file) == remoteDocumentWindowKey(next, file) {
+		t.Fatal("unidentified connections shared a document window")
+	}
+}
 
 // The window-control bindings run before Wails publishes its context in tests
 // (and, in the renderer, until the bindings inject). Every method must be a
@@ -154,6 +212,40 @@ func TestRevealWindowIsSafeWithoutLiveWindow(t *testing.T) {
 	a.RevealWindow(context.Background())
 	unknown := context.WithValue(context.Background(), application.WindowKey, &application.WebviewWindow{})
 	a.RevealWindow(unknown)
+}
+
+func TestDelayedRevealIgnoresClosedReusableWindow(t *testing.T) {
+	a := NewApp()
+	view := &desktopView{reusable: true, hiddenReusable: true, pendingMaximise: true}
+	a.viewWindows = map[string]*desktopView{"settings": view}
+	a.revealViewByKey("settings", view, false)
+	if view.revealed || !view.pendingMaximise {
+		t.Fatal("delayed reveal consumed a hidden window's next open")
+	}
+	view.hiddenReusable = false
+	a.revealViewByKey("settings", view, true)
+	if !view.revealed || view.pendingMaximise {
+		t.Fatal("explicit reopen should reveal the window and apply its saved layout")
+	}
+}
+
+func TestOpenTerminalWindowFocusesDisconnectedView(t *testing.T) {
+	a := NewApp()
+	// The transport has gone away, but the detached terminal still owns its
+	// scrollback and reconnect button. Use the reveal state without a native UI.
+	terminal := &desktopView{revealed: true, pendingMaximise: true}
+	panel := &desktopView{}
+	a.viewWindows = map[string]*desktopView{"terminal-old": terminal, "sftp-old": panel}
+	if err := a.OpenTerminalWindow("old", "Server"); err != nil {
+		t.Fatalf("focus detached terminal: %v", err)
+	}
+	if terminal.pendingMaximise || panel.revealed {
+		t.Fatal("expected a forced reveal of the existing terminal only")
+	}
+	delete(a.viewWindows, "terminal-old")
+	if err := a.OpenTerminalWindow("old", "Server"); err == nil {
+		t.Fatal("opening a new terminal requires a live session")
+	}
 }
 
 func TestSyncOpenWindowThemesUpdatesCachedThemeAndChromeColors(t *testing.T) {

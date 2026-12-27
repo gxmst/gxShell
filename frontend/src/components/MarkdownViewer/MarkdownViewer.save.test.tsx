@@ -1,10 +1,16 @@
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { DocumentTestWorker } from '../../test/documentWorker';
 import { memoryStorage } from '../../test/memoryStorage';
+import { WorkspaceWindow } from '../NativeTerminal/WorkspaceWindow';
 import MarkdownViewer from './MarkdownViewer';
 
 const appMocks = vi.hoisted(() => ({
+  events: new Map<string, (data?: unknown) => void>(),
+  resolveSession: vi.fn(),
+  closeWindow: vi.fn(async () => undefined),
+  listRemoteBackups: vi.fn(async () => [{ name: 'notes.txt.bak.snap', path: '/notes.txt.bak.snap', size: 19 }]),
+  readRemoteBackup: vi.fn(),
   restoreRemoteBackup: vi.fn(),
   readLocalFile: vi.fn(),
   readLocalPdf: vi.fn(),
@@ -22,13 +28,26 @@ const appMocks = vi.hoisted(() => ({
   saveResult: { saved: true, conflict: false, version: 'v2' },
 }));
 
+vi.mock('../../../wailsjs/runtime/runtime', () => ({
+  EventsOn: (name: string, handle: (data?: unknown) => void) => {
+    appMocks.events.set(name, handle);
+    return () => appMocks.events.delete(name);
+  },
+  BrowserOpenURL: vi.fn(),
+}));
+
 // The viewer loads a document together with the version it has to send back
 // when saving. These tests are about the text, so the adapter fills the version
 // in and the mocks keep their plain-string contract; the write mocks still see
 // the version so the assertions can check it is the one that was loaded.
 vi.mock('../../../wailsjs/go/app/App', () => ({
-  ListRemoteBackups: async () => [{ name: 'notes.txt.bak.snap', path: '/notes.txt.bak.snap', size: 19 }],
-  ReadRemoteBackup: async () => ({ content: 'old snapshot', version: 'snapshot-version' }),
+  GetSettings: async () => ({ language: 'en' }),
+  RegisterConnectionWindow: async () => undefined,
+  RevealWindow: async () => undefined,
+  CloseConnectionWindow: appMocks.closeWindow,
+  ResolveRemoteDocumentSession: appMocks.resolveSession,
+  ListRemoteBackups: appMocks.listRemoteBackups,
+  ReadRemoteBackup: appMocks.readRemoteBackup,
   RestoreRemoteBackup: appMocks.restoreRemoteBackup,
   ReadLocalFile: async (path: string) => ({ content: await appMocks.readLocalFile(path), version: appMocks.documentVersion }),
   ReadLocalPDFBase64: appMocks.readLocalPdf,
@@ -76,6 +95,12 @@ describe('MarkdownViewer saving', () => {
   afterEach(() => vi.unstubAllGlobals());
   beforeEach(() => {
     DocumentTestWorker.instances = [];
+    appMocks.events.clear();
+    appMocks.resolveSession.mockReset();
+    appMocks.closeWindow.mockClear();
+    appMocks.listRemoteBackups.mockClear();
+    appMocks.readRemoteBackup.mockResolvedValue({ content: 'old snapshot', version: 'snapshot-version' });
+    appMocks.restoreRemoteBackup.mockReset();
     appMocks.readLocalFile.mockResolvedValue('original\n');
     appMocks.writeLocalFile.mockReset();
     appMocks.readRemoteFile.mockReset();
@@ -83,6 +108,163 @@ describe('MarkdownViewer saving', () => {
     // A test that exercises the conflict dialog swaps this envelope; reset it
     // so the swap cannot leak into the next test.
     appMocks.saveResult = { saved: true, conflict: false, version: 'v2' };
+  });
+
+  it('exposes only unsaved drafts for comparison and releases the text on undo and close', async () => {
+    const onDraftChange = vi.fn();
+    const { unmount } = render(<MarkdownViewer active filePath="/notes.txt" onClose={vi.fn()} onDraftChange={onDraftChange} />);
+    await screen.findByText('original');
+    fireEvent.click(screen.getByTitle('Edit'));
+    const editor = await screen.findByLabelText('Source editor');
+    expect(onDraftChange).not.toHaveBeenCalled();
+    fireEvent.change(editor, { target: { value: '' } });
+    expect(onDraftChange).toHaveBeenLastCalledWith('', 'lf');
+    fireEvent.change(editor, { target: { value: 'original\n' } });
+    expect(onDraftChange).toHaveBeenLastCalledWith(null, 'lf');
+    fireEvent.change(editor, { target: { value: 'unsaved' } });
+    expect(onDraftChange).toHaveBeenLastCalledWith('unsaved', 'lf');
+    unmount();
+    expect(onDraftChange).toHaveBeenLastCalledWith(null, 'lf');
+  });
+
+  it('keeps a standalone draft across a disconnect and checks the loaded version on each replacement', async () => {
+    appMocks.readRemoteFile.mockResolvedValue('original');
+    appMocks.resolveSession.mockResolvedValue('old');
+    render(<WorkspaceWindow document={{ sessionId: 'old', path: '/same.txt', profileId: 'profile' }} />);
+    await screen.findByText('original');
+    fireEvent.click(screen.getByTitle('Edit'));
+    const editor = await screen.findByLabelText('Source editor');
+    fireEvent.change(editor, { target: { value: 'draft' } });
+
+    // A connected sibling is ineligible. Closing with Save must leave the
+    // detached editor open so the original terminal can reconnect later.
+    appMocks.resolveSession.mockResolvedValue('');
+    await act(async () => appMocks.events.get('terminal:connected')?.({ profileId: 'profile', id: 'sibling' }));
+    act(() => appMocks.events.get('connection:close-requested')?.());
+    const saveDialog = await screen.findByRole('dialog', { name: 'Save changes?' });
+    fireEvent.click(within(saveDialog).getByRole('button', { name: 'Save' }));
+    await screen.findByText(/Reconnect the original terminal/);
+    expect(appMocks.writeRemoteFile).not.toHaveBeenCalled();
+    expect(appMocks.closeWindow).not.toHaveBeenCalled();
+    expect(editor).toHaveValue('draft');
+
+    appMocks.resolveSession.mockResolvedValue('new');
+    await act(async () => appMocks.events.get('terminal:connected')?.({ profileId: 'profile', id: 'new' }));
+    expect(appMocks.readRemoteFile).toHaveBeenCalledTimes(1);
+    appMocks.saveResult = { saved: false, conflict: true, version: 'disk-v2' };
+    fireEvent.click(screen.getByTitle('Save (Ctrl+S)'));
+    const conflict = await screen.findByRole('dialog', { name: 'File changed on disk' });
+    expect(appMocks.writeRemoteFile).toHaveBeenCalledWith('new', '/same.txt', 'draft', 'v1');
+    expect(editor).toHaveValue('draft');
+
+    // Even when the reconnect event was missed, a deliberate conflict retry
+    // must resolve the original window's latest transport and compare again.
+    appMocks.resolveSession.mockResolvedValue('latest');
+    appMocks.saveResult = { saved: true, conflict: false, version: 'disk-v3' };
+    fireEvent.click(within(conflict).getByRole('button', { name: 'Overwrite with mine' }));
+    await waitFor(() => expect(appMocks.writeRemoteFile).toHaveBeenLastCalledWith('latest', '/same.txt', 'draft', 'disk-v2'));
+    expect(appMocks.resolveSession).toHaveBeenLastCalledWith('/same.txt');
+    expect(appMocks.writeRemoteFile).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps a standalone save valid when a sibling connects during session lookup', async () => {
+    const lookup = deferred<string>();
+    appMocks.readRemoteFile.mockResolvedValue('original');
+    appMocks.resolveSession.mockResolvedValue('original-id');
+    render(<WorkspaceWindow document={{ sessionId: 'original-id', path: '/notes.txt', profileId: 'profile' }} />);
+    await screen.findByText('original');
+    fireEvent.click(screen.getByTitle('Edit'));
+    fireEvent.change(await screen.findByLabelText('Source editor'), { target: { value: 'draft' } });
+    appMocks.resolveSession.mockClear().mockReturnValueOnce(lookup.promise);
+    fireEvent.click(screen.getByTitle('Save (Ctrl+S)'));
+    await waitFor(() => expect(appMocks.resolveSession).toHaveBeenCalledOnce());
+    await act(async () => appMocks.events.get('terminal:connected')?.({ profileId: 'profile', id: 'sibling' }));
+    await act(async () => lookup.resolve('original-id'));
+    expect(appMocks.writeRemoteFile).toHaveBeenCalledWith('original-id', '/notes.txt', 'draft', 'v1');
+    expect(screen.queryByText(/Reconnect the original terminal/)).toBeNull();
+  });
+
+  it('keeps a disconnected draft and reloads a conflict through a missed reconnect', async () => {
+    appMocks.readRemoteFile.mockResolvedValue('original');
+    appMocks.resolveSession.mockResolvedValue('old');
+    appMocks.saveResult = { saved: false, conflict: true, version: 'changed' };
+    render(<WorkspaceWindow document={{ sessionId: 'old', path: '/notes.txt', profileId: 'profile' }} />);
+    await screen.findByText('original');
+    fireEvent.click(screen.getByTitle('Edit'));
+    fireEvent.change(await screen.findByLabelText('Source editor'), { target: { value: 'draft' } });
+    fireEvent.click(screen.getByTitle('Save (Ctrl+S)'));
+    const reload = await screen.findByRole('button', { name: 'Use the version on disk' });
+    appMocks.resolveSession.mockResolvedValue('');
+    fireEvent.click(reload);
+    await screen.findByText(/Reconnect the original terminal/);
+    expect(screen.getByLabelText('Source editor')).toHaveValue('draft');
+    expect(appMocks.readRemoteFile).toHaveBeenCalledOnce();
+
+    appMocks.resolveSession.mockResolvedValue('new');
+    fireEvent.click(screen.getByTitle('Save (Ctrl+S)'));
+    const retry = await screen.findByRole('button', { name: 'Use the version on disk' });
+    appMocks.resolveSession.mockResolvedValue('latest');
+    appMocks.readRemoteFile.mockResolvedValue('on disk');
+    fireEvent.click(retry);
+    await waitFor(() => expect(screen.getByLabelText('Source editor')).toHaveValue('on disk'));
+    expect(appMocks.readRemoteFile).toHaveBeenLastCalledWith('latest', '/notes.txt');
+  });
+
+  it('resolves each standalone backup action and retains both versions across missed reconnects', async () => {
+    appMocks.readRemoteFile.mockResolvedValue('original');
+    appMocks.resolveSession.mockResolvedValue('old');
+    appMocks.restoreRemoteBackup.mockResolvedValue({ content: 'restored', version: 'v2' });
+    render(<WorkspaceWindow document={{ sessionId: 'old', path: '/notes.txt', profileId: 'profile' }} />);
+    await screen.findByText('original');
+    appMocks.resolveSession.mockResolvedValue('list');
+    fireEvent.click(screen.getByRole('button', { name: 'Remote backups' }));
+    const backup = await screen.findByRole('menuitem');
+    expect(appMocks.listRemoteBackups).toHaveBeenCalledWith('list', '/notes.txt');
+    appMocks.resolveSession.mockResolvedValue('preview');
+    fireEvent.click(backup);
+    const restore = await screen.findByRole('button', { name: 'Restore this backup' });
+    expect(appMocks.readRemoteBackup).toHaveBeenCalledWith('preview', '/notes.txt', '/notes.txt.bak.snap');
+    appMocks.resolveSession.mockResolvedValue('restore');
+    fireEvent.click(restore);
+    await screen.findByText('restored');
+    expect(appMocks.restoreRemoteBackup).toHaveBeenCalledWith('restore', '/notes.txt', '/notes.txt.bak.snap', 'v1', 'snapshot-version');
+  });
+
+  it('keeps a standalone window open when the draft is undone during a pending save', async () => {
+    const firstWrite = deferred<void>();
+    appMocks.readRemoteFile.mockResolvedValue('original');
+    appMocks.resolveSession.mockResolvedValue('current');
+    appMocks.writeRemoteFile.mockReturnValueOnce(firstWrite.promise);
+    render(<WorkspaceWindow document={{ sessionId: 'current', path: '/notes.txt', profileId: 'profile' }} />);
+    await screen.findByText('original');
+    fireEvent.click(screen.getByTitle('Edit'));
+    const editor = await screen.findByLabelText('Source editor');
+    fireEvent.change(editor, { target: { value: 'first draft' } });
+    fireEvent.click(screen.getByTitle('Save (Ctrl+S)'));
+    await waitFor(() => expect(appMocks.writeRemoteFile).toHaveBeenCalledTimes(1));
+    fireEvent.change(editor, { target: { value: 'original' } });
+    act(() => appMocks.events.get('connection:close-requested')?.());
+    const dialog = await screen.findByRole('dialog', { name: 'Save changes?' });
+    expect(appMocks.closeWindow).not.toHaveBeenCalled();
+    await act(async () => firstWrite.resolve());
+    expect(editor).toHaveValue('original');
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(appMocks.closeWindow).toHaveBeenCalledTimes(1));
+    expect(appMocks.writeRemoteFile).toHaveBeenLastCalledWith('current', '/notes.txt', 'original', 'v2');
+  });
+
+  it('allows restoring a CRLF backup when only the line endings differ', async () => {
+    appMocks.readRemoteFile.mockResolvedValue('original\n');
+    appMocks.readRemoteBackup.mockResolvedValue({ content: 'original\r\n', version: 'crlf' });
+    appMocks.restoreRemoteBackup.mockResolvedValue({ content: 'original\r\n', version: 'v2' });
+    render(<MarkdownViewer active source="remote" sessionId="current" remotePath="/notes.txt" onClose={vi.fn()} />);
+    await screen.findByText('original');
+    fireEvent.click(screen.getByRole('button', { name: 'Remote backups' }));
+    fireEvent.click(await screen.findByRole('menuitem'));
+    const restore = await screen.findByRole('button', { name: 'Restore this backup' });
+    expect(restore).toBeEnabled();
+    fireEvent.click(restore);
+    await waitFor(() => expect(appMocks.restoreRemoteBackup).toHaveBeenCalledWith('current', '/notes.txt', '/notes.txt.bak.snap', 'v1', 'crlf'));
   });
 
   it('preserves unsaved edits and binds restore to both preview versions', async () => {
@@ -580,6 +762,11 @@ describe('MarkdownViewer PDF browsing', () => {
 });
 
 describe('MarkdownViewer performance-sensitive interactions', () => {
+  beforeAll(async () => {
+    // Keep the cold import of the syntax highlighters outside the DOM assertion timeout.
+    await import('./markdownRenderer');
+  });
+
   beforeEach(() => {
     vi.stubGlobal('localStorage', memoryStorage());
     appMocks.readLocalFile.mockReset();

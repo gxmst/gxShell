@@ -2,7 +2,8 @@ import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useSta
 import { createPortal } from "react-dom";
 import { Activity, Check, ChevronDown, CircleAlert, CircleCheck, Folder, Info, LoaderCircle, Plus, Server, Settings, Terminal, WifiOff } from "lucide-react";
 import {
-  api, isContainerSession, MobileWSClient, sessionKey, type Metrics, type Profile, type ProfilePayload,
+  api, isAttachedSession, matchesProfile, MobileApiError, MobileWSClient, sessionAddress, SessionEndedError, sessionKey,
+  type CommandTarget, type EndedSession, type Metrics, type Profile, type ProfilePayload,
   type QuickConnectPayload, type SessionInfo,
 } from "./api";
 import { FilesTab } from "./components/FilesTab";
@@ -12,8 +13,10 @@ import { PromptModal } from "./components/PromptModal";
 import { SettingsTab } from "./components/SettingsTab";
 import { errorText, NoSession, Sheet, type Notify } from "./components/UI";
 import { detectLocale, t, type Locale } from "./i18n";
+import { readDisplayPreference, saveDisplayPreference } from "./displayPreferences";
 
 const TerminalTab = lazy(() => import("./components/TerminalTab").then(module => ({ default: module.TerminalTab })));
+const RecentTerminal = lazy(() => import("./components/RecentTerminal").then(module => ({ default: module.RecentTerminal })));
 
 const tabs = [
   ["hosts", "tabHosts", Server], ["terminal", "tabTerminal", Terminal], ["files", "tabFiles", Folder],
@@ -64,10 +67,7 @@ function ToastMessage({ toast }: { toast: Toast }) {
 export function App() {
   const [tab, setTab] = useState<Tab>("hosts");
   const [visited, setVisited] = useState<Set<Tab>>(() => new Set());
-  const [theme, setTheme] = useState<Theme>(() => {
-    try { return localStorage.getItem("gxshell:mobile:theme") === "light" ? "light" : "dark"; }
-    catch { return "dark"; }
-  });
+  const [theme, setTheme] = useState<Theme>(() => readDisplayPreference("theme") === "light" ? "light" : "dark");
   const [locale, setLocale] = useState<Locale>(detectLocale);
   const [toast, setToast] = useState<Toast | null>(null);
   const notify = useCallback<Notify>((msg, kind = "info") => setToast({ msg, kind }), []);
@@ -77,6 +77,9 @@ export function App() {
   const [prompts, refreshPrompts, updatePrompts] = useList(api.listPrompts, notify);
   const [activeKey, setActiveKey] = useState<string | null>(null);
   const [picker, setPicker] = useState(false);
+  const [recent, setRecent] = useState<EndedSession[]>([]);
+  const [review, setReview] = useState<EndedSession>();
+  const [unread, setUnread] = useState(() => new Set<string>());
   const [openImport, setOpenImport] = useState(false);
   const [loading, setLoading] = useState(true);
   const [online, setOnline] = useState<boolean | null>(null);
@@ -86,10 +89,12 @@ export function App() {
   // Only the initial load may choose a default target. A disconnect must
   // never redirect keystrokes, pending edits or actions to another host.
   const active = sessions.find(session => sessionKey(session) === activeKey) ?? (activeKey === null ? sessions[0] : undefined);
-  const hostSessions = sessions.filter(s => !isContainerSession(s));
-  const container = active && isContainerSession(active);
-  const activeId = container ? "" : active?.id || "";
+  const hostSessions = sessions.filter(s => !isAttachedSession(s));
+  const attached = active && isAttachedSession(active);
+  const activeId = attached ? "" : active?.id || "";
   const activeProfile = profiles.find(profile => profile.id === active?.profileId);
+  const activeLabel = active && !attached && activeProfile && !matchesProfile(active, activeProfile)
+    ? sessionAddress(active) || active.name : active?.name;
   const current = tabs.findIndex(([id]) => id === tab);
   const sessionView = tab === "ops" || tab === "files" || tab === "terminal";
   const navigation = useRef(0);
@@ -111,10 +116,8 @@ export function App() {
     document.documentElement.lang = locale;
     document.querySelector('meta[name="theme-color"]')?.setAttribute("content", theme === "light" ? "#f4f5f8" : "#101114");
     window.AndroidBridge?.setLightTheme?.(theme === "light");
-    try {
-      localStorage.setItem("gxshell:mobile:theme", theme);
-      localStorage.setItem("gxshell:mobile:lang", locale);
-    } catch { /* Preferences still apply for this visit. */ }
+    saveDisplayPreference("theme", theme);
+    saveDisplayPreference("lang", locale);
   }, [theme, locale]);
 
   useEffect(() => {
@@ -152,8 +155,8 @@ export function App() {
     const live = new Set(allSessions.map(session => session.id));
     setHistory(prev => Object.fromEntries(Object.entries(prev).filter(([id]) => live.has(id))));
     if (activeKey === null && active) select(active);
-    if (!live.size) setPicker(false);
-  }, [allSessions, active, activeKey]);
+    if (!live.size && !recent.length) setPicker(false);
+  }, [allSessions, active, activeKey, recent]);
 
   useEffect(() => {
     if (!activeId) return;
@@ -174,13 +177,35 @@ export function App() {
         void refreshPrompts();
       } else if (type === "mobile:offline") {
         setOnline(false);
+        // A close event can be missed offline. Reconnect replays every pending prompt.
+        updatePrompts(() => []);
       } else if (type === "monitor:update") {
         recordMetric(data);
       } else if (type === "mobile:prompt" && data?.id) {
         updatePrompts(prev => prev.some(p => p.id === data.id) ? prev : [...prev, data]);
+      } else if (type === "mobile:prompt-closed" && data?.id) {
+        updatePrompts(prev => prev.filter(p => p.id !== data.id));
+      } else if (type === "terminal:recent" && Array.isArray(data)) {
+        setRecent(data);
+      } else if (type === "terminal:unread" && data?.sessionId) {
+        setUnread(prev => new Set(prev).add(data.sessionId));
+      } else if (type === "terminal:watching") {
+        setUnread(prev => {
+          if (!prev.has(data.sessionId)) return prev;
+          const next = new Set(prev);
+          next.delete(data.sessionId);
+          return next;
+        });
       } else if (type === "terminal:disconnected" || type === "terminal:connected") {
         if (type === "terminal:disconnected" && data?.id) {
-          updateSessions(prev => prev.filter(session => session.id !== data.id));
+          updateSessions(prev => prev.filter(session => session.id !== data.id ||
+            (data.generation != null && session.generation !== data.generation)));
+          setUnread(prev => {
+            const next = new Set(prev);
+            next.delete(data.id);
+            return next;
+          });
+          if (data.endedAt) setRecent(prev => [data, ...prev.filter(item => item.id !== data.id)].slice(0, 8));
         }
         void refreshSessions();
       } else if (type === "terminal:error" && data?.error) notify(data.error, "error");
@@ -189,6 +214,7 @@ export function App() {
     const onResume = () => {
       if (document.visibilityState !== "visible") return;
       ws.connect();
+      void refreshProfiles();
       void refreshSessions();
       void refreshPrompts();
     };
@@ -199,12 +225,22 @@ export function App() {
       ws.close();
       document.removeEventListener("visibilitychange", onResume);
     };
-  }, [notify, recordMetric, refreshAll, refreshPrompts, refreshSessions, updatePrompts, updateSessions, ws]);
+  }, [notify, recordMetric, refreshAll, refreshProfiles, refreshPrompts, refreshSessions, updatePrompts, updateSessions, ws]);
 
   const connect = async (pending: Promise<SessionInfo>) => {
     // An SSH handshake may finish long after the user moved to another host.
     const origin = navigation.current;
-    const info = await pending;
+    // A short-lived child may exit before the HTTP response arrives.
+    const ended = new Set<string>();
+    const stop = ws.subscribe((type, data) => {
+      if (type === "terminal:disconnected" && data?.id) ended.add(data.id);
+    });
+    let info: SessionInfo;
+    try { info = await pending; } finally { stop(); }
+    if (ended.has(info.id)) {
+      void refreshSessions();
+      throw new SessionEndedError(t(locale, "sessionEnded"));
+    }
     updateSessions(prev => [...prev.filter(s => s.id !== info.id), info]);
     if (origin === navigation.current) goSession(info, "terminal");
     else notify(info.name + " · " + t(locale, "connected"), "ok");
@@ -212,17 +248,31 @@ export function App() {
     void refreshProfiles();
   };
   const handleConnect = async (profile: Profile, password?: string) => {
+    const saved = profiles.find(p => p.id === profile.id);
+    if (!saved || saved.endpointId !== profile.endpointId) throw new Error(t(locale, "endpointChanged"));
     const existing = hostSessions.find(s => s.profileId === profile.id);
-    if (existing) goSession(existing, "terminal");
-    else await connect(api.connect({ profileId: profile.id, password, cols: 80, rows: 24 }));
+    if (existing) {
+      if (!matchesProfile(existing, profile)) throw new Error(t(locale, "endpointChanged"));
+      return goSession(existing, "terminal");
+    }
+    try {
+      await connect(api.connect({ profileId: profile.id, endpointId: profile.endpointId, password, cols: 80, rows: 24 }));
+    } catch (err) {
+      if (err instanceof MobileApiError && err.status === 409) {
+        void refreshSessions();
+        void refreshProfiles();
+      }
+      throw err;
+    }
   };
   const handleQuickConnect = async (payload: QuickConnectPayload) => {
     await connect(api.quickConnect({ ...payload, cols: 80, rows: 24 }));
   };
   const handleSaveProfile = async (id: string | null, payload: ProfilePayload) => {
+    navigation.current++;
     if (id) await api.updateProfile(id, payload);
     else await api.createProfile(payload);
-    await refreshProfiles();
+    await Promise.all([refreshProfiles(), refreshSessions()]);
     notify(t(locale, "saved"), "ok");
   };
   const handleDeleteProfile = async (id: string) => {
@@ -232,19 +282,30 @@ export function App() {
   };
   const handleDisconnect = async (id: string) => {
     await api.disconnect(id);
-    ws.unsubscribeSession(id);
     updateSessions(prev => prev.filter(s => s.id !== id));
     void refreshSessions();
   };
   const handleDisconnectAll = async () => {
-    const results = await Promise.allSettled(sessions.map(session => api.disconnect(session.id)));
+    // Disconnect children first. Closing their parent also removes them.
+    const results = [];
+    for (const group of [sessions.filter(isAttachedSession), hostSessions]) {
+      results.push(...await Promise.allSettled(group.map(session => api.disconnect(session.id))));
+    }
     await refreshSessions();
     for (const result of results) if (result.status === "rejected") throw result.reason;
   };
-  const runInTerminal = async (sessionId: string, command: string) => {
+  const runInTerminal = async (sessionId: string, command: string, target?: CommandTarget) => {
     if (!active || active.id !== sessionId) throw new Error(t(locale, "writeFailed"));
     const origin = navigation.current;
-    await api.writeSession(sessionId, command + "\r");
+    try {
+      await api.writeSession(sessionId, command + "\r", target || { generation: active.generation, endpointId: active.endpointId });
+    } catch (err) {
+      if (err instanceof MobileApiError && err.status === 409) {
+        await Promise.all([refreshSessions(), refreshProfiles()]);
+        throw new Error(t(locale, "commandTargetChanged"));
+      }
+      throw err;
+    }
     if (navigation.current === origin) go("terminal");
     notify(active.name + " · " + t(locale, "sentToTerminal"), "ok");
   };
@@ -261,17 +322,18 @@ export function App() {
       void refreshPrompts();
     }
   };
-  const chooseSession = sessions.length ? () => setPicker(true) : undefined;
+  const chooseSession = sessions.length || recent.length ? () => setPicker(true) : undefined;
   const empty = <NoSession locale={locale} onGoHosts={goHosts} onChoose={chooseSession} />;
 
   return <div className={`app tab-${tab}`}>
     <header className="topbar">
       {tab === "hosts" ? <div className="brand"><span><Terminal size={18} strokeWidth={2.6} /></span>gxShell</div>
         : <h1 key={tab}>{t(locale, tabs[current][1])}</h1>}
-      {sessions.length > 0 && <button className="session-picker" type="button" onClick={() => setPicker(true)}
+      {(sessions.length > 0 || recent.length > 0) && <button className="session-picker" type="button" onClick={() => setPicker(true)}
         aria-label={t(locale, "switchSession")} aria-haspopup="dialog">
-        <span className={online === false ? "live-dot paused" : "live-dot"} />
-        <span className="truncate">{sessionView ? active?.name || t(locale, "selectSession") : `${sessions.length} ${t(locale, "fleetActive")}`}</span>
+        {sessions.length > 0 && <span className={online === false ? "live-dot paused" : "live-dot"} />}
+        <span className="truncate">{!sessions.length ? t(locale, "recentTerminals") : sessionView ? activeLabel || t(locale, "selectSession") : `${sessions.length} ${t(locale, "fleetActive")}`}</span>
+        {sessions.some(s => unread.has(s.id)) && <span className="dirty" role="img" aria-label={t(locale, "unreadOutput")} />}
         <ChevronDown size={15} /></button>}
     </header>
     {online === false && <div className="offline-bar" role="status"><WifiOff size={14} />{t(locale, "offline")}</div>}
@@ -285,16 +347,17 @@ export function App() {
       {visited.has("terminal") && <div className="page" hidden={tab !== "terminal"}>
         {active ? <Suspense fallback={<LoaderCircle className="spin center" aria-label={t(locale, "loading")} />}>
           <TerminalTab key={sessionKey(active)} session={active} profile={activeProfile} visible={tab === "terminal"}
-            onDisconnect={handleDisconnect} wsClient={ws} online={online === true} commands={commands} locale={locale}
+            onDisconnect={handleDisconnect} wsClient={ws} online={online === true} commands={commands} locale={locale} onRunInTerminal={runInTerminal}
+            onAttachTmux={target => connect(api.attachTmux(active, target))}
             onOpenOps={() => go("ops")} onOpenFiles={() => go("files")} notify={notify} />
         </Suspense> : empty}
       </div>}
       {visited.has("files") && <div className="page" hidden={tab !== "files"}>
-        <FilesTab activeSession={container ? undefined : active} container={container} visible={tab === "files"} onRunInTerminal={runInTerminal}
+        <FilesTab activeSession={attached ? undefined : active} attached={attached} visible={tab === "files"} onRunInTerminal={runInTerminal}
           onGoHosts={goHosts} onChoose={chooseSession} locale={locale} notify={notify} />
       </div>}
       {tab === "ops" && <div className="page">
-        {container ? <NoSession locale={locale} onGoHosts={goHosts} onChoose={chooseSession} container /> : active ? <OpsTab key={sessionKey(active)} session={active} profile={activeProfile}
+        {attached ? <NoSession locale={locale} onGoHosts={goHosts} onChoose={chooseSession} attached /> : active ? <OpsTab key={sessionKey(active)} session={active} profile={activeProfile}
           metricsHistory={history[active.id] || []} commands={commands} onCommandsChanged={refreshCommands}
           locale={locale} onRunInTerminal={runInTerminal} onOpenContainer={openContainer} notify={notify} /> : empty}
       </div>}
@@ -313,18 +376,32 @@ export function App() {
     {picker && <Sheet locale={locale} title={t(locale, "switchSession")} onClose={() => setPicker(false)}>
       <div className="list">
         {sessions.map(s => {
-          const profile = profiles.find(p => p.id === s.profileId);
-          return <button key={sessionKey(s)} type="button" className="list-row" onClick={() => goSession(s, sessionView && !isContainerSession(s) ? tab : "terminal")}>
+          const address = sessionAddress(s);
+          return <button key={sessionKey(s)} type="button" className="list-row" onClick={() => goSession(s, sessionView && !isAttachedSession(s) ? tab : "terminal")}>
             <span className="live-dot" />
             <span className="grow two-lines"><strong>{s.name}</strong>
-              {profile && <small>{profile.username}@{profile.host}:{profile.port}</small>}
+              {address && <small>{address}</small>}
             </span>
+            {unread.has(s.id) && <span className="unread-output">{t(locale, "unreadOutput")}</span>}
             {s === active && <Check size={18} className="accent" />}
           </button>;
         })}
       </div>
+      {recent.length > 0 && <>
+        <h3>{t(locale, "recentTerminals")}</h3>
+        <small>{t(locale, "recentHint")}</small>
+        <div className="list">
+          {recent.map(s => <button key={sessionKey(s)} type="button" className="list-row" onClick={() => { setPicker(false); setReview(s); }}>
+            <span className="grow two-lines">
+              <strong>{s.name} · {new Date(s.endedAt).toLocaleTimeString(locale)}</strong>
+              <small>{s.error || sessionAddress(s) || t(locale, "lastOutput")}</small>
+            </span>
+          </button>)}
+        </div>
+      </>}
       <button type="button" className="btn" onClick={goHosts}><Plus size={17}/>{t(locale, "switchHost")}</button>
     </Sheet>}
+    {review && <Suspense fallback={null}><RecentTerminal session={review} locale={locale} onClose={() => setReview(undefined)} /></Suspense>}
     {prompts[0] && <PromptModal key={prompts[0].id} prompt={prompts[0]} locale={locale} onResolve={resolvePrompt} />}
     {toast && <ToastMessage toast={toast} />}
   </div>;

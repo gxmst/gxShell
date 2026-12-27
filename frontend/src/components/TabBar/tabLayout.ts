@@ -1,8 +1,20 @@
 import type { Tab } from "../../types";
-import { isHostTerminal } from "../../utils/sessionIdentity";
+import { isHostTerminal, workbenchTabKey } from "../../utils/sessionIdentity";
 
 export function orderTabs(tabs: Tab[]): Tab[] {
   return [...tabs.filter((tab) => tab.pinned), ...tabs.filter((tab) => !tab.pinned)];
+}
+
+// An edited profile may still have terminals open on its previous endpoint.
+// Include remote documents and child shells with their owning connection.
+export function tabHostKey(tab: Tab): string {
+  if (!tab.profileId || tab.local || tab.type === "local") return "";
+  if (tab.type === "markdown" && tab.markdownSource !== "remote") return "";
+  return tab.endpointId ? JSON.stringify([tab.profileId, tab.endpointId]) : tab.profileId;
+}
+
+export function filterTabsByHost(tabs: Tab[], hostScope: string): Tab[] {
+  return hostScope ? tabs.filter((tab) => tabHostKey(tab) === hostScope) : tabs;
 }
 
 function tabsWithinCapacity(tabs: Tab[], activeId: string, capacity: number): Tab[] {
@@ -65,7 +77,7 @@ export class TerminalLabels {
       if (tabs.length > 1) group.numbered = true;
       const liveKeys = new Set<string>();
       for (const tab of tabs) {
-        const key = tab.runtimeId || (tab.instanceId !== undefined ? `${id}:${tab.instanceId}` : tab.id);
+        const key = workbenchTabKey(tab);
         liveKeys.add(key);
         if (!group.numbers.has(key)) group.numbers.set(key, group.next++);
         if (group.numbered && !tab.customTitle) labels.set(tab.id, `${tab.title} · ${group.numbers.get(key)}`);

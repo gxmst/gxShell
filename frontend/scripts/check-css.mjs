@@ -48,7 +48,7 @@ const isUtility = (name) => UTILITY_PREFIXES.some((prefix) => (
  * entries that have since been fixed so they can be removed.
  */
 const PRE_EXISTING = new Set([
-  "admin-item", "admin-panel", "ai-persistent-host", "cast-progress", "command-panel",
+  "admin-item", "admin-panel", "ai-persistent-host", "cast-progress",
   "cron-editor", "fill-muted", "fill-ok", "firewall-header", "firewall-list", "firewall-panel",
   "quick-connect-grid", "recordings-panel", "recordings-toolbar",
   "service-list", "sftp-col-name",

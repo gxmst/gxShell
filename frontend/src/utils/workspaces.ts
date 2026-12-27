@@ -2,10 +2,10 @@ import type { types } from "../../wailsjs/go/models";
 import type { SplitPane, Tab } from "../types";
 import { isWindowsPlatform } from "./clipboard";
 import { clampSplitRatio, splitPaneIds } from "./splitPane";
-import { isHostTerminal, sameTerminal, terminalKey } from "./sessionIdentity";
+import { isHostTerminal, matchesEndpoint, sameTerminal, terminalKey } from "./sessionIdentity";
 import { t } from "../i18n";
 
-export type WorkspaceItem = { key: string; kind: "profile" | "file"; target: string; instanceId?: string; title: string; pinned?: boolean; customTitle?: boolean };
+export type WorkspaceItem = { key: string; kind: "profile" | "file"; target: string; instanceId?: string; endpointId?: string; title: string; pinned?: boolean; customTitle?: boolean };
 export type NamedWorkspace = { id: string; name: string; items: WorkspaceItem[]; active: string; layout: { keys: string[]; direction: SplitPane["direction"]; ratio: number; rowRatio: number } | null; updatedAt: number };
 export const WORKSPACES_KEY = "gx:namedWorkspaces:v1";
 export const workspacePathKey = (path: string) => { const normalized = path.replace(/\\/g, "/"); return isWindowsPlatform() ? normalized.toLowerCase() : normalized; };
@@ -16,7 +16,9 @@ export function captureWorkspace(name: string, tabs: Tab[], profiles: types.Prof
   for (const tab of tabs) {
     let item: WorkspaceItem | undefined;
     if (tab.type === "markdown" && tab.markdownSource !== "remote" && tab.filePath) item = { key: `f:${workspacePathKey(tab.filePath)}`, kind: "file", target: tab.filePath, title: tab.title };
-    else if (isHostTerminal(tab) && profiles.some((p) => p.id === tab.profileId)) item = { key: `p:${terminalKey(tab.profileId, tab.instanceId)}`, kind: "profile", target: tab.profileId, instanceId: tab.instanceId, title: tab.title };
+    else if (isHostTerminal(tab) && profiles.some((p) => p.id === tab.profileId && matchesEndpoint(tab, p))) {
+      item = { key: `p:${terminalKey(tab.profileId, tab.instanceId)}`, kind: "profile", target: tab.profileId, instanceId: tab.instanceId, endpointId: tab.endpointId, title: tab.title };
+    }
     if (!item) continue;
     tabKeys.set(tab.id, item.key);
     if (!items.some((i) => i.key === item.key)) items.push({ ...item, pinned: tab.pinned, customTitle: tab.customTitle });
@@ -38,7 +40,8 @@ export function parseWorkspaces(raw: string | null, locale = "en"): NamedWorkspa
     const items: WorkspaceItem[] = [];
     for (const item of record.items.slice(0, 30)) {
       if (!item || !["profile", "file"].includes(item.kind) || typeof item.target !== "string" || !item.target || item.target.length > 4096 || typeof item.key !== "string" || item.key.length > 4200 || (item.instanceId !== undefined && (typeof item.instanceId !== "string" || !/^[a-zA-Z0-9-]{0,64}$/.test(item.instanceId))) || items.some((i) => i.key === item.key || (i.kind === item.kind && i.target === item.target && (i.instanceId || "") === (item.instanceId || "")))) continue;
-      items.push({ key: item.key, kind: item.kind, target: item.target, instanceId: item.kind === "profile" ? item.instanceId : undefined, title: typeof item.title === "string" ? item.title.slice(0, 256) : item.target, pinned: item.pinned === true, customTitle: item.customTitle === true });
+      const endpointId = item.kind === "profile" && typeof item.endpointId === "string" ? item.endpointId : undefined;
+      items.push({ key: item.key, kind: item.kind, target: item.target, instanceId: item.kind === "profile" ? item.instanceId : undefined, endpointId, title: typeof item.title === "string" ? item.title.slice(0, 256) : item.target, pinned: item.pinned === true, customTitle: item.customTitle === true });
     }
     if (!items.length || result.some((w) => w.id === record.id)) continue;
     let layout: NamedWorkspace["layout"] = null;
@@ -62,7 +65,7 @@ export function applyWorkspace(workspace: NamedWorkspace, current: Tab[], connec
       let index = tabs.findIndex((tab) => tab.id === id && isHostTerminal(tab));
       // Authentication for another server can outlast this server's reconnect.
       if (id && index < 0) index = tabs.findIndex((tab) => sameTerminal(tab, item.target, item.instanceId) && ["connected", "connecting", "restoring", "reconnecting"].includes(tab.state));
-      if (id && index >= 0) {
+      if (id && index >= 0 && (!item.endpointId || tabs[index].endpointId === item.endpointId)) {
         const tab = tabs[index];
         tabs[index] = { ...tab, pinned: item.pinned, customTitle: item.customTitle, title: item.customTitle || tab.customTitle ? item.title : tab.title };
         resolved.set(item.key, tab.id);

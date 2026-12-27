@@ -26,6 +26,20 @@ func newAttachedSessionID() string {
 // Disconnecting the child closes only its channel; disconnecting the parent
 // tears down all attached children automatically.
 func (m *Manager) OpenAttachedCommandSession(parentSessionID, displayName, command string, cols, rows int) (types.SessionInfo, error) {
+	return m.OpenAttachedCommand(context.Background(), parentSessionID, AttachedCommand{
+		Name: displayName, Command: command, Cols: cols, Rows: rows,
+	})
+}
+
+type AttachedCommand struct {
+	Kind, Name, Command string
+	Cols, Rows          int
+}
+
+// OpenAttachedCommand observes cancellation while opening the PTY. After
+// publication the SSH connection owns the child independently of the request.
+func (m *Manager) OpenAttachedCommand(ctx context.Context, parentSessionID string, spec AttachedCommand) (types.SessionInfo, error) {
+	displayName, command, cols, rows := spec.Name, spec.Command, spec.Cols, spec.Rows
 	command = strings.TrimSpace(command)
 	if command == "" {
 		return types.SessionInfo{}, errors.New("attached command is empty")
@@ -42,9 +56,7 @@ func (m *Manager) OpenAttachedCommandSession(parentSessionID, displayName, comma
 	}
 	parent.mu.RLock()
 	client := parent.client
-	profileID := parent.info.ProfileID
-	parentName := parent.info.Name
-	encodingName := parent.encodingName
+	parentInfo := parent.info
 	terminalType := parent.terminalType
 	parent.mu.RUnlock()
 	if client == nil {
@@ -53,15 +65,12 @@ func (m *Manager) OpenAttachedCommandSession(parentSessionID, displayName, comma
 	if terminalType == "" {
 		terminalType = "xterm-256color"
 	}
-	if encodingName == "" {
-		encodingName = "utf-8"
-	}
 	displayName = strings.TrimSpace(displayName)
 	if displayName == "" {
-		displayName = parentName
+		displayName = parentInfo.Name
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	shell, err := openCommandSession(ctx, client)
 	if err != nil {
@@ -95,18 +104,29 @@ func (m *Manager) OpenAttachedCommandSession(parentSessionID, displayName, comma
 		closeCommandSession(ctx, shell)
 		return types.SessionInfo{}, fmt.Errorf("failed to start remote command: %w", err)
 	}
+	if err := ctx.Err(); err != nil {
+		closeCommandSession(ctx, shell)
+		return types.SessionInfo{}, err
+	}
 
 	id := newAttachedSessionID()
 	info := types.SessionInfo{
-		ID:         id,
-		ProfileID:  profileID,
-		RuntimeID:  "exec:" + id,
-		Generation: 1,
-		Name:       displayName,
-		State:      types.SessionConnected,
-		Cols:       cols,
-		Rows:       rows,
-		StartedAt:  time.Now(),
+		ID:           id,
+		ProfileID:    parentInfo.ProfileID,
+		EndpointID:   parentInfo.EndpointID,
+		Host:         parentInfo.Host,
+		Port:         parentInfo.Port,
+		Username:     parentInfo.Username,
+		Color:        parentInfo.Color,
+		Encoding:     parentInfo.Encoding,
+		AttachedKind: spec.Kind,
+		RuntimeID:    "exec:" + id,
+		Generation:   1,
+		Name:         displayName,
+		State:        types.SessionConnected,
+		Cols:         cols,
+		Rows:         rows,
+		StartedAt:    time.Now(),
 	}
 	session := &Session{
 		info: info,
@@ -115,7 +135,6 @@ func (m *Manager) OpenAttachedCommandSession(parentSessionID, displayName, comma
 		shell:        shell,
 		stdin:        stdin,
 		done:         make(chan struct{}),
-		encodingName: encodingName,
 		terminalType: terminalType,
 		sharedClient: true,
 		parentID:     parentSessionID,

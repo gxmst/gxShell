@@ -902,6 +902,9 @@
 }
 
 .server-row {
+  --server-avatar-size: 30px;
+  --server-avatar-gap: 9px;
+  container-type: inline-size;
   margin: 1px 0;
   display: flex;
   min-height: 38px;
@@ -938,7 +941,7 @@
   min-width: 0;
   flex: 1;
   align-items: center;
-  gap: 9px;
+  gap: var(--server-avatar-gap);
   color: inherit;
   cursor: pointer;
   text-align: left;
@@ -956,9 +959,9 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 30px;
-  height: 30px;
-  flex-basis: 30px;
+  width: var(--server-avatar-size);
+  height: var(--server-avatar-size);
+  flex-basis: var(--server-avatar-size);
   flex-shrink: 0;
   border-radius: 8px;
   background: color-mix(in srgb, var(--panel-raised) 70%, transparent);
@@ -987,6 +990,8 @@
 
 .server-title-line {
   display: flex;
+  /* The host filter and trust indicator occupy the address line only. */
+  width: calc(100cqi - var(--server-avatar-size) - var(--server-avatar-gap));
   min-width: 0;
   align-items: center;
   gap: 6px;
@@ -998,6 +1003,12 @@
 .server-row:hover .server-title-line,
 .server-row:focus-within .server-title-line {
   padding-right: 112px;
+}
+
+.server-row > .tab-host-toggle {
+  align-self: flex-end;
+  height: 20px;
+  margin-bottom: -3px;
 }
 
 .server-title-group {
@@ -1017,7 +1028,7 @@
    four hover actions above it. */
 .server-row > .server-cli-trust-indicator {
   align-self: flex-end;
-  margin-bottom: 1px;
+  margin-bottom: -2px;
 }
 
 .server-cli-trust-indicator {
@@ -1150,7 +1161,7 @@
 .row-actions {
   position: absolute;
   right: 7px;
-  top: 6px;
+  top: 3px;
   display: flex;
   align-items: center;
   gap: 3px;

@@ -80,6 +80,7 @@ func TestComparisonUsesMeasurementsAndSameServer(t *testing.T) {
 	current.ID = strings.Repeat("b", 32)
 	current.State = "completed"
 	current.ProfileID = "server"
+	old.SessionID, current.SessionID = "session", "session"
 	for i := range old.Evidence {
 		switch old.Evidence[i].Query.Check {
 		case "disk":
@@ -122,6 +123,37 @@ func TestComparisonUsesMeasurementsAndSameServer(t *testing.T) {
 	}
 	if comp.Changes[0].State != "unknown" {
 		t.Fatal("treated truncated data as a trend")
+	}
+}
+
+func TestComparisonRejectsChangedSSHEndpoint(t *testing.T) {
+	old := reportRun("en")
+	old.State, old.ProfileID, old.SessionID = "completed", "server", "old-session"
+	old.SSHEndpointID = "endpoint-a"
+	old.CreatedAt = time.Now().Add(-time.Hour)
+	current := old
+	current.ID = strings.Repeat("c", 32)
+	current.SessionID = "new-session"
+	current.SSHEndpointID = "endpoint-b"
+	current.CreatedAt = time.Now()
+	if _, err := CompareReports(current, old); err == nil {
+		t.Fatal("reports from different SSH routes were compared")
+	}
+	current.SSHEndpointID = old.SSHEndpointID
+	if _, err := CompareReports(current, old); err != nil {
+		t.Fatalf("same route after reconnect: %v", err)
+	}
+	old.SSHEndpointID = ""
+	if _, err := CompareReports(current, old); err == nil {
+		t.Fatal("legacy report matched solely by profile")
+	}
+	old.SessionID = current.SessionID
+	if _, err := CompareReports(current, old); err != nil {
+		t.Fatalf("same session with legacy history: %v", err)
+	}
+	old.SessionID, current.SessionID = "", ""
+	if _, err := CompareReports(current, old); err == nil {
+		t.Fatal("empty session IDs matched")
 	}
 }
 
@@ -222,6 +254,7 @@ func TestManualCompletionIsExportedSeparatelyFromAI(t *testing.T) {
 func TestDiskComparisonIncludesInodesAndFixedDirectoryGrowth(t *testing.T) {
 	old := reportRun("en")
 	old.State, old.ProfileID, old.Workflow = "completed", "server", "disk_diagnosis"
+	old.SessionID = "session"
 	old.CreatedAt = time.Now().Add(-time.Hour)
 	old.Evidence = []Evidence{
 		{Query: Query{Check: "disk"}, Status: "collected", Output: "/dev/vda1 100000 10000 90000 10% /"},

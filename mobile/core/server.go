@@ -42,6 +42,7 @@ const (
 	defaultSSHTimeout  = 15
 	defaultMonitorSec  = 5
 	maxJSONBodyBytes   = 2 * 1024 * 1024
+	maxWSMessageBytes  = 512 * 1024
 	maxPrivateKeyBytes = 128 * 1024
 	maxSFTPReadBytes   = 512 * 1024
 	wsPingInterval     = 25 * time.Second
@@ -82,16 +83,30 @@ type wsEnvelope struct {
 }
 
 type wsClientMsg struct {
-	Type      string `json:"type"`
-	SessionID string `json:"sessionId,omitempty"`
-	Data      string `json:"data,omitempty"`
-	Cols      int    `json:"cols,omitempty"`
-	Rows      int    `json:"rows,omitempty"`
+	Type           string `json:"type"`
+	SessionID      string `json:"sessionId,omitempty"`
+	SubscriptionID uint64 `json:"subscriptionId,omitempty"`
+	OutputOffset   uint64 `json:"outputOffset,omitempty"`
+	terminalInput
+	Cols int `json:"cols,omitempty"`
+	Rows int `json:"rows,omitempty"`
+}
+
+type terminalInput struct {
+	Data              string  `json:"data,omitempty"`
+	Generation        uint64  `json:"generation,omitempty"`
+	EndpointID        string  `json:"endpointId,omitempty"`
+	ProfileEndpointID *string `json:"profileEndpointId,omitempty"`
+	Production        *bool   `json:"production,omitempty"`
 }
 
 type wsClient struct {
 	conn   *websocket.Conn
 	send   chan []byte
+	urgent chan []byte
+	output chan struct{}
+	stream terminalStream
+	unread map[string]uint64
 	ctx    context.Context
 	cancel context.CancelFunc
 }
@@ -119,8 +134,10 @@ type Server struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 
-	wsMu    sync.Mutex
-	clients map[*wsClient]struct{}
+	wsMu           sync.Mutex
+	clients        map[*wsClient]struct{}
+	recent         []endedTerminal
+	terminalErrors map[string]string
 
 	httpMu     sync.Mutex
 	httpServer *http.Server
@@ -170,6 +187,7 @@ func NewServer(cfg Config) (*Server, error) {
 		ctx:            ctx,
 		cancel:         cancel,
 		clients:        make(map[*wsClient]struct{}),
+		terminalErrors: make(map[string]string),
 	}
 	s.prompts = NewPromptBroker(s.broadcast)
 	s.ssh = sshmanager.NewManager(s.knownHostsPath, s.handleSSHEvent, s.prompts.ConfirmHostKey)
@@ -264,13 +282,37 @@ func (s *Server) Close() error {
 }
 
 func (s *Server) handleSSHEvent(event string, data any) {
-	if event == "terminal:data" {
+	switch event {
+	case "terminal:data":
 		if m, ok := data.(map[string]any); ok {
 			sid, _ := m["sessionId"].(string)
 			chunk, _ := m["data"].(string)
-			if sid != "" && chunk != "" {
-				s.buf.Append(sid, chunk)
+			generation, _ := m["generation"].(uint64)
+			s.terminalOutput(sid, chunk, generation)
+		}
+		return
+	case "terminal:connected":
+		if info, ok := data.(types.SessionInfo); ok {
+			s.wsMu.Lock()
+			s.terminalErrors[info.ID] = ""
+			s.wsMu.Unlock()
+		}
+	case "terminal:error":
+		if m, ok := data.(map[string]any); ok {
+			sid, _ := m["sessionId"].(string)
+			message, _ := m["error"].(string)
+			if sid != "" && message != "" {
+				s.wsMu.Lock()
+				if _, live := s.terminalErrors[sid]; live {
+					s.terminalErrors[sid] = message
+				}
+				s.wsMu.Unlock()
 			}
+		}
+	case "terminal:disconnected":
+		if info, ok := data.(types.SessionInfo); ok {
+			s.endTerminal(info)
+			return
 		}
 	}
 	s.broadcast(event, data)
@@ -284,6 +326,10 @@ func (s *Server) broadcast(event string, data any) {
 	s.wsMu.Lock()
 	defer s.wsMu.Unlock()
 	for c := range s.clients {
+		if event == "mobile:prompt" || event == "mobile:prompt-closed" || strings.HasPrefix(event, "terminal:") {
+			c.control(payload)
+			continue
+		}
 		select {
 		case c.send <- payload:
 		default:
@@ -354,6 +400,8 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("POST /api/sessions/{id}/disconnect", s.requireAuth(s.handleDisconnect))
 	mux.HandleFunc("POST /api/sessions/{id}/resize", s.requireAuth(s.handleResize))
 	mux.HandleFunc("POST /api/sessions/{id}/write", s.requireAuth(s.handleWrite))
+	mux.HandleFunc("GET /api/sessions/{id}/last-output", s.requireAuth(s.handleEndedOutput))
+	mux.HandleFunc("POST /api/sessions/{id}/tmux/{action}", s.requireAuth(tmuxHandler(s.ssh)))
 	mux.HandleFunc("GET /api/sessions/{id}/metrics", s.requireAuth(s.handleMetrics))
 
 	mux.HandleFunc("GET /api/sessions/{id}/sftp/list", s.requireAuth(s.handleSFTPList))
@@ -506,6 +554,7 @@ func (s *Server) handleListProfiles(w http.ResponseWriter, _ *http.Request) {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	sshmanager.ResolveProfileEndpoints(profiles)
 	views := make([]ProfileView, 0, len(profiles))
 	for _, p := range profiles {
 		views = append(views, s.toProfileView(p))
@@ -518,6 +567,7 @@ func normalizeProfile(p *types.Profile) error {
 	p.Host = strings.TrimSpace(p.Host)
 	p.Username = strings.TrimSpace(p.Username)
 	p.Group = strings.TrimSpace(p.Group)
+	p.ProxyJumpID = strings.TrimSpace(p.ProxyJumpID)
 	if p.Name == "" || p.Host == "" || p.Username == "" {
 		return errors.New("name, host and username are required")
 	}
@@ -550,6 +600,7 @@ func (s *Server) saveProfiles(profiles []types.Profile, updates map[string]strin
 		return err
 	}
 	for i := range profiles {
+		profiles[i].EndpointID = ""
 		profiles[i].Password = ""
 		profiles[i].PrivateKeyPassphrase = ""
 	}
@@ -618,12 +669,17 @@ func (s *Server) handleCreateProfile(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	if err := sshmanager.ValidateProfileProxyJump(p, profiles); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	profiles = append(profiles, p)
 	if err := s.saveProfiles(profiles, updates, p.ID, keyBytes); err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusCreated, s.toProfileView(p))
+	sshmanager.ResolveProfileEndpoints(profiles)
+	writeJSON(w, http.StatusCreated, s.toProfileView(profiles[len(profiles)-1]))
 }
 
 func (s *Server) handleUpdateProfile(w http.ResponseWriter, r *http.Request) {
@@ -657,6 +713,10 @@ func (s *Server) handleUpdateProfile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	next.ID = id
+	if err := sshmanager.ValidateProfileProxyJump(next, profiles); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	next.CreatedAt = profiles[idx].CreatedAt
 	next.UpdatedAt = time.Now().UTC()
 	next.LastConnectedAt = profiles[idx].LastConnectedAt
@@ -712,7 +772,9 @@ func (s *Server) handleUpdateProfile(w http.ResponseWriter, r *http.Request) {
 	if prevKeyPath != next.PrivateKeyPath {
 		s.removeUnusedKey(prevKeyPath, profiles)
 	}
-	writeJSON(w, http.StatusOK, s.toProfileView(next))
+	sshmanager.ResolveProfileEndpoints(profiles)
+	s.ssh.UpdateSessionColor(profiles[idx])
+	writeJSON(w, http.StatusOK, s.toProfileView(profiles[idx]))
 }
 
 func (s *Server) handleDeleteProfile(w http.ResponseWriter, r *http.Request) {
@@ -1135,6 +1197,7 @@ func (s *Server) fillSecrets(p *types.Profile) {
 func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		ProfileID  string `json:"profileId"`
+		EndpointID string `json:"endpointId,omitempty"`
 		Password   string `json:"password,omitempty"`
 		Passphrase string `json:"passphrase,omitempty"`
 		Cols       int    `json:"cols,omitempty"`
@@ -1162,6 +1225,19 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusNotFound, "profile not found")
 		return
 	}
+	var jump types.Profile
+	if target.ProxyJumpID != "" {
+		var ok bool
+		jump, ok = byID[target.ProxyJumpID]
+		if !ok || jump.ProxyJumpID != "" {
+			writeJSONError(w, http.StatusConflict, "jump host is missing or uses another jump host")
+			return
+		}
+	}
+	if body.EndpointID != "" && body.EndpointID != sshmanager.EndpointID(*target, jump) {
+		writeJSONError(w, http.StatusConflict, sshmanager.ErrEndpointChanged.Error())
+		return
+	}
 	if body.Password != "" {
 		target.Password = body.Password
 	}
@@ -1169,13 +1245,8 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 		target.PrivateKeyPassphrase = body.Passphrase
 	}
 	s.fillSecrets(target)
-
-	var jump types.Profile
-	if target.ProxyJumpID != "" {
-		if j, ok := byID[target.ProxyJumpID]; ok {
-			jump = j
-			s.fillSecrets(&jump)
-		}
+	if jump.ID != "" {
+		s.fillSecrets(&jump)
 	}
 	cols, rows := body.Cols, body.Rows
 	if cols <= 0 {
@@ -1185,28 +1256,30 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 		rows = 24
 	}
 	info, err := s.ssh.ConnectViaJump(*target, jump, defaultSSHTimeout, cols, rows)
+	if errors.Is(err, sshmanager.ErrEndpointChanged) {
+		writeJSONError(w, http.StatusConflict, err.Error())
+		return
+	}
 	if err != nil {
 		writeJSONError(w, http.StatusBadGateway, err.Error())
 		return
 	}
 	s.monitor.Start(info.ID, defaultMonitorSec)
-	go s.touchLastConnected(target.ID)
+	go s.touchLastConnected(target.ID, info.EndpointID)
 	writeJSON(w, http.StatusOK, info)
 }
 
-func (s *Server) touchLastConnected(profileID string) {
+func (s *Server) touchLastConnected(profileID, endpointID string) {
 	s.dataMu.Lock()
 	defer s.dataMu.Unlock()
 	profiles, err := s.store.ListProfiles()
 	if err != nil {
 		return
 	}
-	for i := range profiles {
-		if profiles[i].ID == profileID {
-			profiles[i].LastConnectedAt = time.Now().UTC()
-			_ = s.store.SaveProfiles(profiles)
-			return
-		}
+	p := sshmanager.ResolveProfileEndpoint(profiles, profileID)
+	if p != nil && p.EndpointID == endpointID {
+		p.LastConnectedAt = time.Now().UTC()
+		_ = s.store.SaveProfiles(profiles)
 	}
 }
 
@@ -1237,19 +1310,46 @@ func (s *Server) handleResize(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleWrite(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
-	var body struct {
-		Data string `json:"data"`
-	}
+	var body terminalInput
 	if err := decodeJSON(r, &body); err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if err := s.ssh.Write(id, body.Data); err != nil {
+	if err := s.writeInput(r.PathValue("id"), body); err != nil {
+		if errors.Is(err, sshmanager.ErrEndpointChanged) {
+			writeJSONError(w, http.StatusConflict, err.Error())
+			return
+		}
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) writeInput(id string, input terminalInput) error {
+	// Only command previews carry a saved route and a production marker.
+	// Serialize their final check with profile edits until input is queued.
+	preview := input.ProfileEndpointID != nil || input.Production != nil
+	if preview {
+		s.dataMu.Lock()
+		defer s.dataMu.Unlock()
+	}
+	info, err := s.ssh.Get(id)
+	if err != nil || info.State != types.SessionConnected ||
+		(input.EndpointID != "" && info.EndpointID != input.EndpointID) || (input.Generation != 0 && info.Generation != input.Generation) {
+		return sshmanager.ErrEndpointChanged
+	}
+	if preview {
+		profiles, err := s.store.ListProfiles()
+		if err != nil {
+			return err
+		}
+		target := sshmanager.CurrentCommandTarget(info, profiles)
+		if (input.ProfileEndpointID != nil && *input.ProfileEndpointID != target.ProfileEndpointID) || (input.Production != nil && *input.Production != target.Production) {
+			return sshmanager.ErrEndpointChanged
+		}
+	}
+	return s.ssh.Write(id, input.Data)
 }
 
 func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
@@ -1283,7 +1383,9 @@ func (s *Server) handleDockerAction(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		info, err := s.ssh.OpenAttachedCommandSession(id, label, cmd, 80, 24)
+		info, err := s.ssh.OpenAttachedCommand(r.Context(), id, sshmanager.AttachedCommand{
+			Kind: "docker", Name: label, Command: cmd, Cols: 80, Rows: 24,
+		})
 		if err != nil {
 			writeJSONError(w, http.StatusBadGateway, err.Error())
 			return
@@ -1399,16 +1501,30 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		return
 	}
-	conn.SetReadLimit(512 * 1024)
+	conn.SetReadLimit(maxWSMessageBytes)
 	wsCtx, wsCancel := context.WithCancel(s.ctx)
 	client := &wsClient{
 		conn:   conn,
 		send:   make(chan []byte, 256),
+		urgent: make(chan []byte, 64),
+		output: make(chan struct{}, 1),
+		unread: make(map[string]uint64),
 		ctx:    wsCtx,
 		cancel: wsCancel,
 	}
 	s.wsMu.Lock()
 	s.clients[client] = struct{}{}
+	if len(s.recent) > 0 {
+		raw, _ := json.Marshal(wsEnvelope{Type: "terminal:recent", Data: s.recent})
+		client.control(raw)
+	}
+	// Queue the snapshot before a concurrent prompt-closed event can reach
+	// this client. PromptBroker emits only after releasing its own lock.
+	for _, p := range s.prompts.List() {
+		if raw, mErr := json.Marshal(wsEnvelope{Type: "mobile:prompt", Data: p}); mErr == nil {
+			client.control(raw)
+		}
+	}
 	s.wsMu.Unlock()
 
 	defer func() {
@@ -1423,39 +1539,42 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	go func() {
 		pingTicker := time.NewTicker(wsPingInterval)
 		defer pingTicker.Stop()
-		for {
+		for wsCtx.Err() == nil {
+			var msg []byte
 			select {
-			case <-wsCtx.Done():
+			case msg = <-client.urgent:
+			default:
+				select {
+				case <-wsCtx.Done():
+					return
+				case <-pingTicker.C:
+					pingCtx, cancel := context.WithTimeout(wsCtx, 5*time.Second)
+					err := conn.Ping(pingCtx)
+					cancel()
+					if err != nil {
+						wsCancel()
+						return
+					}
+					continue
+				case msg = <-client.urgent:
+				case msg = <-client.send:
+				case <-client.output:
+					frame := s.nextOutput(client)
+					if frame == nil {
+						continue
+					}
+					msg, _ = json.Marshal(wsEnvelope{Type: "terminal:data", Data: frame})
+				}
+			}
+			writeCtx, cancel := context.WithTimeout(wsCtx, 10*time.Second)
+			err := conn.Write(writeCtx, websocket.MessageText, msg)
+			cancel()
+			if err != nil {
+				wsCancel()
 				return
-			case <-pingTicker.C:
-				pingCtx, cancel := context.WithTimeout(wsCtx, 5*time.Second)
-				err := conn.Ping(pingCtx)
-				cancel()
-				if err != nil {
-					wsCancel()
-					return
-				}
-			case msg := <-client.send:
-				writeCtx, cancel := context.WithTimeout(wsCtx, 10*time.Second)
-				err := conn.Write(writeCtx, websocket.MessageText, msg)
-				cancel()
-				if err != nil {
-					wsCancel()
-					return
-				}
 			}
 		}
 	}()
-
-	// Push any currently pending prompts right on connect.
-	for _, p := range s.prompts.List() {
-		if raw, mErr := json.Marshal(wsEnvelope{Type: "mobile:prompt", Data: p}); mErr == nil {
-			select {
-			case client.send <- raw:
-			default:
-			}
-		}
-	}
 
 	for {
 		_, payload, err := conn.Read(wsCtx)
@@ -1469,35 +1588,19 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 		switch msg.Type {
 		case "terminal:input":
 			if msg.SessionID != "" && msg.Data != "" {
-				if err := s.ssh.Write(msg.SessionID, msg.Data); err != nil {
+				if err := s.writeInput(msg.SessionID, msg.terminalInput); err != nil {
 					raw, _ := json.Marshal(wsEnvelope{Type: "terminal:error", Data: map[string]string{
 						"sessionId": msg.SessionID, "error": err.Error(),
 					}})
-					select {
-					case client.send <- raw:
-					case <-wsCtx.Done():
-						return
-					}
+					client.control(raw)
 				}
 			}
 		case "terminal:resize":
 			if msg.SessionID != "" && msg.Cols > 0 && msg.Rows > 0 {
 				_ = s.ssh.Resize(msg.SessionID, msg.Cols, msg.Rows)
 			}
-		case "terminal:subscribe":
-			if msg.SessionID != "" {
-				if snap := s.buf.Snapshot(msg.SessionID); snap != "" {
-					if raw, mErr := json.Marshal(wsEnvelope{
-						Type: "terminal:data",
-						Data: map[string]any{"sessionId": msg.SessionID, "data": snap, "replay": true},
-					}); mErr == nil {
-						select {
-						case client.send <- raw:
-						default:
-						}
-					}
-				}
-			}
+		case "terminal:subscribe", "terminal:unsubscribe", "terminal:ack":
+			s.updateStream(client, msg)
 		}
 	}
 }

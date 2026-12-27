@@ -173,6 +173,66 @@ try {
   const saved = await page.evaluate(() => window.documentSmokeWrites[0].content);
   assert(saved.includes('9007199254740993') && saved.includes('// checked\r\n') && saved.includes('// deployment configuration\r\n'), 'Editing lost comments, numeric precision or CRLF');
 
+  for (const [count, kind] of [[20000, 'add'], [100000, 'remove']]) {
+    const name = 'diff-' + kind + '.txt';
+    if (kind === 'add') {
+      await page.evaluate(() => { window.documentSmokeFiles['/empty.txt'] = ''; });
+      await open('/empty.txt');
+    }
+    const contents = 'first\n' + 'row\n'.repeat(count / 2 - 1) + 'middle\n' + 'row\n'.repeat(count / 2 - 2) + 'last-' + 'x'.repeat(1000);
+    await page.evaluate(({ name, contents }) => { window.documentSmokeFiles['/' + name] = contents; },
+      { name, contents: kind === 'remove' ? contents : '' });
+    await open('/' + name);
+    await active().getByTitle('编辑', { exact: true }).click();
+    await active().locator('.cm-content[contenteditable="true"]').focus();
+    if (kind === 'remove') {
+      await page.keyboard.press('Control+a');
+      await page.keyboard.press('Backspace');
+    } else {
+      // Deliver a single paste to the editor. Native insertText materializes
+      // thousands of contenteditable nodes before CodeMirror sees the change.
+      await source().evaluate((node, contents) => {
+        const clipboardData = new window.DataTransfer();
+        clipboardData.setData('text/plain', contents);
+        node.dispatchEvent(new window.ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData }));
+      }, contents);
+      const tab = page.getByRole('tab', { name, exact: true });
+      for (const saved of [false, true]) {
+        await tab.click({ button: 'right' });
+        const menu = page.locator('.tab-context-menu');
+        await menu.getByRole('textbox', { name: '按名称或路径筛选' }).fill('empty.txt');
+        if (saved) await menu.getByRole('menuitemcheckbox', { name: '对比已保存版本' }).click();
+        await menu.getByRole('menuitem', { name: 'empty.txt' }).click();
+        const preview = page.locator('.diff-modal');
+        await preview.getByText(saved ? '未发现差异。' : 'first', { exact: true }).waitFor();
+        assert((await preview.textContent()).includes(name + (saved ? ' · 已保存版本' : ' · 当前草稿')));
+        await preview.locator('.diff-modal-footer .btn-secondary').click();
+        await preview.waitFor({ state: 'detached' });
+      }
+    }
+    await active().getByRole('button', { name: '预览 Diff 并保存' }).click();
+    const diff = page.locator('.diff-modal-body');
+    const lines = diff.locator('.diff-line-' + kind);
+    await lines.filter({ hasText: 'first' }).waitFor();
+    assert(await lines.count() < 100, 'Diff mounted too many initial rows');
+    await diff.evaluate((node) => { node.scrollTop = node.scrollHeight / 2; });
+    await lines.filter({ hasText: 'middle' }).waitFor();
+    await diff.evaluate((node) => { node.scrollTop = node.scrollHeight; });
+    const last = lines.filter({ hasText: 'last-' });
+    await last.waitFor();
+    assert.equal(await last.locator('.diff-ln').nth(kind === 'add' ? 1 : 0).textContent(), String(count));
+    assert(await diff.evaluate((node) => node.scrollWidth > node.clientWidth), 'Long diff line lost horizontal scrolling');
+    assert(await lines.count() < 100, 'Diff retained earlier rows after scrolling');
+    await page.locator('.diff-modal-footer .btn-secondary').click();
+    await diff.waitFor({ state: 'detached' });
+    await active().getByTitle('取消', { exact: true }).click();
+    await page.getByRole('dialog', { name: '放弃更改' }).getByRole('button', { name: '确认' }).click();
+    await active().getByTitle('编辑', { exact: true }).waitFor();
+    await page.getByRole('button', { name: '关闭 ' + name, exact: true }).click();
+    if (kind === 'add') await page.getByRole('button', { name: '关闭 empty.txt', exact: true }).click();
+  }
+  assert.equal(await page.evaluate(() => window.documentSmokeWrites.length), 1, 'Diff preview unexpectedly saved a draft');
+
   await page.evaluate(() => {
     const size = 20 * 1024 * 1024;
     const line = '2026-09-15 10:00:00 INFO background worker heartbeat completed successfully\n';
@@ -232,7 +292,7 @@ try {
     await page.keyboard.press('Escape');
   }
   assert.deepEqual(errors, []);
-  console.log(JSON.stringify({ status: 'passed', mode: production ? 'production' : 'development', screenshots: out, largeMilliseconds, checks: ['all text presentations', 'consistent document backgrounds without inset frames', 'prose paragraph continuity across typography, resizing and reopening', 'Markdown reopening', 'one sidebar outline', 'source copy preserves whitespace', 'HTML source is inert', 'JSONC edit preserves comments, precision and CRLF', '20 MiB virtual preview, tail search and complete copy', 'large Markdown fallback and navigation', 'light/dark, narrow and short-window typography'] }));
+  console.log(JSON.stringify({ status: 'passed', mode: production ? 'production' : 'development', screenshots: out, largeMilliseconds, checks: ['all text presentations', 'consistent document backgrounds without inset frames', 'prose paragraph continuity across typography, resizing and reopening', 'Markdown reopening', 'one sidebar outline', 'source copy preserves whitespace', 'HTML source is inert', 'JSONC edit preserves comments, precision and CRLF', '20k/100k virtual diff, middle, tail and horizontal scrolling', '20 MiB virtual preview, tail search and complete copy', 'large Markdown fallback and navigation', 'light/dark, narrow and short-window typography'] }));
 } catch (error) {
   if (page) {
     await page.screenshot({ path: join(out, 'failure.png'), animations: 'disabled' }).catch(() => {});

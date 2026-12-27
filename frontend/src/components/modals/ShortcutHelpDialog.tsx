@@ -1,7 +1,7 @@
 import { AlertTriangle, Keyboard } from "lucide-react";
 import { useMemo } from "react";
 import type { ActionContext, ActionDefinition } from "../../actions/actionRegistry";
-import { t } from "../../i18n";
+import { paletteGroupLabel, t } from "../../i18n";
 import { DialogHeader, ModalShell, ModalDismissButton } from "./ModalShell";
 
 export function ShortcutHelpDialog(props: {
@@ -31,7 +31,7 @@ export function ShortcutHelpDialog(props: {
         <div className="shortcut-help-list">
           {groups.map(([category, actions]) => (
             <section key={category}>
-              <h3>{category}</h3>
+              <h3>{paletteGroupLabel(lang, category)}</h3>
               {actions.map((action) => (
                 <div className="shortcut-help-row" key={action.id}>
                   <span>{action.label}</span>

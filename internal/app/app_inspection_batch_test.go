@@ -9,20 +9,27 @@ import (
 
 	"gxShell/backend/ai"
 	sshmanager "gxShell/backend/ssh"
+	"gxShell/backend/types"
 	"gxShell/backend/workflow"
 )
 
 func TestBatchApprovalRequiresEveryHostAndPinsModel(t *testing.T) {
 	profile, known := inspectionSSHFixture(t)
-	app := NewApp()
+	app := newProfileTestApp(t)
+	app.secrets = nil
 	app.ctx.Set(context.Background())
-	app.automationEventFn = func(terminalAutomationEvent) {}
+	events := make(chan terminalAutomationEvent, 64)
+	app.automationEventFn = func(event terminalAutomationEvent) { events <- event }
 	app.ssh = sshmanager.NewManager(known, func(string, any) {}, nil)
 	first, err := app.ssh.Connect(profile, 5, 80, 24)
 	if err != nil {
 		t.Fatal(err)
 	}
+	firstProfile := profile
 	profile.ID, profile.Name = "second-fixture", "Second fixture"
+	if err := app.store.SaveProfiles([]types.Profile{firstProfile, profile}); err != nil {
+		t.Fatal(err)
+	}
 	second, err := app.ssh.Connect(profile, 5, 80, 24)
 	if err != nil {
 		t.Fatal(err)
@@ -48,6 +55,26 @@ func TestBatchApprovalRequiresEveryHostAndPinsModel(t *testing.T) {
 	type response struct {
 		batch workflow.InspectionBatch
 		err   error
+	}
+	beforeEdit := make(chan error, 1)
+	go func() {
+		_, err := app.StartAiInspectionBatch([]string{first.ID, second.ID}, 2)
+		beforeEdit <- err
+	}()
+	req := panels.nextRequest(t)
+	repointed := profile
+	repointed.Port++
+	if err := app.store.SaveProfiles([]types.Profile{firstProfile, repointed}); err != nil {
+		t.Fatal(err)
+	}
+	if err := app.resolveCliApproval(req.ID, []string{first.ID, second.ID}); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-beforeEdit; err == nil || queries.Load() != 0 || len(app.inspections.List()) != 0 {
+		t.Fatal("batch with a redirected host started after approval")
+	}
+	if err := app.store.SaveProfiles([]types.Profile{firstProfile, profile}); err != nil {
+		t.Fatal(err)
 	}
 	for _, allowed := range [][]string{nil, {first.ID}, {"unknown"}, {first.ID, second.ID}} {
 		done := make(chan response, 1)
@@ -77,8 +104,20 @@ func TestBatchApprovalRequiresEveryHostAndPinsModel(t *testing.T) {
 		}
 		for _, run := range result.batch.Runs {
 			finished := waitInspectionFixture(t, app.inspections, run.ID)
+			if finished.SSHEndpointID == "" || finished.SSHEndpointID != first.EndpointID {
+				t.Fatal("batch inspection lost the SSH route shared by the fixtures")
+			}
 			if finished.Model != "original-model" || len(finished.Evidence) != 7 {
 				t.Fatal("batch lost pinned model or evidence")
+			}
+		}
+		if len(events) != 28 {
+			t.Fatalf("expected start and finish for each of 14 checks, got %d events", len(events))
+		}
+		for len(events) > 0 {
+			event := <-events
+			if event.BatchID != result.batch.ID || event.BatchSize != 0 || event.Command == "" {
+				t.Fatalf("missing inspection identity or command: %+v", event)
 			}
 		}
 	}

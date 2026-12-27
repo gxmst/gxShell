@@ -17,10 +17,10 @@ func prepareOutputReader(pty xpty.Pty) (io.ReadCloser, error) {
 	return pty, nil
 }
 
-func finishPTYOutput(xpty.Pty) {}
+func isConsoleInputEOF(error) bool { return false }
 
-func closePTY(pty xpty.Pty, _ io.Closer) {
-	if pty != nil {
-		_ = pty.Close()
-	}
+func (s *Session) finishPTYOutput() {}
+
+func (s *Session) forceClosePTY() {
+	s.closePTY()
 }

@@ -4,11 +4,13 @@ import { FitAddon } from "@xterm/addon-fit";
 import "@xterm/xterm/css/xterm.css";
 import {
   Activity, ArrowDown, ArrowLeft, ArrowRight, ArrowUp, ChevronDown, ChevronUp, Clipboard,
-  Eraser, Folder, Keyboard, Minus, MoreHorizontal, Plus, Unplug, Zap,
+  Eraser, Folder, Keyboard, Minus, MoreHorizontal, PanelsTopLeft, Plus, Unplug, Zap,
 } from "lucide-react";
-import type { CommandTemplate, MobileWSClient, Profile, SessionInfo } from "../api";
+import { isAttachedSession, sessionAddress, sessionKey, type CommandTarget, type CommandTemplate, type MobileWSClient, type Profile, type SessionInfo, type TerminalFrame, type TmuxSession } from "../api";
 import { t, type Locale } from "../i18n";
+import { savedFontSize, saveDisplayPreference } from "../displayPreferences";
 import { Commands } from "./Commands";
+import { TmuxSheet } from "./TmuxSheet";
 import { ConfirmSheet, Sheet, type Notify } from "./UI";
 
 const terminalKeys = [
@@ -26,43 +28,43 @@ type Props = {
   visible: boolean;
   online: boolean;
   onDisconnect: (id: string) => Promise<void>;
+  onAttachTmux: (target: TmuxSession) => Promise<void>;
   onOpenOps: () => void;
   onOpenFiles: () => void;
+  onRunInTerminal: (sessionId: string, command: string, target: CommandTarget) => Promise<void>;
   wsClient: MobileWSClient;
   commands: CommandTemplate[];
   locale: Locale;
   notify: Notify;
 };
 
-type Panel = "options" | "commands" | "disconnect";
-
-function savedFontSize() {
-  try {
-    const size = Number(localStorage.getItem("gxshell:mobile:fontSize"));
-    if (size >= 10 && size <= 20) return size;
-  } catch { /* Use the default when preferences are unavailable. */ }
-  return 13;
-}
+type Panel = "options" | "commands" | "disconnect" | "tmux";
 
 export function TerminalTab({ session, profile, visible, online, onDisconnect, onOpenOps, onOpenFiles,
-  wsClient, commands, locale, notify }: Props) {
+  wsClient, commands, locale, notify, onRunInTerminal, onAttachTmux }: Props) {
   const container = useRef<HTMLDivElement>(null);
   const terminal = useRef<Terminal>();
+  const outputOffset = useRef(0);
+  const parsingHistory = useRef(false);
   const fitNow = useRef<() => void>();
   const ctrl = useRef(false);
   const [ctrlLatched, setCtrlLatched] = useState(false);
   const [expanded, setExpanded] = useState(false);
   const [fontSize, setFontSize] = useState(savedFontSize);
   const [panel, setPanel] = useState<Panel>();
-  const [paste, setPaste] = useState("");
+  const [paste, setPaste] = useState<{ manual: boolean; text: string }>();
+  const clipboardRequest = useRef(0);
   const sessionId = session.id;
+  const target = sessionKey(session);
+  const tmux = session.attachedKind === "tmux";
   const setCtrl = (value: boolean) => {
     ctrl.current = value;
     setCtrlLatched(value);
   };
   const write = (data: string) => {
-    if (!wsClient.sendInput(sessionId, data)) {
-      notify(t(locale, "writeFailed"), "error");
+    const result = wsClient.sendInput(sessionId, data, session);
+    if (result !== true) {
+      notify(t(locale, result === "tooLarge" ? "inputTooLarge" : "writeFailed"), "error");
       return false;
     }
     return true;
@@ -71,7 +73,7 @@ export function TerminalTab({ session, profile, visible, online, onDisconnect, o
   useLayoutEffect(() => {
     const host = container.current!;
     const term = new Terminal({
-      cursorBlink: true, fontSize: savedFontSize(), lineHeight: 1.15,
+      cursorBlink: true, lineHeight: 1.15,
       fontFamily: '"SFMono-Regular", Menlo, Consolas, monospace',
       theme: { background: "#0a0c10", foreground: "#e6edf7", cursor: "#83b5ff", selectionBackground: "#315080" },
       scrollback: 4000, allowTransparency: false,
@@ -80,6 +82,8 @@ export function TerminalTab({ session, profile, visible, online, onDisconnect, o
     term.loadAddon(addon);
     term.open(host);
     terminal.current = term;
+    outputOffset.current = 0;
+    parsingHistory.current = false;
     const fit = () => {
       if (!host.clientWidth || !host.clientHeight) return;
       addon.fit();
@@ -88,17 +92,8 @@ export function TerminalTab({ session, profile, visible, online, onDisconnect, o
     fitNow.current = fit;
     const observer = new ResizeObserver(fit);
     observer.observe(host);
-    const unsubscribe = wsClient.subscribe((type, payload) => {
-      if (type !== "terminal:data" || payload?.sessionId !== sessionId || typeof payload.data !== "string") return;
-      if (payload.generation != null && session.generation != null && payload.generation !== session.generation) return;
-      if (payload.replay) term.reset();
-      term.write(payload.data);
-    });
-    wsClient.subscribeSession(sessionId);
     return () => {
       observer.disconnect();
-      unsubscribe();
-      wsClient.unsubscribeSession(sessionId);
       term.dispose();
       terminal.current = undefined;
       fitNow.current = undefined;
@@ -106,22 +101,72 @@ export function TerminalTab({ session, profile, visible, online, onDisconnect, o
   }, [sessionId, session.generation, wsClient]);
 
   useLayoutEffect(() => {
+    if (!visible) return;
+    const term = terminal.current!;
+    const unsubscribe = wsClient.subscribe((type, frame: TerminalFrame) => {
+      if (type !== "terminal:data" || frame.sessionId !== sessionId) return;
+      // Keep reset, truncation notice and suffix in order with writes queued
+      // just before the WebView was hidden. Only release credit after parsing.
+      const reset = frame.replay ? "\x1bc" : "";
+      const notice = frame.truncated ? t(locale, "outputTruncated") + "\r\n" : "";
+      const acknowledge = () => wsClient.acknowledgeOutput(frame);
+      if (frame.history) {
+        // Put both boundaries on xterm's parser queue. A replay can also
+        // contain the first output of a new session, which needs live replies.
+        term.write(reset + notice, () => {
+          if (terminal.current === term) parsingHistory.current = true;
+        });
+        term.write(frame.data, () => {
+          if (terminal.current === term) parsingHistory.current = false;
+          acknowledge();
+        });
+      } else {
+        term.write(reset + notice + frame.data, acknowledge);
+      }
+      outputOffset.current = frame.outputOffset;
+    });
+    let stop: (() => void) | undefined;
+    const sync = () => {
+      if (document.visibilityState === "hidden") {
+        stop?.();
+        stop = undefined;
+      } else {
+        stop ??= wsClient.subscribeSession(sessionId, session.generation, outputOffset.current);
+      }
+    };
+    sync();
+    document.addEventListener("visibilitychange", sync);
+    return () => {
+      document.removeEventListener("visibilitychange", sync);
+      stop?.();
+      unsubscribe();
+    };
+  }, [sessionId, session.generation, wsClient, visible, locale]);
+
+  useLayoutEffect(() => {
     const term = terminal.current!;
     term.options.disableStdin = !online || !visible;
     term.options.fontSize = fontSize;
-    try { localStorage.setItem("gxshell:mobile:fontSize", String(fontSize)); } catch { /* In-memory only. */ }
     if (!visible || !online) {
       term.blur();
       setCtrl(false);
       setPanel(undefined);
-      setPaste("");
     }
     if (visible && online) fitNow.current?.();
-  }, [visible, online, fontSize]);
+  }, [visible, online, fontSize, sessionId, session.generation, wsClient]);
 
-  useEffect(() => {
+  useEffect(() => { saveDisplayPreference("fontSize", String(fontSize)); }, [fontSize]);
+
+  useLayoutEffect(() => {
+    setPaste(undefined);
+    // A clipboard permission prompt can outlive the original terminal.
+    return () => { clipboardRequest.current++; };
+  }, [target, visible, online, wsClient]);
+
+  useLayoutEffect(() => {
     if (!visible || !online) return;
     const input = terminal.current!.onData(data => {
+      if (parsingHistory.current) return;
       if (ctrl.current) {
         setCtrl(false);
         if (/^[a-z]$/i.test(data)) data = String.fromCharCode(data.toUpperCase().charCodeAt(0) - 64);
@@ -129,27 +174,31 @@ export function TerminalTab({ session, profile, visible, online, onDisconnect, o
       write(data);
     });
     return () => input.dispose();
-  }, [visible, online, sessionId, wsClient, locale, notify]);
+  }, [visible, online, sessionId, session.generation, session.endpointId, wsClient, locale, notify]);
 
   const sendKey = (value: string) => {
     setCtrl(false);
-    if (write(value)) terminal.current?.focus();
+    if (!write(value)) return false;
+    terminal.current?.focus();
+    return true;
   };
   const pasteClipboard = async () => {
-    const term = terminal.current;
-    if (!term) return;
+    if (!visible || !online) return;
+    const request = ++clipboardRequest.current;
+    let text: string | undefined;
     try {
-      const text = await navigator.clipboard.readText();
-      if (term !== terminal.current || term.options.disableStdin || !text) return;
-      if (/[\r\n]/.test(text)) setPaste(text);
-      else sendKey(text);
-    } catch { notify(t(locale, "pasteFailed"), "error"); }
+      text = await navigator.clipboard?.readText?.();
+    } catch { /* Use the system paste menu when the WebView denies reads. */ }
+    if (request !== clipboardRequest.current) return;
+    if (text === undefined) setPaste({ manual: true, text: "" });
+    else if (/[\r\n]/.test(text)) setPaste({ manual: false, text });
+    else if (text) sendKey(text);
   };
   const close = () => setPanel(undefined);
   const focus = () => terminal.current?.focus();
   return <div className="main-terminal">
     <div className="terminal-bar row">
-      <span className="mono truncate grow">{profile ? profile.username + "@" + profile.host + ":" + profile.port : session.name}</span>
+      <span className="mono truncate grow">{sessionAddress(session) || session.name}</span>
       <button className="icon-btn" disabled={!online} aria-label={t(locale, "keyboard")} onClick={focus}><Keyboard size={19} /></button>
       <button className="icon-btn" disabled={!online} aria-label={t(locale, "paste")} onClick={pasteClipboard}><Clipboard size={17} /></button>
       <button className="icon-btn" disabled={!online} aria-label={t(locale, "quickCommands")} onClick={() => setPanel("commands")}><Zap size={18} /></button>
@@ -178,21 +227,34 @@ export function TerminalTab({ session, profile, visible, online, onDisconnect, o
           <strong>{fontSize}</strong>
           <button className="icon-btn subtle" aria-label={t(locale, "larger")} disabled={fontSize >= 20} onClick={() => setFontSize(fontSize + 1)}><Plus size={16}/></button>
         </div>
-        <button className="list-row" onClick={() => { close(); onOpenFiles(); }}><Folder size={18}/>{t(locale, "tabFiles")}</button>
-        <button className="list-row" onClick={() => { close(); onOpenOps(); }}><Activity size={18}/>{t(locale, "tabOps")}</button>
+        {!isAttachedSession(session) && <>
+          <button className="list-row" disabled={!online} onClick={() => setPanel("tmux")}><PanelsTopLeft size={18}/>{t(locale, "tmuxSessions")}</button>
+          <button className="list-row" onClick={() => { close(); onOpenFiles(); }}><Folder size={18}/>{t(locale, "tabFiles")}</button>
+          <button className="list-row" onClick={() => { close(); onOpenOps(); }}><Activity size={18}/>{t(locale, "tabOps")}</button>
+        </>}
         <button className="list-row" onClick={() => { terminal.current?.clear(); close(); }}><Eraser size={18}/>{t(locale, "clear")}</button>
-        <button className="list-row destructive" onClick={() => setPanel("disconnect")}><Unplug size={18}/>{t(locale, "disconnect")}</button>
+        <button className="list-row destructive" onClick={() => setPanel("disconnect")}><Unplug size={18}/>{t(locale, tmux ? "tmuxDetach" : "disconnect")}</button>
       </div>
     </Sheet>}
     {panel === "commands" && <Sheet locale={locale} title={t(locale, "quickCommands")} onClose={close}>
       <Commands session={session} profile={profile} commands={commands} locale={locale} notify={notify}
-        onRun={async command => { if (write(command + "\r")) close(); }} />
+        onRun={async (command, target) => { await onRunInTerminal(sessionId, command, target); close(); }} />
     </Sheet>}
-    {panel === "disconnect" && <ConfirmSheet title={t(locale, "disconnectConfirm")} locale={locale} action={t(locale, "disconnect")}
-      onClose={close} onConfirm={() => onDisconnect(sessionId)}>{session.name}</ConfirmSheet>}
-    {paste && <ConfirmSheet title={t(locale, "confirmPaste")} locale={locale} action={t(locale, "paste")} danger={false}
-      onClose={() => setPaste("")} onConfirm={() => sendKey(paste)}>
-      <p>{session.name}</p><pre className="code-preview">{paste}</pre>
-    </ConfirmSheet>}
+    {panel === "tmux" && <TmuxSheet host={session} locale={locale} onClose={close} onAttach={onAttachTmux} />}
+    {panel === "disconnect" && <ConfirmSheet title={t(locale, tmux ? "tmuxDetachConfirm" : "disconnectConfirm")} locale={locale} action={t(locale, tmux ? "tmuxDetach" : "disconnect")}
+      onClose={close} onConfirm={() => onDisconnect(sessionId)}>{session.name}{tmux && <p>{t(locale, "tmuxDetachHint")}</p>}</ConfirmSheet>}
+    {paste && <Sheet title={t(locale, paste.manual ? "manualPaste" : "confirmPaste")} locale={locale} onClose={() => setPaste(undefined)}>
+      <p className="path">{[session.name, sessionAddress(session)].filter(Boolean).join(" · ")}</p>
+      {paste.manual ? <label className="field">{t(locale, "manualPasteHint")}
+        <textarea className="input mono" autoCapitalize="none" autoCorrect="off" spellCheck={false} value={paste.text}
+          onChange={event => setPaste({ manual: true, text: event.target.value })} />
+      </label> : <pre className="code-preview">{paste.text}</pre>}
+      <footer className="sheet-actions">
+        <button className="btn" onClick={() => setPaste(undefined)}>{t(locale, "cancel")}</button>
+        <button className="btn btn-primary" disabled={!paste.text} onClick={() => {
+          if (paste.text && sendKey(paste.text)) setPaste(undefined);
+        }}>{t(locale, paste.manual ? "sendToTerminal" : "paste")}</button>
+      </footer>
+    </Sheet>}
   </div>;
 }

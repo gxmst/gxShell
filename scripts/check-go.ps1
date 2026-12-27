@@ -5,7 +5,7 @@ $repo = Split-Path -Parent $PSScriptRoot
 Push-Location $repo
 try {
     # Explicit roots cover our Go packages without entering npm dependencies.
-    $packages = @('.', './backend/...', './cmd/...', './internal/...')
+    $packages = @('.', './backend/...', './cmd/...', './internal/...', './mobile/...')
     $testArgs = @('test')
     if ($Race) { $testArgs += '-race' }
     & go @testArgs @packages

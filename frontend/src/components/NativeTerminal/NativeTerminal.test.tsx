@@ -4,10 +4,12 @@ import { NativeTerminal } from "./NativeTerminal";
 import { NativeTerminalHost } from "./NativeTerminalHost";
 import { types } from "../../../wailsjs/go/models";
 import type { useTerminal } from "../../hooks/useTerminal";
+import { analyzeTerminalPaste } from "../../utils/terminalPaste";
 
 type EventCb = (payload?: unknown) => void;
 
 const terminalMocks = vi.hoisted(() => ({
+  options: vi.fn<(options: Parameters<typeof useTerminal>[4]) => void>(),
   restoreScreen: vi.fn((_id: string, _snapshot: unknown, onDone?: () => void) => onDone?.()),
   writeOutput: vi.fn(),
   disposeTerminal: vi.fn(),
@@ -22,6 +24,7 @@ const terminalMocks = vi.hoisted(() => ({
   openWindow: vi.fn(() => Promise.resolve()),
   closeWindow: vi.fn(() => Promise.resolve()),
   openSessionPanel: vi.fn(() => Promise.resolve()),
+  setEncoding: vi.fn(() => Promise.resolve()),
   events: new Map<string, Set<EventCb>>(),
 }));
 
@@ -31,6 +34,7 @@ vi.mock("../../../wailsjs/go/app/App", () => ({
   OpenTerminalWindow: terminalMocks.openWindow,
   CloseTerminalWindow: terminalMocks.closeWindow,
   OpenSessionPanel: terminalMocks.openSessionPanel,
+  SetTerminalEncoding: terminalMocks.setEncoding,
   AcknowledgeTerminalOutput: vi.fn(() => Promise.resolve()),
   ReplayTerminalOutput: vi.fn(() => Promise.resolve()),
 }));
@@ -45,7 +49,9 @@ vi.mock("../../../wailsjs/runtime/runtime", () => ({
 }));
 
 vi.mock("../../hooks/useTerminal", () => ({
-  useTerminal: () => ({
+  useTerminal: (...args: Parameters<typeof useTerminal>) => ({
+    options: terminalMocks.options(args[4]),
+    runtimeReady: true,
     terminalHosts: terminalMocks.hosts,
     restoreScreen: terminalMocks.restoreScreen,
     writeOutput: terminalMocks.writeOutput,
@@ -64,6 +70,9 @@ class FakeBroadcastChannel {
   onmessage: ((event: MessageEvent) => void) | null = null;
   postMessage = vi.fn();
   close = vi.fn();
+  get client(): string {
+    return this.postMessage.mock.calls.find(([data]) => data.kind === "ready")![0].client;
+  }
   constructor() {
     FakeBroadcastChannel.last = this;
   }
@@ -85,6 +94,105 @@ describe("NativeTerminal handshake and toolbar controls", () => {
     (globalThis as unknown as { BroadcastChannel: typeof originalBroadcastChannel }).BroadcastChannel = originalBroadcastChannel;
   });
 
+  it.each([false, true])("keeps the dock fallback until the current client restores the screen (restored = %s)", async (restored) => {
+    const tab = { id: "session", title: "web", state: "connected", profileId: "server" };
+    const settings = new types.AppSettings({ language: "en", terminal: {} });
+    const onDock = vi.fn();
+    const notify = vi.fn();
+    const terminal = {
+      mirrorTerminal: (_id, ready) => {
+        ready({ cols: 100, rows: 30, screen: "prompt" });
+        return vi.fn();
+      },
+    } as Pick<ReturnType<typeof useTerminal>, "mirrorTerminal">;
+    render(<NativeTerminalHost tab={tab} terminal={terminal as ReturnType<typeof useTerminal>} settings={settings}
+      onDock={onDock} onReconnect={vi.fn()} notify={notify} />);
+    const port = FakeBroadcastChannel.last!;
+    const send = (kind: string, client: string) => port.onmessage?.({ data: { kind, client } } as MessageEvent);
+    await act(async () => {
+      vi.advanceTimersByTime(1);
+      send("ready", "previous");
+      send("restored", "previous");
+      send("ready", "current");
+      send("restored", restored ? "current" : "previous");
+      vi.advanceTimersByTime(20000);
+    });
+    expect(port.postMessage).toHaveBeenLastCalledWith(expect.objectContaining({ kind: "screen", client: "current" }));
+    expect(onDock).toHaveBeenCalledTimes(restored ? 0 : 1);
+    expect(notify).toHaveBeenCalledTimes(restored ? 0 : 1);
+    if (!restored) expect(onDock).toHaveBeenCalledWith(tab.id);
+  });
+
+  it.each([false, true])("invalidates a pending paste after a red tag change (originally red = %s)", (originallyRed) => {
+    const tab = { id: "session", title: "web", state: "connected", profileId: "server" };
+    const settings = new types.AppSettings({ language: "en", terminal: {} });
+    const terminal = {
+      mirrorTerminal: (_id, ready) => {
+        ready({ cols: 100, rows: 30, screen: "" });
+        return vi.fn();
+      },
+    } as Pick<ReturnType<typeof useTerminal>, "mirrorTerminal">;
+    const host = (isProd: boolean) => (
+      <NativeTerminalHost tab={tab} terminal={terminal as ReturnType<typeof useTerminal>} settings={settings}
+        isProd={isProd} target="ops@web.test:2222" onDock={vi.fn()} onReconnect={vi.fn()} notify={vi.fn()} />
+    );
+    const { rerender } = render(host(true));
+    const channel = FakeBroadcastChannel.last!;
+    render(<NativeTerminal id={tab.id} />);
+    channel.postMessage.mockImplementation(data => FakeBroadcastChannel.last?.onmessage?.({ data } as MessageEvent));
+    act(() => channel.onmessage?.({ data: { kind: "ready", client: FakeBroadcastChannel.last!.client } } as MessageEvent));
+    const options = () => terminalMocks.options.mock.lastCall![0]!;
+    const newlineRisk = () => analyzeTerminalPaste("uptime\n", false, options().getSessionProdInfo?.(tab.id).isProd);
+    expect(newlineRisk()?.reason).toBe("prod-exec");
+    expect(screen.getByTitle("ops@web.test:2222").querySelector(".env-dot-red")).toBeInTheDocument();
+    expect(options().getSessionProdInfo?.(tab.id).name).toBe("ops@web.test:2222");
+    rerender(host(originallyRed));
+    expect(Boolean(newlineRisk())).toBe(originallyRed);
+    const text = "uptime\nuname";
+    const commit = vi.fn();
+    act(() => options().onPasteRequest?.({
+      sessionId: tab.id, text, commit, risk: analyzeTerminalPaste(text, false, originallyRed)!,
+      targetIds: [tab.id], prodTargetIds: originallyRed ? [tab.id] : [], broadcast: false, broadcastTargets: 1,
+      isProdTarget: originallyRed,
+    }));
+    rerender(host(!originallyRed));
+    expect(Boolean(newlineRisk())).toBe(!originallyRed);
+    expect(!!document.querySelector(".tsb-target .env-dot-red")).toBe(!originallyRed);
+    fireEvent.click(screen.getByRole("button", { name: /Paste anyway/i }));
+    expect(commit).not.toHaveBeenCalled();
+  });
+
+  it("mirrors the numbered title and switches the detached session's encoding only after acknowledgement", async () => {
+    const tab = { id: "session-2", title: "web", displayTitle: "web · 2", state: "connected", profileId: "server" };
+    const settings = new types.AppSettings({ language: "en", terminal: { encoding: "auto" } });
+    const terminal = {
+      mirrorTerminal: (_id, ready) => {
+        ready({ cols: 100, rows: 30, screen: "" });
+        return vi.fn();
+      },
+    } as Pick<ReturnType<typeof useTerminal>, "mirrorTerminal">;
+    const host = (encoding: string) => (
+      <NativeTerminalHost tab={{ ...tab, encoding }} terminal={terminal as ReturnType<typeof useTerminal>} settings={settings}
+        onDock={vi.fn()} onReconnect={vi.fn()} notify={vi.fn()} />
+    );
+    const { rerender } = render(host("gbk"));
+    const channel = FakeBroadcastChannel.last!;
+    render(<NativeTerminal id={tab.id} />);
+    channel.postMessage.mockImplementation(data => FakeBroadcastChannel.last?.onmessage?.({ data } as MessageEvent));
+    act(() => channel.onmessage?.({ data: { kind: "ready", client: FakeBroadcastChannel.last!.client } } as MessageEvent));
+    expect(document.querySelector(".native-terminal-title")).toHaveTextContent("web · 2");
+    const select = screen.getByRole("combobox", { name: "Character encoding (SSH)" });
+    expect(select).toHaveValue("gbk");
+    await act(async () => { fireEvent.change(select, { target: { value: "utf-8" } }); });
+    expect(terminalMocks.setEncoding).toHaveBeenCalledWith("session-2", "utf-8");
+    rerender(host("utf-8"));
+    expect(select).toHaveValue("utf-8");
+    terminalMocks.setEncoding.mockRejectedValueOnce(new Error("Closed terminal"));
+    await act(async () => { fireEvent.change(select, { target: { value: "big5" } }); });
+    expect(select).toHaveValue("utf-8");
+    expect(screen.getByText(/Closed terminal/)).toBeInTheDocument();
+  });
+
   it("shows restoring before handshake, then exposes zoom, SFTP/Monitor shortcuts, and reconnect on disconnect", async () => {
     const { container } = render(<NativeTerminal id="sess-1" />);
 
@@ -102,7 +210,7 @@ describe("NativeTerminal handshake and toolbar controls", () => {
     act(() => {
       FakeBroadcastChannel.last?.onmessage?.({
         data: {
-          kind: "screen",
+          kind: "screen", client: FakeBroadcastChannel.last!.client,
           info: {
             title: "prod-api",
             state: "connected",
@@ -116,6 +224,7 @@ describe("NativeTerminal handshake and toolbar controls", () => {
     expect(footer).toHaveAttribute("data-state", "connected");
     expect(screen.getByText("Connected")).toBeInTheDocument();
     expect(screen.getByText("100×30")).toBeInTheDocument();
+    expect(FakeBroadcastChannel.last?.postMessage).toHaveBeenCalledWith({ kind: "restored", client: FakeBroadcastChannel.last!.client });
 
     // Font zoom buttons and keyboard shortcuts work.
     fireEvent.click(screen.getByRole("button", { name: "Increase font size" }));
@@ -184,7 +293,7 @@ describe("NativeTerminal handshake and toolbar controls", () => {
     render(<NativeTerminal id={nextTab.id} />);
     act(() => {
       FakeBroadcastChannel.last?.onmessage?.({ data: {
-        kind: "screen", info: { ...nextTab, settings }, snapshot: { cols: 100, rows: 30, screen: "" },
+        kind: "screen", client: FakeBroadcastChannel.last!.client, info: { ...nextTab, settings }, snapshot: { cols: 100, rows: 30, screen: "" },
       } } as MessageEvent);
       for (const cb of terminalMocks.events.get("terminal:disconnected") || []) {
         cb({ id: oldTab.id, state: "disconnected" });
@@ -215,7 +324,7 @@ describe("NativeTerminal handshake and toolbar controls", () => {
     act(() => {
       FakeBroadcastChannel.last?.onmessage?.({
         data: {
-          kind: "screen",
+          kind: "screen", client: FakeBroadcastChannel.last!.client,
           info: {
             title: "prod-api",
             state: "connected",

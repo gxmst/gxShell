@@ -795,12 +795,13 @@
   display: flex;
   flex-direction: column;
   gap: 10px;
-  min-width: min(760px, 86vw);
+  min-width: 0;
   max-height: 80vh;
 }
 
 .diff-modal-bar {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
@@ -809,6 +810,7 @@
 
 .diff-modal-stats {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
   font-family: var(--font-mono);
@@ -835,6 +837,7 @@
   min-height: 180px;
   max-height: 52vh;
   overflow: auto;
+  overflow-anchor: none;
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
   background: var(--terminal);
@@ -851,13 +854,21 @@
 }
 
 .diff-lines {
-  display: flex;
-  flex-direction: column;
-  min-width: max-content;
+  box-sizing: border-box;
+  width: max-content;
+  min-width: 100%;
+}
+
+.diff-gap,
+.diff-line {
+  box-sizing: border-box;
+  height: var(--diff-row-height);
+  white-space: pre;
 }
 
 .diff-gap {
-  padding: 3px 12px;
+  padding: 0 12px;
+  line-height: calc(var(--diff-row-height) - 2px);
   color: var(--muted-2);
   background: color-mix(in srgb, var(--panel-soft) 65%, transparent);
   font-size: 10.5px;
@@ -866,10 +877,9 @@
 
 .diff-line {
   display: grid;
-  grid-template-columns: 42px 42px 18px minmax(0, 1fr);
-  align-items: start;
+  grid-template-columns: 56px 56px 18px max-content;
+  align-items: center;
   padding-right: 12px;
-  white-space: pre;
 }
 
 .diff-line-equal { color: var(--muted); }

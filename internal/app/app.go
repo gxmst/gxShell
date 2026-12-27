@@ -236,6 +236,7 @@ type App struct {
 	auditMu         sync.RWMutex
 	auditFileMu     sync.Mutex
 	auditEntries    []types.ChangeAuditEntry
+	runbookActive   sync.Map // physical SSH session ID -> pending step
 	allowedPubKeyMu sync.Mutex
 	allowedPubKeys  map[string]bool
 }

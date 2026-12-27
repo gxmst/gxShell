@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import {
   ChevronRight, CircleCheck, Download, FileLock2, Fingerprint, Languages, Moon, ShieldCheck, Sun, Trash2, Unplug, Upload,
 } from "lucide-react";
-import { api, saveExportFile, type BackupPreview, type KnownHostEntry, type SessionInfo } from "../api";
+import { api, saveExportFile, sessionAddress, type BackupPreview, type KnownHostEntry, type SessionInfo } from "../api";
 import { formatRelativeTime } from "../format";
 import { t, type Locale } from "../i18n";
 import { ConfirmSheet, errorText, Segments, Sheet, type Notify } from "./UI";
@@ -79,15 +79,17 @@ export function SettingsTab({ sessions, initialImport, theme, onThemeChange, loc
         {sessions.length > 1 && <button className="text-btn destructive" onClick={() => setDisconnect("all")}>{t(locale, "disconnectAll")}</button>}
       </div>
       <div className="list">{sessions.map(session => <div key={session.id} className="list-row">
-        <span className="live-dot" /><span className="grow two-lines"><strong>{session.name}</strong><small>{formatRelativeTime(session.startedAt, locale)}</small></span>
-        <button type="button" className="icon-btn destructive" onClick={() => setDisconnect(session)} aria-label={t(locale, "disconnect") + " " + session.name}>
+        <span className="live-dot" /><span className="grow two-lines"><strong>{session.name}</strong>
+          <small>{[sessionAddress(session), formatRelativeTime(session.startedAt, locale)].filter(Boolean).join(" · ")}</small></span>
+        <button type="button" className="icon-btn destructive" onClick={() => setDisconnect(session)} aria-label={t(locale, session.attachedKind === "tmux" ? "tmuxDetach" : "disconnect") + " " + session.name}>
           <Unplug size={18} /></button>
       </div>)}</div>
     </section>}
     <aside className="local-note"><ShieldCheck size={17} /><p>{t(locale, "localArchDesc")}</p></aside>
-    {disconnect && <ConfirmSheet title={t(locale, disconnect === "all" ? "disconnectAllConfirm" : "disconnectConfirm")} locale={locale}
-      action={t(locale, "disconnect")} onClose={() => setDisconnect(undefined)} onConfirm={() => disconnect === "all" ? onDisconnectAll() : onDisconnect(disconnect.id)}>
-      {disconnect === "all" ? sessions.map(s => s.name).join(", ") : disconnect.name}
+    {disconnect && <ConfirmSheet title={t(locale, disconnect === "all" ? "disconnectAllConfirm" : disconnect.attachedKind === "tmux" ? "tmuxDetachConfirm" : "disconnectConfirm")} locale={locale}
+      action={t(locale, disconnect !== "all" && disconnect.attachedKind === "tmux" ? "tmuxDetach" : "disconnect")} onClose={() => setDisconnect(undefined)} onConfirm={() => disconnect === "all" ? onDisconnectAll() : onDisconnect(disconnect.id)}>
+      {disconnect === "all" ? sessions.map(s => s.name).join(", ") : [disconnect.name, sessionAddress(disconnect)].filter(Boolean).join(" · ")}
+      {disconnect !== "all" && disconnect.attachedKind === "tmux" && <p>{t(locale, "tmuxDetachHint")}</p>}
     </ConfirmSheet>}
     {trusted && <Sheet title={t(locale, "knownHosts")} locale={locale} onClose={() => setTrusted(false)}>
       {!keys.length && <p>{t(locale, "noKnownHosts")}</p>}

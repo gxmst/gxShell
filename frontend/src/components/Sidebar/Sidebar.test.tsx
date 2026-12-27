@@ -1,11 +1,13 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { types } from "../../../wailsjs/go/models";
+import { tabHostKey } from "../TabBar/tabLayout";
 import { Sidebar } from "./Sidebar";
 
 // The containers drawer is the cheapest way to reach a session-scoped panel:
 // it loads on mount and reports a failed load through onNotify.
 const appMocks = vi.hoisted(() => ({
+  getLatestMetrics: vi.fn((_sessionID: string) => Promise.resolve(undefined)),
   listContainers: vi.fn(
     (_sessionId: string, _showAll?: boolean): Promise<types.ContainerInfo[]> => Promise.resolve([]),
   ),
@@ -15,7 +17,7 @@ vi.mock("../../../wailsjs/go/app/App", () => ({
   PingHost: vi.fn(),
   TraceRoute: vi.fn(),
   UpdateSidebarLayout: vi.fn(() => Promise.resolve()),
-  GetLatestMetrics: vi.fn(() => Promise.resolve(undefined)),
+  GetLatestMetrics: appMocks.getLatestMetrics,
   ListContainers: appMocks.listContainers,
 }));
 
@@ -212,6 +214,29 @@ describe("Sidebar shell", () => {
     expect(screen.getByText("scratch")).toBeInTheDocument();
   });
 
+  it("filters main tabs independently of connecting and excludes detached or stale endpoints", () => {
+    const saved = profile("db", { endpointId: "current" });
+    const live = { id: "live", profileId: saved.id, endpointId: saved.endpointId, title: saved.name, state: "connected" };
+    const prior = { ...live, id: "prior", endpointId: "old" };
+    const { props, rerender } = renderSidebar({
+      profiles: [saved], tabs: [live, prior], mainTabs: [prior], onHostScopeChange: vi.fn(),
+      profileStates: { db: { state: "connected", count: 1 } },
+    });
+    expect(screen.queryByRole("button", { name: "Show tabs for db only" })).toBeNull();
+    rerender(<Sidebar {...props} mainTabs={[prior, live]} />);
+    const toggle = screen.getByRole("button", { name: "Show tabs for db only" });
+    expect(toggle).toHaveTextContent("1");
+    fireEvent.click(toggle);
+    expect(props.onHostScopeChange).toHaveBeenLastCalledWith(tabHostKey(live));
+    expect(props.onConnectProfile).not.toHaveBeenCalled();
+    rerender(<Sidebar {...props} mainTabs={[live]} hostScope={tabHostKey(live)} />);
+    expect(toggle).toHaveAttribute("aria-pressed", "true");
+    fireEvent.click(toggle);
+    expect(props.onHostScopeChange).toHaveBeenLastCalledWith("");
+    fireEvent.click(screen.getByRole("button", { name: "Connect db, Connected" }));
+    expect(props.onConnectProfile).toHaveBeenCalledWith(saved);
+  });
+
   it("folds and unfolds a group from its sticky header", () => {
     const { container } = renderSidebar();
     const prod = container.querySelectorAll(".srv-group")[0];
@@ -270,6 +295,25 @@ describe("Sidebar shell", () => {
     expect(recent).toHaveFocus();
     fireEvent.keyDown(recent, { key: "Home" });
     expect(all).toHaveFocus();
+  });
+
+  it("keeps container shells out of host monitoring and SFTP while retaining the real fleet", () => {
+    const host = { id: "ssh-1", profileId: "web-1", title: "web-1", state: "connected", type: "ssh" as const };
+    const other = { ...host, id: "ssh-2", profileId: "web-2", title: "web-2" };
+    const child = { ...host, id: "exec-child", title: "container-1" };
+    appMocks.getLatestMetrics.mockClear();
+    const { props, rerender } = renderSidebar({ active: child, activeTabId: child.id, tabs: [host, child] });
+    fireEvent.click(screen.getByRole("button", { name: "Expand monitor" }));
+    expect(screen.queryByRole("tab", { name: /Fleet/ })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Start monitor" })).toBeNull();
+    expect(appMocks.getLatestMetrics).not.toHaveBeenCalled();
+    rerender(<Sidebar {...props} tabs={[host, child, other]} />);
+    fireEvent.click(screen.getByRole("tab", { name: "Fleet (2)" }));
+    const fleet = screen.getByRole("list", { name: "Fleet" });
+    expect(within(fleet).getAllByRole("listitem")).toHaveLength(2);
+    expect(appMocks.getLatestMetrics.mock.calls).toEqual([[host.id], [other.id]]);
+    rerender(<Sidebar {...props} drawer="sftp" />);
+    expect(screen.getByText("Connect first to browse SFTP.")).toBeInTheDocument();
   });
 
   it("keeps the monitor summary inside the current-server block when folded", () => {

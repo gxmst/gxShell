@@ -229,7 +229,7 @@ func (a *App) handleCliExec(w http.ResponseWriter, r *http.Request) {
 	}
 	assessment := classifyCommandForMode(guardText, profile.CliMode)
 	addNamedCredentialRisk(&assessment, secretNames)
-	matchedUploads := a.applyCliUploadedFileRisk(profile.ID, guardText, &assessment)
+	matchedUploads := a.applyCliUploadedFileRisk(profile, guardText, &assessment)
 	if len(matchedUploads) > 0 {
 		display += formatCliUploadedFileContext(matchedUploads)
 	}
@@ -317,7 +317,13 @@ func (a *App) handleCliExec(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	sessionID, reusedConnection, err := a.cliSessionForProfile(profile.ID)
+	sessionID, reusedConnection, err := a.cliSessionForProfile(r.Context(), profile.ID, profile.EndpointID)
+	// Connecting can wait for authentication. Do not accept a detached job
+	// whose caller left during that wait; it would never receive the job ID.
+	if r.Context().Err() != nil {
+		a.log.InfoFields("CLI command abandoned during connection", fields)
+		return
+	}
 	if err != nil {
 		writeCliJSON(w, http.StatusBadGateway, map[string]any{
 			"alias":     serverName,
@@ -328,12 +334,6 @@ func (a *App) handleCliExec(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	// Connecting can wait for authentication. Do not accept a detached job
-	// whose caller left during that wait; it would never receive the job ID.
-	if r.Context().Err() != nil {
-		a.log.InfoFields("CLI command abandoned during connection", fields)
-		return
-	}
 
 	// A CLI-created or otherwise backend-only session has no React tab yet.
 	// Announce the selected session on every request; the frontend handles this
@@ -341,7 +341,7 @@ func (a *App) handleCliExec(w http.ResponseWriter, r *http.Request) {
 	// surfaced before their automation output arrives.
 	a.announceCliSession(sessionID)
 	if req.Async {
-		job := a.startCliJob(serverName, profile.ID, sessionID, execCommand, stdin, timeout, reusedConnection, assessment, approvalSource, decision.Strength)
+		job := a.startCliJob(serverName, profile.ID, profile.EndpointID, sessionID, execCommand, stdin, timeout, reusedConnection, assessment, approvalSource, decision.Strength)
 		writeCliJSON(w, http.StatusAccepted, map[string]any{
 			"alias": serverName, "reusedConnection": reusedConnection,
 			"jobId": job.ID, "state": "queued", "timeoutMs": int(timeout / time.Millisecond),
@@ -370,7 +370,7 @@ func (a *App) handleCliExec(w http.ResponseWriter, r *http.Request) {
 		_ = a.ssh.Disconnect(oldSessionID)
 
 		var reconnectErr error
-		sessionID, _, reconnectErr = a.cliSessionForProfile(profile.ID)
+		sessionID, _, reconnectErr = a.cliSessionForProfile(r.Context(), profile.ID, profile.EndpointID)
 		if reconnectErr == nil {
 			reconnected = true
 			a.announceCliSessionReplacement(oldSessionID, sessionID)
@@ -494,25 +494,26 @@ func (a *App) handleCliStatus(w http.ResponseWriter, r *http.Request) {
 		writeCliJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to load profiles: " + err.Error()})
 		return
 	}
-	allowedProfiles := make(map[string]string)
+	sshmanager.ResolveProfileEndpoints(profiles)
+	allowedProfiles := make(map[string]types.Profile)
 	for _, profile := range profiles {
 		if !profile.CliEnabled {
 			continue
 		}
 		name := cliProfileName(profile)
 		if name != "" {
-			allowedProfiles[profile.ID] = name
+			allowedProfiles[profile.ID] = profile
 		}
 	}
 
 	active := make([]map[string]string, 0)
 	for _, session := range a.ssh.List() {
-		name, ok := allowedProfiles[session.ProfileID]
-		if !ok || session.State != types.SessionConnected || strings.HasPrefix(session.ID, "exec-") {
+		profile, ok := allowedProfiles[session.ProfileID]
+		if !ok || profile.EndpointID != session.EndpointID || session.InstanceID != "" || session.State != types.SessionConnected || strings.HasPrefix(session.ID, "exec-") {
 			continue
 		}
 		active = append(active, map[string]string{
-			"name":  name,
+			"name":  cliProfileName(profile),
 			"state": string(session.State),
 		})
 	}
@@ -528,7 +529,7 @@ func (a *App) handleCliPing(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *App) findCliProfile(name string) (types.Profile, error) {
-	profiles, err := a.store.ListProfiles()
+	profiles, err := a.ListProfiles()
 	if err != nil {
 		return types.Profile{}, fmt.Errorf("failed to load profiles: %w", err)
 	}
@@ -558,8 +559,9 @@ func (a *App) findCliProfile(name string) (types.Profile, error) {
 // then read res, so every caller observes the same sessionID/error rather than
 // a generic "no session" message.
 type cliConnectCall struct {
-	done chan struct{}
-	res  cliConnectResult
+	endpointID string
+	done       chan struct{}
+	res        cliConnectResult
 }
 
 type cliConnectResult struct {
@@ -583,51 +585,74 @@ type cliApprovalBatch struct {
 	requests   []*cliApprovalRequest
 }
 
-func (a *App) cliSessionForProfile(profileID string) (string, bool, error) {
-	// Fast path: reuse an existing connected session without holding cliMu.
-	if sid := a.findCliSession(profileID); sid != "" {
-		return sid, true, nil
-	}
+func (a *App) cliTargetCurrent(profileID, endpointID string) bool {
+	current, err := a.GetProfile(profileID)
+	return err == nil && current.CliEnabled && current.EndpointID == endpointID
+}
 
-	// Deduplicate concurrent connection attempts for the same profile. The
-	// leader registers a *cliConnectCall, performs Connect outside the lock,
-	// stores the result, and closes done. Waiters block on done and read the
-	// shared result, so they receive the real error (auth failure, network
-	// timeout, etc.) instead of a generic message.
-	a.cliMu.Lock()
-	if call, ok := a.cliConnecting[profileID]; ok {
+func (a *App) cliSessionForProfile(ctx context.Context, profileID, endpointID string) (string, bool, error) {
+	var call *cliConnectCall
+	for {
+		if err := ctx.Err(); err != nil {
+			return "", false, err
+		}
+		if !a.cliTargetCurrent(profileID, endpointID) {
+			return "", false, sshmanager.ErrEndpointChanged
+		}
+		if sid := a.findCliSession(profileID, endpointID); sid != "" {
+			return sid, true, nil
+		}
+
+		// SSH allows one default terminal per profile. An earlier route must
+		// vacate that slot before we can try the newly approved route.
+		a.cliMu.Lock()
+		call = a.cliConnecting[profileID]
+		if call == nil {
+			call = &cliConnectCall{done: make(chan struct{}), endpointID: endpointID}
+			a.cliConnecting[profileID] = call
+			a.cliMu.Unlock()
+			break
+		}
 		a.cliMu.Unlock()
-		<-call.done
+		select {
+		case <-ctx.Done():
+			return "", false, ctx.Err()
+		case <-call.done:
+		}
+		if call.endpointID != endpointID {
+			continue // Recheck the profile without inheriting the other route's result.
+		}
+		if call.res.err == nil && !a.cliTargetCurrent(profileID, endpointID) {
+			return "", false, sshmanager.ErrEndpointChanged
+		}
 		return call.res.sessionID, call.res.reused, call.res.err
 	}
-	call := &cliConnectCall{done: make(chan struct{})}
-	a.cliConnecting[profileID] = call
-	a.cliMu.Unlock()
 
 	defer func() {
 		a.cliMu.Lock()
-		// Only delete the map entry if it still points at this call. A later
-		// caller cannot have replaced it (the leader is the only one that
-		// creates entries and it's still in flight), but the guard keeps the
-		// invariant explicit.
-		if cur, ok := a.cliConnecting[profileID]; ok && cur == call {
-			delete(a.cliConnecting, profileID)
-		}
+		delete(a.cliConnecting, profileID)
 		a.cliMu.Unlock()
 		close(call.done)
 	}()
 
 	// Double-check after claiming the slot: another goroutine may have just
 	// finished connecting.
-	if sid := a.findCliSession(profileID); sid != "" {
+	if sid := a.findCliSession(profileID, endpointID); sid != "" {
 		call.res = cliConnectResult{sessionID: sid, reused: true}
 		return sid, true, nil
 	}
 
-	info, err := a.Connect(profileID, 120, 34)
+	info, err := a.ConnectTerminalAt(profileID, "", endpointID, "", "", 120, 34)
 	if err != nil {
 		call.res = cliConnectResult{err: err}
 		return "", false, err
+	}
+	// A profile can change while a user answers an SSH prompt. Surface the
+	// original terminal for manual use without executing the pending request.
+	if info.EndpointID != endpointID || !a.cliTargetCurrent(profileID, endpointID) {
+		a.announceCliSession(info.ID)
+		call.res = cliConnectResult{err: sshmanager.ErrEndpointChanged}
+		return "", false, call.res.err
 	}
 	a.rememberCliSession(profileID, info.ID)
 	call.res = cliConnectResult{sessionID: info.ID, reused: false}
@@ -638,13 +663,13 @@ func (a *App) cliSessionForProfile(profileID string) (string, bool, error) {
 // given profile, or "" if none exists. Once a session is selected for a
 // profile, keep using it while it remains connected instead of depending on
 // Go map iteration order.
-func (a *App) findCliSession(profileID string) string {
+func (a *App) findCliSession(profileID, endpointID string) string {
 	a.cliSessionMu.Lock()
 	defer a.cliSessionMu.Unlock()
 	if a.cliPreferredSessions == nil {
 		a.cliPreferredSessions = map[string]string{}
 	}
-	sessionID := chooseConnectedCliSession(profileID, a.cliPreferredSessions[profileID], a.ssh.List())
+	sessionID := chooseConnectedCliSession(profileID, endpointID, a.cliPreferredSessions[profileID], a.ssh.List())
 	if sessionID == "" {
 		delete(a.cliPreferredSessions, profileID)
 		return ""
@@ -653,10 +678,10 @@ func (a *App) findCliSession(profileID string) string {
 	return sessionID
 }
 
-func chooseConnectedCliSession(profileID, preferredID string, sessions []types.SessionInfo) string {
+func chooseConnectedCliSession(profileID, endpointID, preferredID string, sessions []types.SessionInfo) string {
 	var fallback string
 	for _, session := range sessions {
-		if session.ProfileID != profileID || session.InstanceID != "" || session.State != types.SessionConnected || strings.HasPrefix(session.ID, "exec-") {
+		if session.ProfileID != profileID || session.EndpointID != endpointID || session.InstanceID != "" || session.State != types.SessionConnected || strings.HasPrefix(session.ID, "exec-") {
 			continue
 		}
 		if session.ID == preferredID {

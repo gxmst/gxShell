@@ -136,12 +136,19 @@ func noFailedUnits(e Evidence) bool {
 	return rest == ""
 }
 
+// A diagnosis can also query related services. Their evidence remains in the
+// report, but belongs to a different unit than the selected service check.
+func (run *Run) matchesCheck(check string, query Query) bool {
+	return query.Check == check && (check != "service" || query.Service == run.Service)
+}
+
 func fallbackDocument(run Run) *ReportDocument {
 	doc := &ReportDocument{Version: 1, Verdict: "unknown", Summary: tr(run.Language, "巡检证据已保留，尚未形成完整诊断结论。", "Evidence was preserved; a complete diagnosis is not available."), Checks: []ReportCheck{}, Findings: []Finding{}, Unknowns: []Uncertainty{}}
+	evidence := currentEvidence(run)
 	for _, check := range RunChecks(run) {
 		item := ReportCheck{Check: check, Status: "unknown", Reading: tr(run.Language, "尚未检查", "Not checked"), EvidenceIDs: []string{}}
-		for _, e := range currentEvidence(run) {
-			if e.Query.Check == check {
+		for _, e := range evidence {
+			if run.matchesCheck(check, e.Query) {
 				if observed := observedValues(e, run.Language); observed != "" {
 					item.Observed = observed
 				}
@@ -152,8 +159,8 @@ func fallbackDocument(run Run) *ReportDocument {
 		if item.Reading == tr(run.Language, "未报告失败的 systemd 服务单元", "No failed systemd units were reported") {
 			item.Status = "normal"
 		}
-		for _, e := range currentEvidence(run) {
-			if e.Query.Check == check {
+		for _, e := range evidence {
+			if run.matchesCheck(check, e.Query) {
 				if status, reading := measuredConclusion(run, e); status != "" {
 					item.Status, item.Reading = status, reading
 					doc.Verdict = "attention"
@@ -346,13 +353,22 @@ func normalizeReport(text string, run Run) (*ReportDocument, []string, error) {
 		}
 		cited := validRefs(item.EvidenceIDs)
 		for _, id := range item.EvidenceIDs {
-			if e := refs[id]; cited && (latest[e.Query] != id || e.Query.Check != item.Check) {
+			if e := refs[id]; cited && (latest[e.Query] != id || !run.matchesCheck(item.Check, e.Query)) {
 				cited = false
 			}
 		}
+		if item.Check == "service" {
+			status := evidenceFor(run, "service")
+			cited = cited && status.ID != "" && containsCheck(item.EvidenceIDs, status.ID)
+		}
 		if !cited {
 			issues = append(issues, fmt.Sprintf("%s must cite the latest evidence of this check: %v", field, base.EvidenceIDs))
-			item.EvidenceIDs = base.EvidenceIDs
+			if item.Check == "service" {
+				// Replacing just the IDs would attribute another unit's diagnosis to the target.
+				item = base
+			} else {
+				item.EvidenceIDs = base.EvidenceIDs
+			}
 		}
 		measured = append(measured, reconcileCheck(run, &item, refs)...)
 		checks = append(checks, item)
@@ -492,6 +508,9 @@ func reconcileCheck(run Run, item *ReportCheck, refs map[string]Evidence) []Find
 	item.Observed = ""
 	for _, id := range item.EvidenceIDs {
 		e := refs[id]
+		if !run.matchesCheck(item.Check, e.Query) {
+			continue
+		}
 		if observed := observedValues(e, run.Language); observed != "" {
 			item.Observed = observed
 		}

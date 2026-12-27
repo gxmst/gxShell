@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"gxShell/backend/logger"
+	sshmanager "gxShell/backend/ssh"
 	"gxShell/backend/types"
 
 	runtime "gxShell/internal/desktop"
@@ -22,16 +23,8 @@ func (a *App) ListProfiles() ([]types.Profile, error) {
 
 // GetProfile returns a single profile by ID with sanitized credentials.
 func (a *App) GetProfile(id string) (types.Profile, error) {
-	profiles, err := a.store.ListProfiles()
-	if err != nil {
-		return types.Profile{}, err
-	}
-	for _, profile := range profiles {
-		if profile.ID == id {
-			return sanitizeProfile(profile), nil
-		}
-	}
-	return types.Profile{}, errors.New("profile not found")
+	profile, err := a.getProfileForConnect(id)
+	return sanitizeProfile(profile), err
 }
 
 // CreateProfile creates a new server profile.
@@ -54,7 +47,7 @@ func (a *App) createProfile(ctx context.Context, profile types.Profile) (types.P
 	if err := validateProfileCliSettings(profile, profiles); err != nil {
 		return types.Profile{}, err
 	}
-	if err := validateProfileProxyJump(profile, profiles); err != nil {
+	if err := sshmanager.ValidateProfileProxyJump(profile, profiles); err != nil {
 		return types.Profile{}, err
 	}
 	trustChanged := cliTrustNeedsConfirmation(types.Profile{}, profile, now)
@@ -73,7 +66,8 @@ func (a *App) createProfile(ctx context.Context, profile types.Profile) (types.P
 	}
 	runtime.EventsEmit(ctx, "profiles:changed")
 	a.refreshSystemTray()
-	return sanitizeProfile(profile), nil
+	sshmanager.ResolveProfileEndpoints(profiles)
+	return sanitizeProfile(profiles[len(profiles)-1]), nil
 }
 
 // UpdateProfile updates an existing server profile.
@@ -125,7 +119,7 @@ func (a *App) updateProfileFrom(ctx context.Context, profile types.Profile, chec
 			if err := validateProfileCliSettings(profile, profiles); err != nil {
 				return types.Profile{}, err
 			}
-			if err := validateProfileProxyJump(profile, profiles); err != nil {
+			if err := sshmanager.ValidateProfileProxyJump(profile, profiles); err != nil {
 				return types.Profile{}, err
 			}
 			trustChanged := cliTrustNeedsConfirmation(previous, profile, time.Now())
@@ -142,9 +136,13 @@ func (a *App) updateProfileFrom(ctx context.Context, profile types.Profile, chec
 			if trustChanged {
 				a.logCliTrustEnabled(profile)
 			}
+			sshmanager.ResolveProfileEndpoints(profiles)
+			if a.ssh != nil {
+				a.ssh.UpdateSessionColor(profiles[i])
+			}
 			runtime.EventsEmit(ctx, "profiles:changed")
 			a.refreshSystemTray()
-			return sanitizeProfile(profile), nil
+			return sanitizeProfile(profiles[i]), nil
 		}
 	}
 	return types.Profile{}, errors.New("profile not found")

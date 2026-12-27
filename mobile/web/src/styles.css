@@ -214,6 +214,8 @@ button.list-row:active:not(:disabled) { background: var(--raised); transform: sc
 .main-terminal, .terminal-bar, .term-host { background: var(--terminal); color: #e6edf7; }
 .terminal-bar { padding-inline: 13px 6px; gap: 0; border-block: 1px solid #ffffff12; color: #abb7c8; }
 .terminal-bar .mono { font-size: 12px; }
+.last-output { height: 55vh; background: var(--terminal); padding: 8px; border-radius: 12px; }
+.unread-output { color: var(--accent); font-size: 12px; flex-shrink: 0; }
 .term-host { flex: 1; min-height: 0; min-width: 0; padding: 7px 2px 5px 9px; overflow: hidden; }
 .term-host .xterm { height: 100%; }
 .term-host .xterm-viewport { scrollbar-width: thin; }
@@ -247,6 +249,7 @@ button.list-row:active:not(:disabled) { background: var(--raised); transform: sc
 .editor .check-row { padding: 0 15px; min-height: 46px; }
 .code-preview { padding: 14px; border-radius: 12px; background: var(--terminal); font-size: 13px; color: #e6edf7; white-space: pre-wrap; overflow-wrap: anywhere; overflow: auto; max-height: 40vh; }
 .code-preview.logs { max-height: none; }
+.code-preview.tmux-output { white-space: pre; overflow-wrap: normal; max-height: 46vh; overscroll-behavior: contain; user-select: text; }
 
 /* Monitoring, commands and services */
 .ops > .segments { margin: 5px auto; width: min(calc(100% - 2 * var(--pad)), calc(var(--width) - 2 * var(--pad))); }

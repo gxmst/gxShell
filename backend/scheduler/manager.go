@@ -25,7 +25,7 @@ type schedulerSSH interface {
 type Manager struct {
 	ssh      schedulerSSH
 	language func() string
-	editing  sync.Map // one read/modify/install per session
+	editing  sync.Map // one read/modify/install per connected endpoint
 }
 
 // NewManager builds a manager whose error messages are rendered in the language
@@ -57,27 +57,45 @@ var (
 )
 
 func (m *Manager) List(sessionID string) ([]types.CronJob, error) {
-	lines, err := m.readLines(sessionID)
+	table, err := m.readTable(sessionID)
 	if err != nil {
 		return nil, err
 	}
-	return parseCronJobs(lines), nil
+	return parseCronJobs(table.lines), nil
 }
 
 func (m *Manager) edit(sessionID string, change func([]string) ([]string, error)) error {
-	if _, busy := m.editing.LoadOrStore(sessionID, struct{}{}); busy {
-		return errors.New(m.tr("正在更新计划任务，请稍后重试", "A scheduled job update is in progress, try again shortly"))
+	// Resolve the account actually connected to this terminal, including
+	// sessions opened from different profiles pointing at the same endpoint.
+	key := "session:" + sessionID
+	if sessions, ok := m.ssh.(interface {
+		Get(string) (types.SessionInfo, error)
+	}); ok {
+		info, err := sessions.Get(sessionID)
+		if err != nil {
+			return err
+		}
+		if info.EndpointID != "" {
+			key = "endpoint:" + info.EndpointID
+		}
 	}
-	defer m.editing.Delete(sessionID)
-	lines, err := m.readLines(sessionID)
+	if _, busy := m.editing.LoadOrStore(key, struct{}{}); busy {
+		return m.busyError()
+	}
+	defer m.editing.Delete(key)
+	table, err := m.readTable(sessionID)
 	if err != nil {
 		return err
 	}
-	next, err := change(lines)
+	next, err := change(table.lines)
 	if err != nil || next == nil {
 		return err
 	}
-	return m.writeLines(sessionID, next)
+	return m.writeLines(sessionID, table, next)
+}
+
+func (m *Manager) busyError() error {
+	return errors.New(m.tr("正在更新计划任务，请稍后重试", "A scheduled job update is in progress, try again shortly"))
 }
 
 func (m *Manager) Save(sessionID, id, schedule, command string, enabled bool) error {
@@ -140,11 +158,11 @@ func (m *Manager) SetEnabled(sessionID, id string, enabled bool) error {
 }
 
 func (m *Manager) Run(sessionID, id string) (string, error) {
-	lines, err := m.readLines(sessionID)
+	table, err := m.readTable(sessionID)
 	if err != nil {
 		return "", err
 	}
-	jobs := parseCronJobs(lines)
+	jobs := parseCronJobs(table.lines)
 	for _, job := range jobs {
 		if job.ID == id {
 			out, runErr := m.ssh.Exec(sessionID, job.Command, 5*time.Minute)
@@ -160,35 +178,42 @@ func (m *Manager) Run(sessionID, id string) (string, error) {
 	return "", errors.New(m.tr("计划任务已发生变化，请刷新后重试", "The scheduled jobs changed; refresh and try again"))
 }
 
-func (m *Manager) readLines(sessionID string) ([]string, error) {
+type cronTable struct {
+	lines    []string
+	baseline string // exact stdout, or the diagnostic for an absent table
+	exitCode int
+}
+
+func (m *Manager) readTable(sessionID string) (cronTable, error) {
 	// Separate stdout from diagnostics. Only the explicit C-locale missing
 	// table response is a safe starting point for creating a new crontab.
 	result, err := m.ssh.ExecuteCommandResult(context.Background(), sessionID, "LC_ALL=C crontab -l", 20*time.Second, maxCronBytes)
 	if err != nil {
-		return nil, err
+		return cronTable{}, err
 	}
 	if result.Truncated || !result.RemoteExitObserved || result.TimedOut || result.Error != "" {
-		return nil, errors.New(m.tr("无法完整读取计划任务", "Could not read the complete crontab"))
+		return cronTable{}, errors.New(m.tr("无法完整读取计划任务", "Could not read the complete crontab"))
 	}
 	if result.ExitCode == 127 {
-		return nil, errors.New(m.tr("远程主机未安装 crontab", "crontab is not installed on the remote host"))
+		return cronTable{}, errors.New(m.tr("远程主机未安装 crontab", "crontab is not installed on the remote host"))
 	}
 	if result.ExitCode != 0 {
 		detail := strings.TrimSpace(result.Stderr)
 		if result.ExitCode == 1 && result.Stdout == "" && noCrontab.MatchString(detail) {
-			return []string{}, nil
+			return cronTable{baseline: result.Stderr, exitCode: 1}, nil
 		}
-		return nil, fmt.Errorf("%s (%d): %s", m.tr("读取计划任务失败", "Failed to read crontab"), result.ExitCode, detail)
+		return cronTable{}, fmt.Errorf("%s (%d): %s", m.tr("读取计划任务失败", "Failed to read crontab"), result.ExitCode, detail)
 	}
+	table := cronTable{baseline: result.Stdout}
 	out := strings.ReplaceAll(result.Stdout, "\r\n", "\n")
 	out = strings.TrimSuffix(out, "\n")
-	if out == "" {
-		return []string{}, nil
+	if out != "" {
+		table.lines = strings.Split(out, "\n")
 	}
-	return strings.Split(out, "\n"), nil
+	return table, nil
 }
 
-func (m *Manager) writeLines(sessionID string, lines []string) error {
+func (m *Manager) writeLines(sessionID string, table cronTable, lines []string) error {
 	content := strings.Join(lines, "\n")
 	if content != "" && !strings.HasSuffix(content, "\n") {
 		content += "\n"
@@ -196,14 +221,70 @@ func (m *Manager) writeLines(sessionID string, lines []string) error {
 	if len(content) > maxCronBytes {
 		return errors.New(m.tr("计划任务文件过大", "Crontab exceeds the size limit"))
 	}
-	// EOF on an interrupted SSH stream can look like a valid, shorter
-	// crontab. Stage and check the exact byte count before installing it.
+	// Stage the entire input before taking a short account-wide lock. Use
+	// the account home, independent of the alias and per-session TMPDIR.
 	cmd := fmt.Sprintf(`umask 077
-f=$(mktemp) || exit 1
-trap 'rm -f "$f"' EXIT
-cat > "$f" && [ "$(wc -c < "$f")" -eq %d ] && crontab - < "$f"`, len(content))
+d=$(mktemp -d) || exit 1
+locked=
+cleanup() {
+    if [ -n "$locked" ]; then rmdir "$locked"; fi
+    rm -f "$d/next" "$d/current" "$d/error"
+    rmdir "$d"
+}
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+cat > "$d/next" && [ "$(wc -c < "$d/next")" -eq %d ] || exit 1
+uid=$(id -u) || exit 1
+case "$HOME" in /*) ;; *) exit 1 ;; esac
+root="$HOME/.gxshell-crontab-$uid"
+mkdir "$root" 2>/dev/null || [ -d "$root" ] || exit 1
+[ ! -L "$root" ] || exit 1
+mode=$(stat -c '%%u:%%a' "$root" 2>/dev/null || stat -f '%%u:%%Lp' "$root") || exit 1
+case "$mode" in "$uid:700"|"$uid:2700") ;; *) exit 1 ;; esac
+busy() { echo GXSHELL_CRON_BUSY; exit 1; }
+# Login shells may have different PATHs. Publish our marker before checking
+# the other protocol. Only a new holder of the kernel lock can reuse its marker.
+if command -v flock >/dev/null 2>&1; then
+    exec 9>>"$root/lock" || exit 1
+    flock -n 9 || busy
+    mkdir -p "$root/flocked" || exit 1
+    locked=$root/flocked
+    [ ! -d "$root/fallback" ] || busy
+else
+    if ! mkdir "$root/fallback" 2>/dev/null; then
+        [ ! -d "$root/fallback" ] || busy
+        exit 1
+    fi
+    locked=$root/fallback
+    [ ! -d "$root/flocked" ] || busy
+fi
+changed() { echo GXSHELL_CRON_CHANGED; exit 1; }
+status=0
+LC_ALL=C crontab -l > "$d/current" 2> "$d/error" || status=$?
+[ "$status" -eq %d ] || changed
+baseline="$d/current"
+if [ "$status" -eq 1 ]; then
+    [ ! -s "$d/current" ] || changed
+    baseline="$d/error"
+fi
+if command -v sha256sum >/dev/null 2>&1; then
+    digest=$(sha256sum < "$baseline") || exit 1
+elif command -v shasum >/dev/null 2>&1; then
+    digest=$(shasum -a 256 < "$baseline") || exit 1
+else
+    digest=$(sha256 -q < "$baseline") || exit 1
+fi
+set -- $digest
+[ "$1" = "%x" ] || changed
+crontab - < "$d/next"`, len(content), table.exitCode, sha256.Sum256([]byte(table.baseline)))
 	out, err := m.ssh.ExecWithInput(sessionID, cmd, content, 20*time.Second)
 	if err != nil {
+		switch strings.TrimSpace(out) {
+		case "GXSHELL_CRON_BUSY":
+			return m.busyError()
+		case "GXSHELL_CRON_CHANGED":
+			return m.staleJobError()
+		}
 		if strings.TrimSpace(out) != "" {
 			return fmt.Errorf("%s: %v: %s", m.tr("保存计划任务失败", "Failed to save the scheduled job"), err, strings.TrimSpace(out))
 		}

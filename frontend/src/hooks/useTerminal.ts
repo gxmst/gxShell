@@ -1,17 +1,14 @@
-import "@xterm/xterm/css/xterm.css";
-import { useCallback, useEffect, useMemo, useReducer, useRef, type MutableRefObject } from "react";
-import { Terminal, type IDecoration } from "@xterm/xterm";
-import { SerializeAddon } from "@xterm/addon-serialize";
-import { FitAddon } from "@xterm/addon-fit";
-import { SearchAddon } from "@xterm/addon-search";
-import { Unicode11Addon } from "@xterm/addon-unicode11";
-import { WebglAddon } from "@xterm/addon-webgl";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState, type MutableRefObject } from "react";
+import type { Terminal, IDecoration } from "@xterm/xterm";
+import type { FitAddon } from "@xterm/addon-fit";
+import type { SearchAddon } from "@xterm/addon-search";
+import type { WebglAddon } from "@xterm/addon-webgl";
 import { types } from "../../wailsjs/go/models";
 import { ResizeTerminal, WriteToTerminal, LogCommand } from "../../wailsjs/go/app/App";
 import { writeClipboardText } from "../utils/clipboard";
 import { getTerminalContrastRatio, getTerminalTheme } from "../utils/format";
 import { MAX_FONT_SIZE, MIN_FONT_SIZE, normalizeFontSize, normalizeLineHeight, normalizeScrollbackLines } from "../utils/terminalSettings";
-import { findHighlightMatches, type HighlightLevel } from "../utils/highlight";
+import type { HighlightLevel } from "../utils/highlight";
 import { createLinkProvider, type TerminalLinkAppHandlers } from "../utils/terminalLinks";
 import type { SplitPane } from "../types";
 import { splitPaneIds } from "../utils/splitPane";
@@ -19,16 +16,21 @@ import { t } from "../i18n";
 import { analyzeTerminalPaste, terminalPasteTargets, type TerminalPasteRisk } from "../utils/terminalPaste";
 import { hasActiveOverlay } from "../utils/overlayManager";
 import { parseOsc7Directory, type TerminalDirectory } from "../utils/terminalCwd";
-import { splitTerminalInput, terminalCompatibilityKey, terminalKeyData, type TerminalCompatibilityKey } from "../utils/terminalInput";
+import { isNonTerminalEditor, onTerminalInput, terminalCompatibilityKey, terminalKeyData, type TerminalCompatibilityKey } from "../utils/terminalInput";
 import { createWebglBudget, notifyWebglOnce } from "../utils/terminalWebgl";
 import { isImeComposing } from "../utils/ime";
 import { createTerminalResizeScheduler } from "../utils/terminalResize";
 import { TerminalOutputBuffer } from "../utils/terminalOutputBuffer";
 import { unseenTerminalOutput } from "../utils/terminalOutput";
+import { observeShellCommands, revealShellOutput, type ShellCommand } from "../utils/shellIntegration";
 
 // Flush bursts before the next frame. Renderer acknowledgements release the
 // backend credit window only after xterm parses this output.
 const MAX_PENDING_OUTPUT_BYTES = 256 * 1024;
+// The PTY accepts up to 1 MiB of encoded data. Bound the renderer backlog
+// while an earlier write is in flight; the PTY checks the actual byte count.
+const MAX_PENDING_INPUT_CHARS = 1024 * 1024;
+type PendingInput = { data: string; timer?: number; writing: boolean };
 const MAX_COMMAND_BUFFER_CHARS = 8192;
 const MAX_HIGHLIGHT_DECORATIONS = 800;
 
@@ -44,6 +46,7 @@ export type TerminalPasteRequest = {
   risk: TerminalPasteRisk;
   broadcastTargets: number;
   targetIds: string[];
+  prodTargetIds: string[];
   broadcast: boolean;
   isProdTarget?: boolean;
   targetName?: string;
@@ -104,6 +107,7 @@ interface TerminalViewOptions {
   detachedIds?: string[];
   onGridChange?: (cols: number, rows: number) => void;
   onOutputConsumed?: (sessionId: string, offset: number) => void;
+  onShellCommand?: (sessionId: string, command: ShellCommand | null) => void;
   getSessionProdInfo?: (sessionId: string) => { isProd: boolean; name?: string };
 }
 
@@ -111,7 +115,7 @@ export function useTerminal(
   activeTab: string, activeIsTerminal: boolean, settings: TerminalViewSettings | null,
   notify: (text: string, tone?: "info" | "error" | "success") => void,
   { splitPane, broadcastRef, linkHandlersRef, setContextMenu, onSearchResults, onPasteRequest,
-    terminalOverrides, detachedIds = noDetachedTerminals, onGridChange, onOutputConsumed, getSessionProdInfo }: TerminalViewOptions = {},
+    terminalOverrides, detachedIds = noDetachedTerminals, onGridChange, onOutputConsumed, onShellCommand, getSessionProdInfo }: TerminalViewOptions = {},
 ) {
   const mirrors = useRef(new Map<string, (data: string, seq?: number, outputOffset?: number) => void>());
   const lastWrittenSeq = useRef<Record<string, number>>({});
@@ -143,9 +147,9 @@ export function useTerminal(
   const pendingOutputOffsets = useRef<Record<string, number>>({});
   const outputConsumed = useRef(onOutputConsumed);
   outputConsumed.current = onOutputConsumed;
-  const pendingInput = useRef<Record<string, string[]>>({});
-  const pendingInputSizes = useRef<Record<string, number>>({});
-  const pendingInputTimers = useRef<Record<string, number>>({});
+  const shellCommand = useRef(onShellCommand);
+  shellCommand.current = onShellCommand;
+  const pendingInput = useRef<Record<string, PendingInput>>({});
   const pasteTargetOverrides = useRef<Record<string, string[]>>({});
   const lastInputErrorAt = useRef<Record<string, number>>({});
   const lastHostSize = useRef<Record<string, string>>({});
@@ -168,43 +172,68 @@ export function useTerminal(
   const notifyRef = useRef(notify);
   notifyRef.current = notify;
 
-  const flushTerminalInput = useCallback((id: string) => {
-    window.clearTimeout(pendingInputTimers.current[id]);
-    delete pendingInputTimers.current[id];
-    const chunks = pendingInput.current[id];
-    delete pendingInput.current[id];
-    delete pendingInputSizes.current[id];
-    if (!chunks?.length) return;
-    const combined = chunks.join("");
-    // Keep each bridge message comfortably below the backend's bounded 1 MiB
-    // queue. Large pastes remain ordered while ordinary key presses collapse
-    // into one call every few milliseconds.
-    for (const part of splitTerminalInput(combined)) {
-      WriteToTerminal(id, part).catch((err) => {
-        const now = Date.now();
-        if (now - (lastInputErrorAt.current[id] || 0) > 2000) {
-          lastInputErrorAt.current[id] = now;
-          notifyRef.current(String(err), "error");
-        }
-      });
+  // Keep the output and mirror callbacks stable across the first load. A new
+  // writeOutput identity would restart the detached window's channel handshake.
+  const runtime = useRef<typeof import("../utils/terminalRuntime")>();
+  const [runtimeReady, setRuntimeReady] = useState(false);
+  // A new terminal activation can retry a failed first load.
+  const runtimeTarget = (activeIsTerminal && activeTab) || detachedIds[0];
+  useEffect(() => {
+    if (!runtimeTarget || runtime.current) return;
+    let live = true;
+    void import("../utils/terminalRuntime").then(module => {
+      if (!live) return;
+      runtime.current = module;
+      setRuntimeReady(true);
+    }).catch(error => {
+      if (live) notifyRef.current(String(error), "error");
+    });
+    return () => { live = false; };
+  }, [runtimeTarget]);
+
+  const reportInputError = useCallback((id: string, err: unknown) => {
+    const now = Date.now();
+    if (now - (lastInputErrorAt.current[id] || 0) > 2000) {
+      lastInputErrorAt.current[id] = now;
+      notifyRef.current(String(err), "error");
     }
   }, []);
 
+  const flushTerminalInput = useCallback(async (id: string, queue: PendingInput) => {
+    window.clearTimeout(queue.timer);
+    queue.writing = true;
+    try {
+      while (pendingInput.current[id] === queue && queue.data) {
+        const data = queue.data;
+        queue.data = "";
+        // Wails handles transport chunking. Keep a paste in one call so the
+        // backend validates its entire encoding before enqueueing any bytes.
+        await WriteToTerminal(id, data);
+      }
+    } catch (err) {
+      // Discard input queued behind a rejected paste, including a trailing Enter.
+      if (pendingInput.current[id] === queue) reportInputError(id, err);
+    } finally {
+      if (pendingInput.current[id] === queue) delete pendingInput.current[id];
+    }
+  }, [reportInputError]);
+
   const enqueueTerminalInput = useCallback((id: string, data: string) => {
     if (!id || !data) return;
-    const queue = pendingInput.current[id] || [];
-    queue.push(data);
-    pendingInput.current[id] = queue;
-    const size = (pendingInputSizes.current[id] || 0) + data.length;
-    pendingInputSizes.current[id] = size;
-    if (size >= 8 * 1024) {
-      flushTerminalInput(id);
+    const queue = pendingInput.current[id] ??= { data: "", writing: false };
+    if (queue.data.length + data.length > MAX_PENDING_INPUT_CHARS) {
+      queue.data = "";
+      reportInputError(id, "terminal input queue is full (the session may be unresponsive)");
       return;
     }
-    if (!pendingInputTimers.current[id]) {
-      pendingInputTimers.current[id] = window.setTimeout(() => flushTerminalInput(id), 4);
+    queue.data += data;
+    if (queue.writing) return;
+    if (queue.data.length >= 8 * 1024) {
+      void flushTerminalInput(id, queue);
+    } else if (!queue.timer) {
+      queue.timer = window.setTimeout(() => void flushTerminalInput(id, queue), 4);
     }
-  }, [flushTerminalInput]);
+  }, [flushTerminalInput, reportInputError]);
 
   const highlightLevelRef = useRef<HighlightLevel>("off");
   {
@@ -222,6 +251,7 @@ export function useTerminal(
   }, []);
 
   const refreshDisplayHighlights = useCallback((sessionId: string, term: Terminal) => {
+    if (!runtime.current) return;
     const level = highlightLevelRef.current;
     const buffer = term.buffer.active;
     if (level === "off" && !settingsRef.current?.highlightRules?.some((r) => r.enabled)) {
@@ -249,7 +279,7 @@ export function useTerminal(
     for (let row = firstRow; row <= lastRow; row += 1) {
       const content = readBufferCells(term, row);
       if (!content?.text) continue;
-      const matches = findHighlightMatches(content.text, level, settingsRef.current?.highlightRules);
+      const matches = runtime.current.findHighlightMatches(content.text, level, settingsRef.current?.highlightRules);
       for (const match of matches) {
         const covered = content.spans.filter((span) => match.start < span.end && match.end > span.start);
         if (!covered.length) continue;
@@ -282,13 +312,14 @@ export function useTerminal(
 
   // Reset throughput counters every second; auto-disable highlight under sustained load
   useEffect(() => {
+    if (!runtimeReady) return;
     const id = window.setInterval(() => {
       for (const key of Object.keys(throughputRef.current)) {
         throughputRef.current[key] = 0;
       }
     }, 1000);
     return () => window.clearInterval(id);
-  }, []);
+  }, [runtimeReady]);
 
   const notifyWebglProblem = useCallback((key: "webglContextLost" | "webglUnavailable") => {
     notifyWebglOnce(key, () => {
@@ -305,6 +336,7 @@ export function useTerminal(
   }, []);
 
   const attachWebgl = useCallback((id: string, term: Terminal) => {
+    if (!runtime.current) return;
     const existing = webgl.current[id];
     if (existing) {
       webglBudget.current.touch(id);
@@ -312,7 +344,7 @@ export function useTerminal(
     }
     let gl: WebglAddon;
     try {
-      gl = new WebglAddon();
+      gl = new runtime.current.WebglAddon();
     } catch {
       webglBudget.current.forget(id);
       notifyWebglProblem("webglUnavailable");
@@ -420,8 +452,9 @@ export function useTerminal(
     };
   }, []);
 
-  useEffect(() => {
-    if (!settingsRef.current) return;
+  useLayoutEffect(() => {
+    if (!settingsRef.current || !runtimeReady || !runtime.current) return;
+    const { Terminal, FitAddon, SearchAddon, Unicode11Addon } = runtime.current;
     const focusedId = activeTab;
     const attach = (activeTab: string) => {
       if (!settingsRef.current) return;
@@ -474,6 +507,11 @@ export function useTerminal(
           currentDirectories.current[activeTab] = directory;
           return true;
         });
+        if (shellCommand.current) {
+          observeShellCommands(term, command => {
+            if (terminals.current[activeTab] === term) shellCommand.current?.(activeTab, command);
+          });
+        }
         // Report match count/position to the search bar. Fires after every
         // findNext/findPrevious, so the bar can show "3 / 12" live. resultIndex is
         // -1 when there is no match; the addon uses 0-based indices.
@@ -487,24 +525,30 @@ export function useTerminal(
         term.open(host);
         term.onScroll(() => scheduleDisplayHighlights(activeTab, term));
 
-        const pasteIntoTerminal = (text: string) => {
+        const pasteIntoTerminal = (text: string, clipboardEvent?: ClipboardEvent) => {
           if (!text) return;
-          const prodInfo = prodInfoRef.current?.(activeTab);
           const broadcast = broadcastRef?.current;
           const targetIds = terminalPasteTargets(activeTab, broadcast);
-          const anyProd = Boolean(prodInfo?.isProd || targetIds.some((id) => prodInfoRef.current?.(id).isProd));
-          const risk = analyzeTerminalPaste(text, term.buffer.active.type === "alternate", anyProd);
+          const prodTargetIds = targetIds.filter(id => prodInfoRef.current?.(id).isProd);
+          const anyProd = prodTargetIds.length > 0;
+          // A full-screen editor at the source says nothing about the shell
+          // receiving the same input in another broadcast pane.
+          const allAlternate = targetIds.every(id => terminals.current[id]?.buffer.active.type === "alternate");
+          const risk = analyzeTerminalPaste(text, allAlternate, anyProd);
           const requestPaste = pasteRequestRef.current;
           if (risk && requestPaste) {
+            clipboardEvent?.preventDefault();
+            clipboardEvent?.stopPropagation();
             requestPaste({
               sessionId: activeTab,
               text,
               risk,
               broadcastTargets: targetIds.length,
               targetIds,
+              prodTargetIds,
               broadcast: broadcast?.enabled === true && broadcast.targets.includes(activeTab),
               isProdTarget: anyProd,
-              targetName: prodInfo?.name,
+              targetName: prodInfoRef.current?.(activeTab).name,
               commit: () => {
                 pasteTargetOverrides.current[activeTab] = targetIds;
                 try {
@@ -523,7 +567,9 @@ export function useTerminal(
             });
             return;
           }
-          term.paste(text);
+          // The browser event continues to xterm for ordinary pastes. Only a
+          // context-menu paste needs us to insert the text here.
+          if (!clipboardEvent) term.paste(text);
         };
 
         // The physical key context exists only during xterm's synchronous onData
@@ -555,15 +601,7 @@ export function useTerminal(
         term.element?.addEventListener("paste", (event) => {
           const clipboardEvent = event as ClipboardEvent;
           const text = clipboardEvent.clipboardData?.getData("text/plain") || "";
-          const prodInfo = prodInfoRef.current?.(activeTab);
-          const broadcast = broadcastRef?.current;
-          const targetIds = terminalPasteTargets(activeTab, broadcast);
-          const anyProd = Boolean(prodInfo?.isProd || targetIds.some((id) => prodInfoRef.current?.(id).isProd));
-          const risk = analyzeTerminalPaste(text, term.buffer.active.type === "alternate", anyProd);
-          if (!risk || !pasteRequestRef.current) return;
-          clipboardEvent.preventDefault();
-          clipboardEvent.stopPropagation();
-          pasteIntoTerminal(text);
+          pasteIntoTerminal(text, clipboardEvent);
         }, true);
 
         // Clickable URLs and remote file paths, detected in the xterm display
@@ -663,16 +701,19 @@ export function useTerminal(
           }
         });
 
-        // First activation lazily creates xterm. Arrow-key navigation keeps
-        // focus on the strip, just as it does for already-mounted terminals.
-        const navigatingTabs = document.activeElement?.closest(".tabs-regions");
-        if (activeTab === focusedId && !navigatingTabs && !hasActiveOverlay()) term.focus();
+        // While xterm loaded the user might have started typing in the sidebar.
+        const focused = document.activeElement;
+        if (activeTab === focusedId && !focused?.closest(".tabs-regions") && !isNonTerminalEditor(focused) && !hasActiveOverlay()) term.focus();
         terminals.current[activeTab] = term;
         fits.current[activeTab] = fit;
         searches.current[activeTab] = searchAddon;
 
-        term.onData((data) => {
+        onTerminalInput(term, (data, userInput) => {
           if (detached.current.includes(activeTab)) return;
+          if (!userInput) {
+            enqueueTerminalInput(activeTab, data);
+            return;
+          }
           const send = (id: string) => enqueueTerminalInput(id, physicalKey
             ? terminalKeyData(physicalKey, overridesRef.current?.[id] || settingsRef.current?.terminal)
             : data);
@@ -724,7 +765,7 @@ export function useTerminal(
     const cleanups = [...new Set([...visible, ...detachedIds])].map(attach);
     return () => cleanups.forEach((cleanup) => cleanup?.());
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeTab, activeIsTerminal, detachedIds, enqueueTerminalInput, settingsReady, scheduleDisplayHighlights, splitPane, attachWebgl, observeTerminalHost, refitTerminal]);
+  }, [activeTab, activeIsTerminal, detachedIds, enqueueTerminalInput, settingsReady, runtimeReady, scheduleDisplayHighlights, splitPane, attachWebgl, observeTerminalHost, refitTerminal]);
 
   const flushPendingOutput = useCallback((sessionId: string) => {
     window.cancelAnimationFrame(pendingWriteFrames.current[sessionId]);
@@ -812,7 +853,8 @@ export function useTerminal(
   // boundary. Output arriving after the boundary is sent behind the snapshot.
   const mirrorTerminal = useCallback((id: string, start: (state: TerminalSnapshot) => void, append: (data: string, seq?: number, outputOffset?: number) => void) => {
     const term = terminals.current[id];
-    if (!term) return null;
+    if (!term || !runtime.current) return null;
+    const { SerializeAddon } = runtime.current;
     flushPendingOutput(id);
     const boundarySeq = lastWrittenSeq.current[id] || 0;
     const boundaryOffset = receivedOutputOffsets.current[id];
@@ -871,7 +913,7 @@ export function useTerminal(
     resizeScheduler.current?.dispose(id);
     if (pendingWriteFrames.current[id]) window.cancelAnimationFrame(pendingWriteFrames.current[id]);
     window.clearTimeout(pendingWriteTimers.current[id]);
-    window.clearTimeout(pendingInputTimers.current[id]);
+    window.clearTimeout(pendingInput.current[id]?.timer);
     delete terminals.current[id];
     delete fits.current[id];
     delete lastWrittenSeq.current[id];
@@ -886,8 +928,6 @@ export function useTerminal(
     delete pendingOutputOffsets.current[id];
     delete pendingHighlightFrames.current[id];
     delete pendingInput.current[id];
-    delete pendingInputSizes.current[id];
-    delete pendingInputTimers.current[id];
     delete lastInputErrorAt.current[id];
     delete cmdBuffer.current[id];
     delete lastDimensions.current[id];
@@ -973,7 +1013,7 @@ export function useTerminal(
       // Scrollback remains a new-terminal setting to preserve existing history.
       appliedDisplaySettings.current[id] = { appearance, metrics, highlights };
     });
-  }, [settings, terminalOverrides, refitTerminal, clearHighlightDecorations, scheduleDisplayHighlights]);
+  }, [settings, terminalOverrides, runtimeReady, refitTerminal, clearHighlightDecorations, scheduleDisplayHighlights]);
 
   const focusTerminal = useCallback((id: string) => {
     if (!hasActiveOverlay()) terminals.current[id]?.focus();
@@ -981,8 +1021,8 @@ export function useTerminal(
 
   useEffect(() => {
     return () => {
-      Object.values(pendingInputTimers.current).forEach((id) => window.clearTimeout(id));
-      pendingInputTimers.current = {};
+      Object.values(pendingInput.current).forEach(queue => window.clearTimeout(queue.timer));
+      pendingInput.current = {};
     };
   }, []);
 
@@ -1018,7 +1058,8 @@ export function useTerminal(
   }, []);
 
   const stable = useMemo(() => ({
-    terminalHosts, mirrorTerminal, resizeMirror, restoreScreen,
+    terminalHosts, runtimeReady, mirrorTerminal, resizeMirror, restoreScreen,
+    revealOutput: (id: string, markerId: number) => revealShellOutput(terminals.current[id], markerId),
     writeOutput,
     disposeTerminal,
     findNext,
@@ -1030,7 +1071,7 @@ export function useTerminal(
     getCurrentDirectory,
     adjustFontSize,
     resetFontSize,
-  }), [mirrorTerminal, resizeMirror, restoreScreen, writeOutput, disposeTerminal, findNext, findPrev, focusTerminal, refitTerminal, getTerminalLines, getDimensions, getCurrentDirectory, adjustFontSize, resetFontSize]);
+  }), [runtimeReady, mirrorTerminal, resizeMirror, restoreScreen, writeOutput, disposeTerminal, findNext, findPrev, focusTerminal, refitTerminal, getTerminalLines, getDimensions, getCurrentDirectory, adjustFontSize, resetFontSize]);
 
   return stable;
 }

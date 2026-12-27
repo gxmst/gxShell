@@ -28,13 +28,13 @@ func (a *App) StartAiInspectionBatch(sessionIDs []string, concurrency int) (work
 		return workflow.InspectionBatch{}, err
 	}
 	targets := []workflow.BatchTarget{}
-	generations := map[string]uint64{}
+	selected := make([]inspectionTarget, 0, len(sessionIDs))
 	seen := map[string]bool{}
 	items := []cliApprovalItem{}
 	for _, id := range sessionIDs {
-		info, err := a.ssh.Get(id)
-		if err != nil || info.State != types.SessionConnected {
-			return workflow.InspectionBatch{}, fmt.Errorf("%s", i18n.Text(l, "所选 SSH 连接已失效，请重新选择。", "A selected SSH connection is unavailable; select again."))
+		info, err := a.inspectionTarget(id)
+		if err != nil {
+			return workflow.InspectionBatch{}, err
 		}
 		key := info.ProfileID
 		if key == "" {
@@ -44,18 +44,22 @@ func (a *App) StartAiInspectionBatch(sessionIDs []string, concurrency int) (work
 			return workflow.InspectionBatch{}, fmt.Errorf("duplicate inspection host")
 		}
 		seen[key] = true
-		targets = append(targets, workflow.BatchTarget{SessionID: id, ProfileID: info.ProfileID, Target: info.Name, Generation: info.Generation})
-		generations[id] = info.Generation
-		items = append(items, cliApprovalItem{ID: id, Kind: "inspection", Text: info.Name, RiskTier: "T0"})
+		targets = append(targets, info.workflowTarget())
+		selected = append(selected, info)
+		items = append(items, cliApprovalItem{ID: id, Kind: "inspection", Text: info.label(), RiskTier: "T0"})
 	}
 	message := fmt.Sprintf(i18n.Text(l, "同时巡检 %d 台主机，最多 %d 台并行。每台独立采集、补查并生成报告。系统、资源、服务、端口、容器证据及主机背景会发送给 %s / %s（%s），并保存至本机。\n\n每台最多三轮预定义只读补查。允许全部主机后开始；取消任一项则整批不开始。", "Inspect %d hosts with concurrency %d. Each host collects, queries and reports independently. System, resource, service, port, container evidence and host background are sent to %s / %s (%s) and saved locally.\n\nAt most three predefined read-only query rounds per host. All hosts must be approved; unchecking any cancels the batch."), len(targets), concurrency, cfg.Provider, cfg.Model, strings.TrimRight(cfg.Endpoint, "/"))
+	for _, item := range items {
+		message += "\n- " + item.Text
+	}
 	if !a.confirmInspection(i18n.Text(l, "确认批量巡检", "Confirm batch inspection"), message, cliApprovalPanelRequest{Source: "ai", Server: "gxShell", Summary: message, Items: items}) {
 		return workflow.InspectionBatch{}, fmt.Errorf("%s", i18n.Text(l, "已取消批量巡检。", "Batch inspection cancelled."))
 	}
-	for _, target := range targets {
-		current, err := a.ssh.Get(target.SessionID)
-		if err != nil || current.State != types.SessionConnected || current.ProfileID != target.ProfileID || current.Generation != generations[target.SessionID] {
-			return workflow.InspectionBatch{}, fmt.Errorf("%s", i18n.Text(l, "SSH 连接已变化，请重新开始。", "SSH target changed; start again."))
+	a.profilesMu.Lock()
+	defer a.profilesMu.Unlock()
+	for _, target := range selected {
+		if err := a.recheckInspectionTarget(target); err != nil {
+			return workflow.InspectionBatch{}, err
 		}
 	}
 	return a.inspections.StartBatch(a.ctx.Get(), targets, l, cfg, concurrency)

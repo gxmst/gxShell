@@ -32,7 +32,7 @@ describe("named workspaces", () => {
   });
   it("restores saved server titles and pinning across new session IDs", () => {
     const workspace = captureWorkspace("Daily", [{ ...ssh, title: "Primary DB", customTitle: true, pinned: true }], [profile], ssh.id, null);
-    const current = { ...ssh, id: "reconnected" };
+    const current = { ...ssh, id: "reconnected", workbenchId: ssh.id };
     const result = applyWorkspace(workspace, [current], new Map([[profile.id, current.id]]), []);
     expect(result.tabs[0]).toMatchObject({ id: current.id, title: "Primary DB", customTitle: true, pinned: true });
     expect(current.title).toBe("Server");
@@ -54,7 +54,8 @@ describe("named workspaces", () => {
   it("remaps reconnect IDs and reduces four panes when one is closed", () => {
     const tabs = [ssh, ...["b", "c", "d"].map((id) => ({ ...ssh, id, runtimeId: `profile:${id}`, profileId: id }))];
     const split = { left: "ssh", right: "b", bottom: ["c", "d"] as [string, string], direction: "grid" as const, ratio: 0.4 };
-    expect(reconcileSplit(split, tabs, [{ ...ssh, id: "new" }, ...tabs.slice(1)], [])?.left).toBe("new");
+    expect(reconcileSplit(split, tabs, [{ ...ssh, id: "new", workbenchId: ssh.id }, ...tabs.slice(1)], [])?.left).toBe("new");
+    expect(reconcileSplit(split, tabs, [{ ...ssh, id: "new-session" }, ...tabs.slice(1)], [])).not.toContain("new-session");
     expect(reconcileSplit(split, tabs, tabs.slice(1), [])).toMatchObject({ left: "b", right: "c", bottom: undefined, direction: "horizontal" });
     expect(reconcileSplit(split, tabs, tabs, ["ssh", "b", "c"])).toBeNull();
   });

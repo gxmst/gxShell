@@ -49,10 +49,7 @@ func diskValues(e Evidence) map[string]diskValue {
 func evidenceFor(run Run, check string) Evidence {
 	for i := len(run.Evidence) - 1; i >= 0; i-- {
 		e := run.Evidence[i]
-		if e.Query.Check == check {
-			if check == "service" && e.Query.View != "status" {
-				continue
-			}
+		if run.matchesCheck(check, e.Query) && (check != "service" || e.Query.View == "status") {
 			return e
 		}
 	}
@@ -103,12 +100,25 @@ func listValues(e Evidence, services bool) ([]string, bool) {
 	return out, true
 }
 
-func CompareReports(current, baseline Run) (*Comparison, error) {
-	sameServer := current.ProfileID != "" && current.ProfileID == baseline.ProfileID
-	if current.ProfileID == "" {
-		sameServer = current.SessionID != "" && current.SessionID == baseline.SessionID
+func sameReportTarget(current, baseline Run) bool {
+	if current.ProfileID != baseline.ProfileID {
+		return false
 	}
-	if !sameServer || current.Workflow != baseline.Workflow || current.Service != baseline.Service || current.Port != baseline.Port || !current.CreatedAt.After(baseline.CreatedAt) || !Terminal(current.State) || !Terminal(baseline.State) {
+	if current.SSHEndpointID != "" && baseline.SSHEndpointID != "" {
+		if current.SSHEndpointID != baseline.SSHEndpointID {
+			return false
+		}
+		if current.ProfileID != "" {
+			return true
+		}
+	}
+	// Temporary connections and older reports without a route are only
+	// comparable within the same SSH session. A saved profile can be edited.
+	return current.SessionID != "" && current.SessionID == baseline.SessionID
+}
+
+func CompareReports(current, baseline Run) (*Comparison, error) {
+	if !sameReportTarget(current, baseline) || current.Workflow != baseline.Workflow || current.Service != baseline.Service || current.Port != baseline.Port || !current.CreatedAt.After(baseline.CreatedAt) || !Terminal(current.State) || !Terminal(baseline.State) {
 		return nil, fmt.Errorf("select an earlier report for the same server and workflow")
 	}
 	c := &Comparison{BaselineID: baseline.ID, BaselineAt: baseline.CreatedAt, ComparedAt: time.Now(), Changes: []Change{}}

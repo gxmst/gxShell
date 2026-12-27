@@ -5,6 +5,7 @@ import (
 	"strings"
 	"time"
 
+	"gxShell/backend/logger"
 	sshmanager "gxShell/backend/ssh"
 	"gxShell/backend/types"
 
@@ -17,7 +18,13 @@ const (
 	terminalAutomationEnvelopeTTL   = 6 * time.Hour
 )
 
+type terminalAutomationBatch struct {
+	BatchID   string `json:"batchId,omitempty"`
+	BatchSize int    `json:"batchSize,omitempty"`
+}
+
 type terminalAutomationEnvelope struct {
+	terminalAutomationBatch
 	SessionID  string
 	RuntimeID  string
 	Generation uint64
@@ -29,6 +36,7 @@ type terminalAutomationEnvelope struct {
 // exec channel into the visible terminal display. It is deliberately a UI
 // event: it never writes the command back into the interactive remote shell.
 type terminalAutomationEvent struct {
+	terminalAutomationBatch
 	SessionID  string `json:"sessionId"`
 	RuntimeID  string `json:"runtimeId,omitempty"`
 	Generation uint64 `json:"generation,omitempty"`
@@ -138,76 +146,77 @@ func (a *App) takeTerminalAutomationEnvelope(activityID string) (terminalAutomat
 }
 
 func (a *App) beginTerminalAutomation(sessionID, source, tool, command string) string {
-	return a.beginTerminalAutomationDetails(sessionID, source, tool, command, "", "", "")
+	return a.beginTerminalAutomationDetails(terminalAutomationEvent{
+		SessionID: sessionID, Source: source, Tool: tool, Command: command,
+	})
 }
 
 func (a *App) beginTerminalAutomationWithRisk(sessionID, source, tool, command string, assessment riskAssessment, approval string) string {
-	return a.beginTerminalAutomationDetails(sessionID, source, tool, command, assessment.Tier.String(), assessment.Tier.Label(), approval)
+	return a.beginTerminalAutomationDetails(terminalAutomationEvent{
+		SessionID: sessionID, Source: source, Tool: tool, Command: logger.RedactKnownSecrets(command, nil),
+		RiskTier: assessment.Tier.String(), RiskLabel: assessment.Tier.Label(), Approval: approval,
+	})
 }
 
-func (a *App) beginTerminalAutomationDetails(sessionID, source, tool, command, riskTier, riskLabel, approval string) string {
-	activityID := types.NewID(source)
-	runtimeID, generation, _ := a.resolveTerminalAutomationRuntime(sessionID)
-	a.rememberTerminalAutomationEnvelope(activityID, terminalAutomationEnvelope{
-		SessionID: sessionID, RuntimeID: runtimeID, Generation: generation, Command: command,
+func (a *App) beginTerminalAutomationDetails(event terminalAutomationEvent) string {
+	event.ActivityID = types.NewID(event.Source)
+	event.Phase = "started"
+	event.RuntimeID, event.Generation, _ = a.resolveTerminalAutomationRuntime(event.SessionID)
+	event.runtimePinned = true
+	a.rememberTerminalAutomationEnvelope(event.ActivityID, terminalAutomationEnvelope{
+		terminalAutomationBatch: event.terminalAutomationBatch,
+		SessionID:               event.SessionID, RuntimeID: event.RuntimeID, Generation: event.Generation, Command: event.Command,
 	})
-	a.emitTerminalAutomation(terminalAutomationEvent{
-		SessionID:     sessionID,
-		RuntimeID:     runtimeID,
-		Generation:    generation,
-		ActivityID:    activityID,
-		Source:        source,
-		Phase:         "started",
-		Tool:          tool,
-		Command:       command,
-		RiskTier:      riskTier,
-		RiskLabel:     riskLabel,
-		Approval:      approval,
-		runtimePinned: true,
-	})
-	return activityID
+	a.emitTerminalAutomation(event)
+	return event.ActivityID
 }
 
 func (a *App) finishTerminalAutomation(sessionID, activityID, source, tool, output, errorText string, result sshmanager.CommandExecutionResult) {
-	output, echoTruncated := limitTerminalAutomationOutput(output)
-	phase, outcome := "completed", "success"
-	switch {
-	case errorText != "" || result.ExitCode != 0 || result.TimedOut:
-		phase, outcome = "failed", "failed"
-	case !result.RemoteExitObserved:
-		phase, outcome = "unverified", "verification_failed"
-	}
-	runtimeID := ""
-	var generation uint64
-	auditTarget := tool
-	pinned := false
-	if envelope, ok := a.takeTerminalAutomationEnvelope(activityID); ok {
+	a.finishTerminalAutomationDetails(terminalAutomationEvent{
+		SessionID: sessionID, ActivityID: activityID, Source: source, Tool: tool, Output: output, Error: errorText,
+	}, result)
+}
+
+func (a *App) finishTerminalAutomationDetails(event terminalAutomationEvent, result sshmanager.CommandExecutionResult) {
+	var echoTruncated bool
+	event.Output, echoTruncated = limitTerminalAutomationOutput(event.Output)
+	event.DurationMs = result.Duration.Milliseconds()
+	event.Truncated = result.Truncated || echoTruncated
+	envelope, pinned := a.takeTerminalAutomationEnvelope(event.ActivityID)
+	if pinned {
+		event.runtimePinned = true
+		event.terminalAutomationBatch = envelope.terminalAutomationBatch
+		event.RuntimeID = envelope.RuntimeID
+		event.Generation = envelope.Generation
+		event.Command = envelope.Command
 		if envelope.SessionID != "" {
-			sessionID = envelope.SessionID
+			event.SessionID = envelope.SessionID
 		}
-		if strings.TrimSpace(envelope.Command) != "" {
-			auditTarget = envelope.Command
-		}
-		runtimeID = envelope.RuntimeID
-		generation = envelope.Generation
-		pinned = true
 	}
-	a.recordAuditEntry(source, tool, auditTarget, sessionID, outcome, "", result.Duration.Milliseconds(), errorText, "")
-	a.emitTerminalAutomation(terminalAutomationEvent{
-		SessionID:     sessionID,
-		RuntimeID:     runtimeID,
-		Generation:    generation,
-		ActivityID:    activityID,
-		Source:        source,
-		Phase:         phase,
-		Tool:          tool,
-		Output:        output,
-		Error:         errorText,
-		ExitCode:      result.ExitCode,
-		DurationMs:    result.Duration.Milliseconds(),
-		Truncated:     result.Truncated || echoTruncated,
-		runtimePinned: pinned,
-	})
+	// A cancelled command never reached the server. As with a declined tool,
+	// the UI needs its outcome but there is no remote execution to audit.
+	if event.Phase == "cancelled" {
+		a.emitTerminalAutomation(event)
+		return
+	}
+	outcome := "success"
+	switch {
+	case event.Phase == "unverified":
+		outcome = "verification_failed"
+	case event.Error != "" || result.ExitCode != 0 || result.TimedOut:
+		event.Phase, outcome = "failed", "failed"
+		event.ExitCode = result.ExitCode
+	case !result.RemoteExitObserved:
+		event.Phase, outcome = "unverified", "verification_failed"
+	default:
+		event.Phase = "completed"
+	}
+	auditTarget := event.Command
+	if strings.TrimSpace(auditTarget) == "" {
+		auditTarget = event.Tool
+	}
+	a.recordAuditEntry(event.Source, event.Tool, auditTarget, event.SessionID, outcome, "", event.DurationMs, event.Error, "")
+	a.emitTerminalAutomation(event)
 }
 
 func limitTerminalAutomationOutput(output string) (string, bool) {

@@ -17,12 +17,7 @@ import (
 const MaxBatchTargets = 12
 const MaxBatchConcurrency = 3
 
-type BatchTarget struct {
-	SessionID  string `json:"sessionId"`
-	ProfileID  string `json:"profileId"`
-	Target     string `json:"target"`
-	Generation uint64 `json:"generation,omitempty"`
-}
+type BatchTarget = InspectionTarget
 
 type InspectionBatch struct {
 	ID               string    `json:"id"`
@@ -73,9 +68,8 @@ func (m *Manager) StartBatch(parent context.Context, targets []BatchTarget, lang
 		if err != nil {
 			return InspectionBatch{}, err
 		}
-		run := &Run{ID: runID, Workflow: "host_inspection", SessionID: target.SessionID, ProfileID: target.ProfileID, Target: target.Target, State: "queued", Step: "system", CreatedAt: time.Now(), Language: NormalizeLanguage(language), Provider: string(cfg.Provider), Model: cfg.Model, Evidence: []Evidence{}, ReportSchemaVersion: 2, BatchID: id, BatchConcurrency: concurrency}
-		stampRun(run, cfg)
-		run.SessionGeneration = target.Generation
+		run := target.newRun(runID, "host_inspection", language, cfg)
+		run.BatchID, run.BatchConcurrency = id, concurrency
 		runs = append(runs, run)
 	}
 	if err := parent.Err(); err != nil {

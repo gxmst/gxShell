@@ -125,6 +125,27 @@ class MainActivity : AppCompatActivity() {
     }
 
     inner class AndroidBridge {
+        // Each core launch gets a different loopback port and WebView origin.
+        // Only the three display choices belong to this native store.
+        private val display = getSharedPreferences("mobile-display", Context.MODE_PRIVATE)
+
+        @JavascriptInterface
+        fun getDisplayPreference(key: String): String? = when (key) {
+            "theme", "lang", "fontSize" -> display.getString(key, null)
+            else -> null
+        }
+
+        @JavascriptInterface
+        fun setDisplayPreference(key: String, value: String) {
+            val valid = when (key) {
+                "theme" -> value == "light" || value == "dark"
+                "lang" -> value == "en" || value == "zh-CN"
+                "fontSize" -> value.length == 2 && (value.toIntOrNull() ?: 0) in 10..20
+                else -> false
+            }
+            if (valid) display.edit().putString(key, value).apply()
+        }
+
         @JavascriptInterface
         fun saveExportFile(requestId: String, filename: String, content: String) {
             runOnUiThread {

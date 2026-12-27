@@ -1,5 +1,6 @@
-import { describe, expect, it } from "vitest";
-import { splitTerminalInput, terminalCompatibilityKey } from "./terminalInput";
+import { Terminal } from "@xterm/xterm";
+import { describe, expect, it, vi } from "vitest";
+import { onTerminalInput, terminalCompatibilityKey } from "./terminalInput";
 
 describe("physical terminal keys", () => {
   it("leaves composition, modifiers and non-keyboard input alone", () => {
@@ -11,14 +12,18 @@ describe("physical terminal keys", () => {
   });
 });
 
-describe("terminal bridge input chunks", () => {
-  it("keeps supplementary characters valid in every independently encoded message", () => {
-    const input = "x".repeat(65535) + "😀" + "中".repeat(65533) + "𠀀" + "\r";
-    const chunks = [...splitTerminalInput(input)];
-    expect(chunks.length).toBeGreaterThan(1);
-    const encoder = new TextEncoder();
-    const decoder = new TextDecoder("utf-8", { fatal: true });
-    expect(chunks.map((part) => decoder.decode(encoder.encode(part))).join("")).toBe(input);
-    expect(chunks.every((part) => part.length <= 65536)).toBe(true);
+describe("terminal input source", () => {
+  it("distinguishes user input from xterm's own cursor report even when the bytes match", async () => {
+    const term = new Terminal();
+    const handle = vi.fn();
+    try {
+      onTerminalInput(term, handle);
+      term.input("\x1b[1;1R");
+      await new Promise<void>(resolve => term.write("\x1b[6n", resolve));
+      term.input("\x7f", true);
+      expect(handle.mock.calls).toEqual([["\x1b[1;1R", true], ["\x1b[1;1R", false], ["\x7f", true]]);
+    } finally {
+      term.dispose();
+    }
   });
 });

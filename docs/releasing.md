@@ -18,7 +18,7 @@ and its automation safety contract discoverable together. The release body is
 extracted from the matching section in the root `CHANGELOG.md`; there is no
 separate release-notes source.
 
-Future packages also include `skills/gxshell/`, the installation guide at
+Windows packages also include `skills/gxshell/`, the installation guide at
 `skills/README.md`, and `scripts/install-skill.ps1`. Run `scripts/sync-skill.ps1`
 after editing the CLI/agent documentation; packaging and Windows CI use `-Check`
 to reject stale bundled references. Already published packages are unchanged.
@@ -64,7 +64,9 @@ copy, pass `-MakensisPath <path-to-makensis.exe>`. Wails supplies the WebView2
 bootstrapper. The script checks the installer version and copies the verified
 `build/bin/gxShell-<arch>-installer.exe` into the same archive.
 
-Windows x64 is the supported downloadable target. Ordinary pushes and pull
-requests run Windows verification only. For optional Linux and macOS checks,
+Windows x64 is the supported downloadable target. Branch pushes and pull
+requests run Windows verification, including mobile web and Go tests. Changes to
+the mobile app or shared backup package also trigger a separate Android debug APK
+build on push. For optional Linux and macOS checks,
 manually run `verify` with `cross_platform` enabled; those desktop builds remain
 compile-only CI artifacts until they receive runtime testing.

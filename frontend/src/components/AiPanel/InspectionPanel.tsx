@@ -3,8 +3,8 @@ import { Check, Copy, Download, Play, RefreshCw, Square, X } from "lucide-react"
 import { StartAiInspection, StartAiServiceDiagnosis, StartAiDiskDiagnosis, GetAiInspection, ExportAiInspection, ListAiInspections, CancelAiInspection } from "../../../wailsjs/go/app/App";
 import { EventsOn } from "../../../wailsjs/runtime/runtime";
 import type { InspectionRun } from "../../../wailsjs/go/workflow";
-import type { Tab, Toast } from "../../types";
-import { isRemoteSession } from "../../utils/sessionIdentity";
+import type { RunbookLaunch, Tab, Toast } from "../../types";
+import { isRemoteSession, tabLabel } from "../../utils/sessionIdentity";
 import { writeClipboardText } from "../../utils/clipboard";
 import { t } from "../../i18n";
 import { InspectionReport, InspectionEvidence } from "./InspectionReport";
@@ -24,7 +24,8 @@ const stateLabels = {
   interrupted: "inspectionInterrupted", partial: "inspectionPartial", failed: "inspectionPartial",
 } as const;
 
-export function InspectionPanel({ locale, tabs, activeTabId, onNotify }: {
+export function InspectionPanel({ locale, tabs, activeTabId, onNotify, onOpenRunbooks }: {
+  onOpenRunbooks?: (launch: RunbookLaunch) => void;
   locale: string; tabs: Tab[]; activeTabId: string;
   onNotify: (text: string, tone?: Toast["tone"]) => void;
 }) {
@@ -137,7 +138,8 @@ export function InspectionPanel({ locale, tabs, activeTabId, onNotify }: {
   const collectionStatus = () => (
 <div className="ai-inspection-checks">
         {checks.map((check) => {
-          const evidence = run?.evidence.find((item) => item.query.check === check);
+          const evidence = run?.evidence.findLast(({ query }) => query.check === check &&
+            (check !== "service" || (query.service === run.service && query.view === "status")));
           const active = running && (run?.step === check || run?.step.startsWith(check + ":"));
           return <div key={check} className="ai-inspection-check">
             {evidence?.status === "collected" ? <Check size={12} /> : active ? <RefreshCw size={12} className="animate-spin" /> : <span>·</span>}
@@ -170,13 +172,13 @@ export function InspectionPanel({ locale, tabs, activeTabId, onNotify }: {
       <div className="ai-inspection-controls">
         <select className="input compact-input" aria-label={t(locale, "inspectionTarget")} value={selectedTarget?.id || ""} onChange={(event) => setTargetId(event.target.value)} disabled={starting}>
           {!selectedTarget && <option value="">{t(locale, "aiNoConnectedTarget")}</option>}
-          {targets.map((tab) => <option key={tab.id} value={tab.id}>{tab.title}</option>)}
+          {targets.map((tab) => <option key={tab.id} value={tab.id}>{tabLabel(tab)}</option>)}
         </select>
         <button className="ai-tool-approve-btn" onClick={start} disabled={!selectedTarget || starting || busyTarget || (workflow === "service_diagnosis" && !validDiagnosis)}>
           <Play size={11} /> {starting ? t(locale, "inspectionStarting") : t(locale, "inspectionStart")}
         </button>
       </div>
-      {selectedTarget?.profileId && <details className="inspection-host-background" onToggle={(e) => setDossierOpen(e.currentTarget.open)}><summary>{t(locale, "inspectionHostDossier")} · {selectedTarget.title}</summary>
+      {selectedTarget?.profileId && <details className="inspection-host-background" onToggle={(e) => setDossierOpen(e.currentTarget.open)}><summary>{t(locale, "inspectionHostDossier")} · {tabLabel(selectedTarget)}</summary>
         {dossierOpen && <HostDossierEditor profileId={selectedTarget.profileId} locale={locale} onError={(message) => onNotify(message, "error")} />}
       </details>}
     </div>
@@ -190,6 +192,10 @@ export function InspectionPanel({ locale, tabs, activeTabId, onNotify }: {
           <button className="mini-btn" title={t(locale, "copyContent")} onClick={() => writeClipboardText(run.report).then(() => onNotify(t(locale, "copiedToClipboard"), "success")).catch(() => onNotify(t(locale, "copyFailed"), "error"))}><Copy size={12} /></button>}
       </div>
       <div className="ai-inspection-meta">{run.model} · {t(locale, "inspectionRounds")}: {run.rounds}/3 · {t(locale, "aiTokenUsage")}: {run.promptTokens + run.completionTokens}</div>
+      {!running && onOpenRunbooks && <button className="btn-secondary" onClick={() => onOpenRunbooks({
+        sessionId: run.sessionId, inspectionId: run.id,
+        query: run.service || (run.workflow === "disk_diagnosis" ? "disk" : ""),
+      })}>{t(locale, "runbookTitle")}</button>}
       {run.report && <><InspectionReport run={run} locale={locale} compact onOpen={() => setReportOpen(true)} />{reportActions()}</>}
       {running && run.stepReason && <div className="inspection-progress-reason"><RefreshCw size={12} className="animate-spin" /><span>{run.stepReason}</span></div>}
       {running ? collectionStatus() : <details className="inspection-collection-details"><summary>{t(locale, "inspectionCollectionStatus")}</summary>{collectionStatus()}</details>}

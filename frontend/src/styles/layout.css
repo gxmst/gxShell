@@ -198,6 +198,13 @@
   background: color-mix(in srgb, var(--panel-raised) 58%, transparent);
 }
 
+.command-panel { container: commands / inline-size; }
+
+@container commands (max-width: 282px) {
+  .panel-page-actions button + button { width: 28px; padding: 0; }
+  .panel-page-actions button + button span { display: none; }
+}
+
 .command-row {
   display: flex;
   min-width: 0;

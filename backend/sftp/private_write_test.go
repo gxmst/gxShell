@@ -140,6 +140,90 @@ func (c privateFileCommands) PosixRename(r *sftp.Request) error {
 	return c.FileCmder.(sftp.PosixRenameFileCmder).PosixRename(r)
 }
 
+type uploadCommitCommands struct {
+	sftp.PosixRenameFileCmder
+	denyRename  bool
+	removeError error
+	timeError   error
+}
+
+func (c uploadCommitCommands) Filecmd(r *sftp.Request) error {
+	switch r.Method {
+	case "Setstat":
+		if r.AttrFlags().Acmodtime && c.timeError != nil {
+			return c.timeError
+		}
+	case "Rename":
+		if c.denyRename {
+			return sftp.ErrSSHFxPermissionDenied
+		}
+	case "Remove":
+		if c.removeError != nil {
+			return c.removeError
+		}
+	}
+	return c.PosixRenameFileCmder.Filecmd(r)
+}
+
+func (c uploadCommitCommands) PosixRename(r *sftp.Request) error {
+	if c.denyRename {
+		return sftp.ErrSSHFxPermissionDenied
+	}
+	return c.PosixRenameFileCmder.PosixRename(r)
+}
+
+func TestUploadCommitCleanup(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		overwrite bool
+		commands  uploadCommitCommands
+		wantErr   error
+	}{
+		{"already exists", false, uploadCommitCommands{}, ErrOverwriteRequired},
+		{"cleanup denied", false, uploadCommitCommands{removeError: sftp.ErrSSHFxPermissionDenied}, ErrOverwriteRequired},
+		{"cleanup disconnected", false, uploadCommitCommands{removeError: sftp.ErrSSHFxConnectionLost}, ErrOverwriteRequired},
+		{"rename denied", true, uploadCommitCommands{denyRename: true}, os.ErrPermission},
+		{"timestamp denied", true, uploadCommitCommands{timeError: sftp.ErrSSHFxPermissionDenied}, os.ErrPermission},
+		{"timestamp unsupported", true, uploadCommitCommands{timeError: sftp.ErrSSHFxOpUnsupported}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			handlers := sftp.InMemHandler()
+			tc.commands.PosixRenameFileCmder = handlers.FileCmd.(sftp.PosixRenameFileCmder)
+			handlers.FileCmd = tc.commands
+			m, client := newTransferTestManager(t, handlers)
+			putTransferTestFile(t, client, "/target", []byte("original"))
+			local := filepath.Join(t.TempDir(), "source")
+			if err := os.WriteFile(local, []byte("replacement"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			err := m.UploadFileWithPolicy("test", local, "/target", tc.overwrite)
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("upload = %v, want %v", err, tc.wantErr)
+			}
+			if tc.commands.removeError == sftp.ErrSSHFxConnectionLost {
+				if !isSFTPConnectionLoss(err) || m.cache["test"] != nil {
+					t.Fatalf("failed to discard client lost during cleanup: %v", err)
+				}
+				return
+			}
+			want := "original"
+			if tc.wantErr == nil {
+				want = "replacement"
+			}
+			if got := string(readTransferTestFile(t, client, "/target")); got != want {
+				t.Fatalf("target = %q, want %q", got, want)
+			}
+			if tc.commands.removeError != nil {
+				if !errors.Is(err, os.ErrPermission) {
+					t.Fatalf("missing cleanup error: %v", err)
+				}
+			} else if entries, err := client.ReadDir("/"); err != nil || len(entries) != 1 {
+				t.Fatalf("expected only the target, got %v, %v", entries, err)
+			}
+		})
+	}
+}
+
 type privateFileWrites struct {
 	sftp.FileWriter
 	trace *privateWriteTrace
@@ -208,6 +292,11 @@ func TestRemoteWritesProtectTemporaryContents(t *testing.T) {
 				}
 				if got := string(readTransferTestFile(t, c, "/target.conf")); got != want {
 					t.Fatalf("target=%q, want %q", got, want)
+				}
+				if operation == "copy" {
+					if entries, err := c.ReadDir("/"); err != nil || len(entries) != 2 {
+						t.Fatalf("copy left temporary files: %v, %v", entries, err)
+					}
 				}
 				trace.mu.Lock()
 				defer trace.mu.Unlock()

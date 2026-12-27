@@ -56,6 +56,10 @@ mean that the operation is read-only, harmless, or fully reviewed.
 
 ## Interpret fields instead of guessing
 
+If gxShell reports that the SSH target changed, verify the alias and jump host
+with the user. Check the original operation's outcome before any retry. For
+`--follow` requests, keep the original `requestId` and `jobId` if polling fails.
+
 Exec calls automatically carry a request ID. JSON responses expose `requestId`,
 `requestProtected` and `replayed`. When retrying the **same request**, pass its
 ID with `--request-id <id>`; the authenticated API accepts the corresponding

@@ -5,7 +5,7 @@ import { EventsOn } from "../../wailsjs/runtime/runtime";
 import type { SplitPane } from "../types";
 import type { useSessions } from "./useSessions";
 import { needsSecret } from "../utils/format";
-import { sameTerminal, terminalKey } from "../utils/sessionIdentity";
+import { matchesEndpoint, sameTerminal, terminalKey } from "../utils/sessionIdentity";
 import { applyWorkspace, captureWorkspace, parseWorkspaces, WORKSPACES_KEY, workspacePathKey, type NamedWorkspace } from "../utils/workspaces";
 import { applyBackupWorkspaces } from "../utils/backupWorkspaces";
 import { t, type LangKey } from "../i18n";
@@ -131,9 +131,11 @@ export function useNamedWorkspaces(options: { sessions: ReturnType<typeof useSes
         if (token !== operation.current) break;
         const profile = current.current.profiles.find((p) => p.id === item.target);
         if (!profile) { issues.push(`${item.title}: ${tr("workspacesProfileMissing")}`); continue; }
+        if (item.endpointId && item.endpointId !== profile.endpointId) { issues.push(`${item.title}: ${tr("sessionTargetChanged")}`); continue; }
         setProgress(profile.name || profile.host);
         try {
           const existing = current.current.sessions.tabs.find((t) => t.type !== "markdown" && sameTerminal(t, profile.id, item.instanceId) && ["connected", "connecting", "restoring", "reconnecting"].includes(t.state));
+          if (existing && !matchesEndpoint(existing, profile)) throw new Error(tr("sessionTargetChanged"));
           let id: string | null;
           if (existing) id = existing.id;
           else if (needsSecret(profile)) {

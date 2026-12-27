@@ -64,7 +64,7 @@ func newCliResourceID(prefix string) string {
 	return prefix + "-" + hex.EncodeToString(raw[:])
 }
 
-func (a *App) startCliJob(alias, profileID, sessionID, command string, stdin *string, timeout time.Duration, reusedConnection bool, assessment riskAssessment, approval, approvalStrength string) *cliJob {
+func (a *App) startCliJob(alias, profileID, endpointID, sessionID, command string, stdin *string, timeout time.Duration, reusedConnection bool, assessment riskAssessment, approval, approvalStrength string) *cliJob {
 	ctx, cancel := context.WithCancel(context.Background())
 	job := &cliJob{
 		ID: newCliResourceID("job"), Alias: alias, ProfileID: profileID, SessionID: sessionID,
@@ -106,7 +106,7 @@ func (a *App) startCliJob(alias, profileID, sessionID, command string, stdin *st
 			job.ReconnectAttempted = true
 			job.mu.Unlock()
 			var reconnectErr error
-			currentSessionID, _, reconnectErr = a.cliSessionForProfile(profileID)
+			currentSessionID, _, reconnectErr = a.cliSessionForProfile(ctx, profileID, endpointID)
 			if reconnectErr == nil {
 				a.announceCliSessionReplacement(oldSessionID, currentSessionID)
 				job.mu.Lock()

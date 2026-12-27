@@ -1,10 +1,26 @@
 import { describe, expect, it } from "vitest";
 import type { Tab } from "../../types";
-import { closeTabTargets, orderTabs, selectStripTabs, TerminalLabels } from "./tabLayout";
+import { closeTabTargets, filterTabsByHost, orderTabs, selectStripTabs, tabHostKey, TerminalLabels } from "./tabLayout";
 
 const tab = (id: string, extra: Partial<Tab> = {}): Tab => ({ id, profileId: "db", title: "Database", state: "connected", runtimeId: `db:${id}`, ...extra });
 
 describe("tab presentation", () => {
+  it("scopes child shells and remote documents to the connection's actual endpoint", () => {
+    const host = tab("a", { endpointId: "current" });
+    const child = tab("exec-child", { endpointId: "current" });
+    const remote = tab("config", { endpointId: "current", type: "markdown", markdownSource: "remote" });
+    const local = tab("notes", { endpointId: "current", type: "markdown", markdownSource: "local" });
+    const other = tab("old", { endpointId: "previous" });
+    const legacy = tab("legacy");
+    const all = [host, local, other, remote, child, legacy];
+    expect(filterTabsByHost(all, "")).toBe(all);
+    expect(filterTabsByHost(all, tabHostKey(host))).toEqual([host, remote, child]);
+    expect(filterTabsByHost(all, tabHostKey(other))).toEqual([other]);
+    expect(filterTabsByHost(all, "db")).toEqual([legacy]);
+    expect(tabHostKey(local)).toBe("");
+    expect(tabHostKey(tab("shell", { local: true }))).toBe("");
+  });
+
   it("keeps numbers across pin/reorder/reconnect and removal without replacing custom names", () => {
     const registry = new TerminalLabels();
     const first = tab("a");
@@ -12,8 +28,10 @@ describe("tab presentation", () => {
     expect(registry.labels([first]).get("a")).toBe("Database");
     expect([...registry.labels([first, second]).values()]).toEqual(["Database · 1", "Database · 2"]);
     expect(registry.labels([{ ...second, pinned: true }, first]).get("b")).toBe("Database · 2");
-    expect(registry.labels([{ ...second, id: "reconnected" }, first]).get("reconnected")).toBe("Database · 2");
-    expect(registry.labels([{ ...second, id: "reconnected" }]).get("reconnected")).toBe("Database · 2");
+    const reconnected = { ...second, id: "reconnected", workbenchId: second.id };
+    expect(registry.labels([reconnected, first]).get("reconnected")).toBe("Database · 2");
+    expect(registry.labels([reconnected]).get("reconnected")).toBe("Database · 2");
+    expect(registry.labels([tab("new-session", { runtimeId: second.runtimeId })]).get("new-session")).toBe("Database · 3");
     expect(registry.labels([second, tab("c", { title: "Maintenance", customTitle: true })]).get("c")).toBe("Maintenance");
   });
 

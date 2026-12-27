@@ -9,6 +9,7 @@ import { readInitialWindowLang, readInitialWindowTheme, syncDocumentTheme } from
 import { useWindowReveal } from "../../hooks/useWindowReveal";
 import { useTerminalOutputFlow, useTerminalOutputReplay } from "../../hooks/useTerminalOutputFlow";
 import { TerminalSearchModal } from "../modals/SearchModals";
+import { TerminalEncoding } from "../TerminalArea/TerminalEncoding";
 import { PasteConfirmDialog } from "../modals/PasteConfirmDialog";
 import { isHostTerminal } from "../../utils/sessionIdentity";
 import { normalizeAppTheme, stateClass } from "../../utils/format";
@@ -43,6 +44,7 @@ export function NativeTerminal({ id }: { id: string }) {
   const [paste, setPaste] = useState<TerminalPasteRequest | null>(null);
   const [menu, setMenu] = useState<AppContextMenu | null>(null);
   const [notice, setNotice] = useState("");
+  const [client] = useState(() => crypto.randomUUID());
   const channel = useRef<BroadcastChannel | null>(null);
   const queue = useRef<string[]>([]);
   const directQueue = useRef<Array<{ data: string; seq?: number; outputOffset?: number }>>([]);
@@ -58,10 +60,17 @@ export function NativeTerminal({ id }: { id: string }) {
   const acknowledgeOutput = useTerminalOutputFlow();
   const terminal = useTerminal(id, true, info?.settings ?? null, setNotice, {
     setContextMenu: setMenu, onPasteRequest: setPaste, onGridChange: grid,
+    getSessionProdInfo: () => ({ isProd: !!info?.isProd, name: info?.target || info?.title }),
     onSearchResults: (_, index, count) => setMatches({ index, count }),
     onOutputConsumed: acknowledgeOutput,
   });
-  const { terminalHosts, restoreScreen, writeOutput, disposeTerminal, getDimensions, adjustFontSize, resetFontSize } = terminal;
+  const { terminalHosts, runtimeReady, restoreScreen, writeOutput, disposeTerminal, getDimensions, adjustFontSize, resetFontSize, focusTerminal } = terminal;
+  const wasSearching = useRef(false);
+  useEffect(() => {
+    // Wait for the modal to unregister before returning keyboard input to xterm.
+    if (wasSearching.current && !searchOpen) focusTerminal(id);
+    wasSearching.current = searchOpen;
+  }, [searchOpen, id, focusTerminal]);
   const hostElement = useRef<HTMLDivElement | null>(null);
   const register = useCallback((element: HTMLDivElement | null) => {
     hostElement.current = element;
@@ -134,11 +143,10 @@ export function NativeTerminal({ id }: { id: string }) {
     terminalHosts.current[id] = hostElement.current;
     const port = terminalChannel(id);
     channel.current = port;
-    const client = crypto.randomUUID();
     const ready = () => port.postMessage({ kind: "ready", client });
     const timer = window.setInterval(ready, 160);
     port.onmessage = ({ data }: MessageEvent<TerminalMessage>) => {
-      if (data.kind === "screen") {
+      if (data.kind === "screen" && data.client === client) {
         clearInterval(timer);
         hydrated.current = false;
         queue.current = [];
@@ -163,10 +171,10 @@ export function NativeTerminal({ id }: { id: string }) {
     };
     ready();
     return () => { clearInterval(timer); channel.current = null; port.close(); disposeTerminal(id); };
-  }, [id, terminalHosts, writeOutput, disposeTerminal]);
+  }, [id, client, terminalHosts, writeOutput, disposeTerminal]);
 
   useEffect(() => {
-    if (!snapshot) return;
+    if (!snapshot || !runtimeReady) return;
     let live = true;
     restoreScreen(id, snapshot, () => {
       if (!live) return;
@@ -182,12 +190,14 @@ export function NativeTerminal({ id }: { id: string }) {
       const currentDims = getDimensions(id);
       if (currentDims && currentDims.cols > 0) setDims(currentDims);
       setScreenReady(true);
+      channel.current?.postMessage({ kind: "restored", client } satisfies TerminalMessage);
     });
     return () => { live = false; };
-  }, [id, snapshot, restoreScreen, writeOutput, getDimensions]);
+  }, [id, client, snapshot, runtimeReady, restoreScreen, writeOutput, getDimensions]);
 
   const state = info ? (liveState || info.state || "disconnected") : "restoring";
   const displayTitle = info?.title || hints.title || "gxShell";
+  const target = info?.target || displayTitle;
   const hostTerminal = isHostTerminal({ id, local: hints.isLocal });
   const canReconnect = hostTerminal && (state === "disconnected" || state === "error");
   const stateLabel =
@@ -305,18 +315,27 @@ export function NativeTerminal({ id }: { id: string }) {
         </header>
         <div className="native-terminal-host terminal-host" ref={register} />
         <footer className="terminal-statusbar" data-state={state}>
-          <span className="tsb-seg tsb-state">
+          <span className="tsb-seg tsb-state" title={stateLabel}>
             <span className="tsb-dot" />
-            {stateLabel}
+            <span>{stateLabel}</span>
           </span>
-          {displayTitle && <>
+          {target && <>
             <span className="tsb-sep" />
-            <span className="tsb-seg tsb-target" title={displayTitle}>{displayTitle}</span>
+            <span className="tsb-seg tsb-target" title={target}>
+              {info?.isProd && <span className="tsb-env-dot env-dot-red" aria-hidden="true" />}
+              <span>{target}</span>
+            </span>
           </>}
           <span className="tsb-spacer" />
           {dims && <span className="tsb-seg tsb-dims">{dims.cols}×{dims.rows}</span>}
           <span className="tsb-sep" />
-          <span className="tsb-seg tsb-enc">UTF-8</span>
+          <TerminalEncoding
+            key={id}
+            sessionId={!hints.isLocal && state === "connected" ? id : undefined}
+            encoding={info?.encoding}
+            language={lang}
+            onNotify={setNotice}
+          />
         </footer>
       </div>
       {notice && <button className="native-terminal-notice" onClick={() => setNotice("")}>{notice}</button>}
@@ -326,9 +345,16 @@ export function NativeTerminal({ id }: { id: string }) {
       {searchOpen && <TerminalSearchModal query={query} locale={lang}
         onQuery={value => { setQuery(value); if (value) terminal.findNext(id, value); else setMatches(undefined); }}
         onNext={() => terminal.findNext(id, query)} onPrev={() => terminal.findPrev(id, query)}
-        onClose={() => { setSearchOpen(false); terminal.focusTerminal(id); }}
+        onClose={() => setSearchOpen(false)}
         matchIndex={matches?.index} matchCount={matches?.count} />}
-      {paste && <PasteConfirmDialog request={paste} language={lang} onCancel={() => setPaste(null)} onConfirm={() => { paste.commit(); setPaste(null); }} />}
+      {paste && <PasteConfirmDialog request={paste} language={lang} onCancel={() => setPaste(null)} onConfirm={() => {
+        setPaste(null);
+        if (state !== "connected" || Boolean(paste.isProdTarget) !== Boolean(info?.isProd)) {
+          setNotice(t(lang, "pasteTargetsChanged"));
+          return;
+        }
+        paste.commit();
+      }} />}
     </div>
   );
 }

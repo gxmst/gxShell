@@ -29,7 +29,6 @@ import {
   DeleteRemoteFile,
   DownloadFileWithPolicy,
   DownloadFolder,
-  ExtractRemoteArchive,
   ListRemoteDir,
   RenameRemoteFile,
   SelectDownloadPath,
@@ -39,6 +38,7 @@ import {
 } from "../../../wailsjs/go/app/App";
 import { EventsOn } from "../../../wailsjs/runtime/runtime";
 import type { Tab, Toast } from "../../types";
+import { tabLabel } from "../../utils/sessionIdentity";
 import type { AppContextMenu } from "../../hooks/useTerminal";
 import { writeClipboardText } from "../../utils/clipboard";
 import { formatFileSize } from "../../utils/format";
@@ -51,6 +51,7 @@ import { ConfirmDialog } from "../modals/ConfirmDialog";
 import { TextInputDialog } from "../modals/TextInputDialog";
 import { TransferModal } from "../modals/TransferModal";
 import { TransferCenter } from "./TransferCenter";
+import { ExtractRemoteDialog } from "./ExtractRemoteDialog";
 import { t } from "../../i18n";
 import { isImeComposing } from "../../utils/ime";
 
@@ -396,7 +397,7 @@ export function SftpPanel(props: {
 
   const openTransferWindow = () => {
     if (!active) return;
-    void OpenSessionPanel("transfers", active.id, active.title + " · " + t(lang, "transferManager"))
+    void OpenSessionPanel("transfers", active.id, tabLabel(active) + " · " + t(lang, "transferManager"))
       .catch(err => onNotify(String(err), "error"));
   };
 
@@ -520,7 +521,15 @@ export function SftpPanel(props: {
   };
 
   const showFileMenu = (file: types.RemoteFile, x: number, y: number) => {
-    const items = fileMenuItems(file);
+    // The window owns this menu and may keep it open across navigation.
+    // Its file belongs to the original terminal and directory.
+    const items = fileMenuItems(file).map(item => ({
+      ...item,
+      action: () => {
+        const current = transferContextRef.current;
+        if (current.sessionId === activeSessionId && current.remoteDir === path) item.action();
+      },
+    }));
     const menuWidth = 168;
     const menuHeight = items.length * 31 + 10;
     setSelectedPath(file.path);
@@ -584,7 +593,7 @@ export function SftpPanel(props: {
             <span className="sftp-browser-icon"><FolderOpen size={14} /></span>
             <span>
               <strong>{t(lang, "remoteFiles")}</strong>
-              {!props.standalone && <small>{active.title || t(lang, "currentConnection")}</small>}
+              {!props.standalone && <small>{tabLabel(active) || t(lang, "currentConnection")}</small>}
             </span>
           </div>
           <div className="sftp-quick-actions">
@@ -688,11 +697,11 @@ export function SftpPanel(props: {
       </header>
 
       <div className="sftp-file-table">
-        <div className="sftp-file-head">
-          <button className="sftp-col-name" onClick={() => changeSort("name")}>{t(lang, "name")}{sortIndicator("name")}</button>
+        <div className="sftp-file-head" role="group" aria-label={t(lang, "sftpSortBy")}>
+          <button className="sftp-col-name" aria-pressed={sortKey === "name"} onClick={() => changeSort("name")}>{t(lang, "name")}{sortIndicator("name")}</button>
           <span className="sftp-col-perms">{t(lang, "sftpColPerms")}</span>
-          <button className="sftp-col-size" onClick={() => changeSort("size")}>{t(lang, "fileSizeCol")}{sortIndicator("size")}</button>
-          <button className="sftp-col-modified" onClick={() => changeSort("modified")}>{t(lang, "fileModifiedCol")}{sortIndicator("modified")}</button>
+          <button className="sftp-col-size" aria-pressed={sortKey === "size"} onClick={() => changeSort("size")}>{t(lang, "fileSizeCol")}{sortIndicator("size")}</button>
+          <button className="sftp-col-modified" aria-pressed={sortKey === "modified"} onClick={() => changeSort("modified")}>{t(lang, "fileModifiedCol")}{sortIndicator("modified")}</button>
           <span className="sftp-col-actions" />
         </div>
         <div className="sftp-file-body" ref={setListEl} onScroll={onListScroll}>
@@ -800,22 +809,14 @@ export function SftpPanel(props: {
         />
       )}
       {dialog?.type === "extract" && (
-        <ConfirmDialog
-          locale={locale}
-          title={t(lang, "sftpExtractAction")}
-          body={t(lang, "sftpExtractConfirm", { name: dialog.file.name, dir: parentRemotePath(dialog.file.path) })}
-          confirmText={t(lang, "sftpExtractAction")}
+        <ExtractRemoteDialog
+          key={JSON.stringify([active.id, path, dialog.file.path])}
+          locale={lang}
+          sessionId={active.id}
+          archive={dialog.file}
           onClose={() => setDialog(null)}
-          onConfirm={async () => {
-            try {
-              await ExtractRemoteArchive(active.id, dialog.file.path, parentRemotePath(dialog.file.path));
-              setDialog(null);
-              onNotify(t(lang, "sftpExtracted", { name: dialog.file.name }), "success");
-              onRefresh(path);
-            } catch (err) {
-              onNotify(String(err), "error");
-            }
-          }}
+          onNotify={onNotify}
+          onRefresh={() => onRefresh(path)}
         />
       )}
       {dialog?.type === "overwrite-upload" && (

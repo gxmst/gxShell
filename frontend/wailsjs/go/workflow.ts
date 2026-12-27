@@ -31,7 +31,7 @@ export interface InspectionReview { unknownId: string; outcome: "normal" | "issu
 export interface InspectionComparison { baselineId: string; baselineAt: string; comparedAt: string; changes: { metric: string; subject: string; before: string; after: string; delta: string; state: string }[]; }
 export interface InspectionActionPlan { id: string; kind: string; title: string; command: string; impact: string; status: string; output?: string; error?: string; exitCode: number; remoteState?: string; verificationId?: string; verificationError?: string; createdAt: string; startedAt: string; finishedAt: string; }
 export interface InspectionRun {
-	workflowVersion?: string; promptVersion?: string; endpointId?: string; reportMode?: string;
+	workflowVersion?: string; promptVersion?: string; endpointId?: string; sshEndpointId?: string; reportMode?: string;
 	batchId?: string; batchConcurrency?: number; startedAt?: string; sessionGeneration?: number;
   id: string;
   workflow: string;

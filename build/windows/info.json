@@ -1,12 +1,12 @@
 {
 	"fixed": {
-		"file_version": "1.8.6",
-		"product_version": "1.8.6"
+		"file_version": "1.9.0",
+		"product_version": "1.9.0"
 	},
 	"info": {
 		"0409": {
-			"FileVersion": "1.8.6",
-			"ProductVersion": "1.8.6",
+			"FileVersion": "1.9.0",
+			"ProductVersion": "1.9.0",
 			"CompanyName": "gxShell",
 			"FileDescription": "gxShell",
 			"LegalCopyright": "Copyright 2026",

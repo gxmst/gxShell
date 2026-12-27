@@ -434,6 +434,7 @@
 
 .sftp-diff-badge-only { color: var(--accent); background: color-mix(in srgb, var(--accent) 14%, transparent); }
 .sftp-diff-badge-newer { color: var(--ok); background: color-mix(in srgb, var(--ok) 14%, transparent); }
+.sftp-diff-badge-older,
 .sftp-diff-badge-diff { color: var(--warn); background: color-mix(in srgb, var(--warn) 15%, transparent); }
 
 .sftp-diff-select-btn {

@@ -15,8 +15,7 @@ const mocks = vi.hoisted(() => ({
   pause: vi.fn(),
   resume: vi.fn(),
   cancel: vi.fn(),
-  upload: vi.fn(),
-  download: vi.fn(),
+  retry: vi.fn(),
 }));
 
 vi.mock("../../wailsjs/runtime/runtime", () => ({
@@ -34,8 +33,7 @@ vi.mock("../../wailsjs/go/app/App", () => ({
   CancelTransfer: mocks.cancel,
   PauseTransfer: mocks.pause,
   ResumeTransfer: mocks.resume,
-  UploadFileWithPolicy: mocks.upload,
-  DownloadFileWithPolicy: mocks.download,
+  RetryTransfer: mocks.retry,
   SetTransferSpeedLimit: mocks.setSpeed,
 }));
 
@@ -54,8 +52,7 @@ describe("TransfersProvider", () => {
     mocks.pause.mockReset().mockResolvedValue(true);
     mocks.resume.mockReset().mockResolvedValue(true);
     mocks.cancel.mockReset().mockResolvedValue(true);
-    mocks.upload.mockReset().mockResolvedValue(undefined);
-    mocks.download.mockReset().mockResolvedValue(undefined);
+    mocks.retry.mockReset().mockResolvedValue({});
   });
 
   it("keeps pause, speed and ETA state from lifecycle events", () => {
@@ -118,7 +115,7 @@ describe("TransfersProvider", () => {
     expect(result.current.history).toHaveLength(0);
   });
 
-  it("retries a failed transfer using the original direction and paths", async () => {
+  it("blocks a retry without a live session, even with a previous overwrite decision", async () => {
     const { result } = renderHook(() => useTransfers(), { wrapper });
     act(() => mocks.listener?.({
       jobId: "job-2",
@@ -135,14 +132,9 @@ describe("TransfersProvider", () => {
 
     expect(result.current.history).toHaveLength(1);
     await act(async () => {
-      expect(await result.current.retryTransfer(result.current.history[0])).toBe(true);
+      expect(await result.current.retryTransfer(result.current.history[0])).toBe(false);
     });
-    expect(mocks.download).toHaveBeenCalledWith(
-      "session-2",
-      "/remote/file.bin",
-      "C:/local/file.bin",
-      true,
-    );
+    expect(mocks.retry).not.toHaveBeenCalled();
   });
 
   it("reviews a profile-only retry and never substitutes a sibling when the chosen terminal disconnects", async () => {
@@ -163,7 +155,7 @@ describe("TransfersProvider", () => {
     fireEvent.change(screen.getByLabelText("History scope"), { target: { value: "all" } });
     const retry = screen.getByTitle("Retry");
     fireEvent.click(retry);
-    expect(mocks.download).not.toHaveBeenCalled();
+    expect(mocks.retry).not.toHaveBeenCalled();
     expect(screen.getByText("C:/reports/report.csv")).toBeInTheDocument();
     const picker = screen.getByRole("combobox", { name: /Retry in terminal/ });
     fireEvent.change(picker, { target: { value: "second" } });
@@ -171,10 +163,10 @@ describe("TransfersProvider", () => {
     expect(picker).toHaveValue("");
     expect(retry).toBeDisabled();
     fireEvent.click(retry);
-    expect(mocks.download).not.toHaveBeenCalled();
+    expect(mocks.retry).not.toHaveBeenCalled();
     fireEvent.change(picker, { target: { value: "first" } });
     await act(async () => fireEvent.click(retry));
-    expect(mocks.download).toHaveBeenCalledExactlyOnceWith("first", "/shared/report.csv", "C:/reports/report.csv", false);
+    expect(mocks.retry).toHaveBeenCalledExactlyOnceWith("old", "first", true, "");
     expect(screen.getByText("Retry completed")).toBeInTheDocument();
   });
 
@@ -237,15 +229,16 @@ describe("TransfersProvider", () => {
     expect(result.current.history[0].status).toBe("succeeded");
   });
 
-  it("retries against the current session for the same runtime", async () => {
+  it("retries against the current session for the same runtime and endpoint without reusing overwrite", async () => {
     const resolvingWrapper = ({ children }: { children: ReactNode }) => (
-      <TransfersProvider sessions={[{ id: "session-new", runtimeId: "profile:one", title: "One", profileId: "one" }]}>
+      <TransfersProvider sessions={[{ id: "session-new", runtimeId: "profile:one", title: "One", profileId: "one", endpointId: "same" }]}>
         {children}
       </TransfersProvider>
     );
     const { result } = renderHook(() => useTransfers(), { wrapper: resolvingWrapper });
     act(() => mocks.listener?.({
       jobId: "job-reconnect", sessionId: "session-old", runtimeId: "profile:one",
+      endpointId: "same", overwrite: true,
       profileId: "one", path: "/remote/file.bin", direction: "download",
       status: "failed", sequence: 2, sourcePath: "/remote/file.bin",
       targetPath: "C:/local/file.bin", retryable: true,
@@ -254,8 +247,91 @@ describe("TransfersProvider", () => {
     await act(async () => {
       expect(await result.current.retryTransfer(result.current.history[0])).toBe(true);
     });
-    expect(mocks.download).toHaveBeenCalledWith(
-      "session-new", "/remote/file.bin", "C:/local/file.bin", false,
-    );
+    expect(mocks.retry).toHaveBeenCalledExactlyOnceWith("job-reconnect", "session-new", false, "");
+  });
+
+  it.each(["old-endpoint", undefined])("requires a terminal choice and fresh overwrite for historical endpoint %s", async endpointId => {
+    const session = { id: "on-b", runtimeId: "profile:one", title: "Shared", profileId: "one", endpointId: "new-endpoint",
+      host: "b.example", username: "ops", port: 2022 };
+    mocks.snapshot.mockResolvedValue({ revision: 3, events: [{
+      jobId: "old", sessionId: "on-a", profileId: "one", runtimeId: "profile:one", endpointId,
+      host: "a.example", username: "ops", port: 22, path: "/shared/report.csv", overwrite: true,
+      direction: "upload", status: "failed", sourcePath: "C:/report.csv", targetPath: "/shared/report.csv", retryable: true,
+    }] });
+    mocks.retry.mockResolvedValueOnce({ overwriteVersion: "first", size: 1024 })
+      .mockResolvedValueOnce({ overwriteVersion: "second", size: 2048 });
+    render(<TransfersProvider sessions={[session]}>
+      <TransferHistory lang="en" sessionId={session.id} runtimeId={session.runtimeId} />
+    </TransfersProvider>);
+    const retry = await screen.findByTitle("Retry");
+    fireEvent.click(retry);
+    expect(retry).toBeDisabled();
+    expect(mocks.retry).not.toHaveBeenCalled();
+    expect(screen.getByTitle("ops@a.example:22 · on-a")).toBeInTheDocument();
+    expect(screen.getByRole("option", { name: /ops@b.example:2022/ })).toBeInTheDocument();
+    const picker = screen.getByRole("combobox", { name: /Retry in terminal/ });
+    fireEvent.change(picker, { target: { value: session.id } });
+    await act(async () => fireEvent.click(retry));
+    expect(mocks.retry).toHaveBeenCalledExactlyOnceWith("old", session.id, true, "");
+    expect(screen.getByRole("dialog")).toHaveTextContent("ops@b.example:2022");
+    expect(screen.getByRole("dialog")).toHaveTextContent("C:/report.csv → /shared/report.csv");
+    await act(async () => fireEvent.click(screen.getByText("Overwrite")));
+    expect(mocks.retry).toHaveBeenLastCalledWith("old", session.id, true, "first");
+    expect(screen.getByRole("dialog")).toHaveTextContent("destination changed again");
+    await act(async () => fireEvent.click(screen.getByText("Overwrite")));
+    expect(mocks.retry).toHaveBeenLastCalledWith("old", session.id, true, "second");
+    expect(screen.getByText("Retry completed")).toBeInTheDocument();
+  });
+
+  it("reports destination read errors and dismisses stale confirmations after a history clear", async () => {
+    const session = { id: "s1", runtimeId: "one", profileId: "one", title: "One", endpointId: "host-a" };
+    render(<TransfersProvider sessions={[session]}>
+      <TransferHistory lang="en" sessionId={session.id} />
+    </TransfersProvider>);
+    await act(async () => mocks.listener?.({
+      jobId: "old", sessionId: "s1", runtimeId: "one", endpointId: "host-a", path: "/shared/report.csv",
+      direction: "upload", status: "failed", revision: 1, sourcePath: "C:/report.csv", targetPath: "/shared/report.csv", retryable: true,
+    }));
+    mocks.retry.mockRejectedValueOnce(new Error("permission denied"))
+      .mockResolvedValueOnce({ overwriteVersion: "first", size: 150 });
+    await act(async () => fireEvent.click(screen.getByTitle("Retry")));
+    expect(screen.getByText(/permission denied/)).toBeInTheDocument();
+    await act(async () => fireEvent.click(screen.getByTitle("Retry")));
+    expect(screen.getByRole("dialog")).toHaveTextContent("report.csv");
+    act(() => mocks.clearListener?.({ sessionId: session.id, revision: 2 }));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(mocks.retry).toHaveBeenCalledTimes(2);
+  });
+
+  it("binds the overwrite decision to the exact session that inspected the file", async () => {
+    const panel = (id: string) => <TransfersProvider sessions={[{ id, runtimeId: "one", title: "One", profileId: "one", endpointId: "host-a" }]}>
+      <TransferHistory lang="en" sessionId="" />
+    </TransfersProvider>;
+    mocks.retry.mockResolvedValue({ overwriteVersion: "verified", size: 1024 });
+    const { rerender } = render(panel("session-1"));
+    await act(async () => mocks.listener?.({
+      jobId: "old", sessionId: "session-1", runtimeId: "one", endpointId: "host-a", path: "/shared/report.csv",
+      direction: "download", status: "failed", sourcePath: "/shared/report.csv", targetPath: "C:/report.csv", retryable: true,
+    }));
+    await act(async () => fireEvent.click(screen.getByTitle("Retry")));
+    rerender(panel("session-2"));
+    await act(async () => fireEvent.click(screen.getByText("Overwrite")));
+    expect(mocks.retry).toHaveBeenCalledExactlyOnceWith("old", "session-1", false, "");
+    expect(screen.getByText(/Retry failed/)).toBeInTheDocument();
+  });
+
+  it("explains how to restart a transfer when the original source has changed", async () => {
+    const session = { id: "s1", profileId: "one", title: "One", endpointId: "host-a" };
+    mocks.retry.mockRejectedValueOnce(new Error("GX_RETRY_SOURCE_CHANGED: source file changed"));
+    render(<TransfersProvider sessions={[session]}>
+      <TransferHistory lang="zh-CN" sessionId={session.id} />
+    </TransfersProvider>);
+    await act(async () => mocks.listener?.({
+      jobId: "old", sessionId: "s1", endpointId: "host-a", path: "/shared/report.csv",
+      direction: "upload", status: "failed", sourcePath: "C:/report.csv", targetPath: "/shared/report.csv", retryable: true,
+    }));
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: /重试 report.csv/ })));
+    expect(screen.getByText("源文件已变更，请在文件面板中重新选择并发起传输。")).toHaveAttribute("role", "status");
+    expect(screen.queryByRole("dialog")).toBeNull();
   });
 });

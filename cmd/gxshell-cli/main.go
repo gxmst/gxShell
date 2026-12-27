@@ -53,6 +53,17 @@ type cliOptions struct {
 	follow    bool
 	detach    bool
 	secrets   map[string]string
+	submitted map[string]any
+}
+
+// Only the submission identifies the original exec. Polls have their own
+// response bodies and must retain their own state, error and exit status.
+func (opts cliOptions) addRequestMetadata(result map[string]any) {
+	for _, key := range []string{"jobId", "requestId", "requestProtected", "replayed"} {
+		if value, ok := opts.submitted[key]; ok {
+			result[key] = value
+		}
+	}
 }
 
 func main() {
@@ -210,6 +221,7 @@ func execRequest(server, command, script string, opts cliOptions) {
 	}
 	result := requestJSON("POST", "/cli/exec", payload, opts)
 	if opts.follow || opts.detach {
+		opts.submitted = result
 		if errMsg := stringField(result, "error"); errMsg != "" {
 			fatalErrorKind(opts, 1, stringField(result, "errorKind"), errMsg)
 		}
@@ -619,12 +631,19 @@ func showJobLogs(id string, opts cliOptions) {
 }
 
 func followJob(id string, opts cliOptions, exitWithJob bool) {
+	if opts.submitted == nil {
+		opts.submitted = map[string]any{"jobId": id}
+	}
 	var after int
 	allEvents := make([]any, 0)
 	for {
 		result := requestJSON("GET", fmt.Sprintf("/cli/jobs?id=%s&after=%d", url.QueryEscape(id), after), nil, opts)
-		if errMsg := stringField(result, "error"); errMsg != "" && stringField(result, "state") == "" {
-			fatalErrorKind(opts, 1, stringField(result, "errorKind"), errMsg)
+		state := stringField(result, "state")
+		if state == "" {
+			if errMsg := stringField(result, "error"); errMsg != "" {
+				fatalErrorKind(opts, 1, stringField(result, "errorKind"), errMsg)
+			}
+			fatalError(opts, 1, "daemon did not return a job state")
 		}
 		if events, ok := result["events"].([]any); ok {
 			if opts.json {
@@ -640,9 +659,9 @@ func followJob(id string, opts cliOptions, exitWithJob bool) {
 				}
 			}
 		}
-		state := stringField(result, "state")
 		if isTerminalJobState(state) {
 			if opts.json {
+				opts.addRequestMetadata(result)
 				result["events"] = allEvents
 				printJSON(result)
 			} else if errMsg := stringField(result, "error"); errMsg != "" && state != "cancelled" {
@@ -979,6 +998,7 @@ func requestJSON(method, path string, payload any, opts cliOptions) map[string]a
 			requestID = hex.EncodeToString(raw[:])
 		}
 		req.Header.Set("X-GxShell-Request-ID", requestID)
+		opts.submitted = map[string]any{"requestId": requestID}
 	}
 	if payload != nil {
 		req.Header.Set("Content-Type", "application/json")
@@ -986,13 +1006,16 @@ func requestJSON(method, path string, payload any, opts cliOptions) map[string]a
 
 	resp, err := httpClient.Do(req)
 	if err != nil {
-		fatalRequestError(opts, requestID, describeTransportError(err))
+		fatalError(opts, 1, describeTransportError(err))
 	}
 	defer resp.Body.Close()
 
 	var result map[string]any
 	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
-		fatalRequestError(opts, requestID, "failed to parse response: "+err.Error())
+		fatalError(opts, 1, "failed to parse response: "+err.Error())
+	}
+	if result == nil {
+		fatalError(opts, 1, "daemon returned an empty response")
 	}
 	if resp.StatusCode == http.StatusUnauthorized {
 		fatalError(opts, 1, "unauthorized CLI request. Restart gxShell and rebuild or rerun this CLI from the same user account.")
@@ -1003,17 +1026,6 @@ func requestJSON(method, path string, payload any, opts cliOptions) map[string]a
 		result["replayed"] = resp.Header.Get("X-GxShell-Request-Replayed") == "true"
 	}
 	return result
-}
-
-func fatalRequestError(opts cliOptions, id, message string) {
-	if id != "" {
-		message += " Request ID: " + id + ". Keep this ID when checking or retrying the request; do not blindly repeat a state-changing command."
-	}
-	if opts.json {
-		printJSON(map[string]any{"error": message, "errorKind": "cli", "outcome": "client_error", "blocked": false, "requestId": id})
-		os.Exit(1)
-	}
-	fatalError(opts, 1, message)
 }
 
 // describeTransportError separates "the daemon is not there" from "the request
@@ -1258,8 +1270,16 @@ func fatalError(opts cliOptions, code int, message string) {
 }
 
 func fatalErrorKind(opts cliOptions, code int, kind string, message string) {
+	if id := stringField(opts.submitted, "requestId"); id != "" {
+		message += " Request ID: " + id + ". Keep this ID when checking or retrying the request."
+	}
+	if jobID := stringField(opts.submitted, "jobId"); jobID != "" {
+		message += " Job ID: " + jobID + ". Query this job before retrying."
+	}
 	if opts.json {
-		printJSON(map[string]any{"error": message, "errorKind": kind, "outcome": errorOutcome(kind), "blocked": kind == "blocked"})
+		result := map[string]any{"error": message, "errorKind": kind, "outcome": errorOutcome(kind), "blocked": kind == "blocked"}
+		opts.addRequestMetadata(result)
+		printJSON(result)
 	} else {
 		fmt.Println("Error:", message)
 	}

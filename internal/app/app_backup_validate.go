@@ -15,6 +15,7 @@ import (
 	"gxShell/backend/backup"
 	"gxShell/backend/config"
 	"gxShell/backend/networkproxy"
+	sshmanager "gxShell/backend/ssh"
 	"gxShell/backend/types"
 
 	"golang.org/x/crypto/ssh"
@@ -25,6 +26,7 @@ type backupWorkspaceItem struct {
 	Kind        string `json:"kind"`
 	Target      string `json:"target"`
 	InstanceID  string `json:"instanceId,omitempty"`
+	EndpointID  string `json:"endpointId,omitempty"`
 	Title       string `json:"title"`
 	Pinned      bool   `json:"pinned,omitempty"`
 	CustomTitle bool   `json:"customTitle,omitempty"`
@@ -65,6 +67,9 @@ func parseBackupWorkspaces(raw string) ([]backupWorkspace, error) {
 		ids[workspace.ID] = true
 		keys, targets := map[string]string{}, map[string]bool{}
 		for _, item := range workspace.Items {
+			if len(item.EndpointID) > 256 || strings.ContainsRune(item.EndpointID, 0) {
+				return nil, errors.New("invalid workspace endpoint")
+			}
 			identity := item.Kind + "\x00" + item.Target + "\x00" + item.InstanceID
 			if (item.Kind != "profile" && item.Kind != "file") || item.Key == "" || len(item.Key) > 4200 || item.Target == "" || len(item.Target) > 4096 || strings.ContainsRune(item.Target, 0) || len(item.Title) > 4096 || keys[item.Key] != "" || targets[identity] || !backupInstancePattern.MatchString(item.InstanceID) {
 				return nil, errors.New("invalid workspace item")
@@ -124,7 +129,7 @@ func validateBackup(payload *backupPayload) error {
 		normalizeProfile(p)
 	}
 	for _, profile := range payload.Profiles {
-		if err := validateProfileProxyJump(profile, payload.Profiles); err != nil {
+		if err := sshmanager.ValidateProfileProxyJump(profile, payload.Profiles); err != nil {
 			return fmt.Errorf("invalid proxy jump: %w", err)
 		}
 	}

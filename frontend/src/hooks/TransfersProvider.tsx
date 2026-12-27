@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { CancelTransfer, ClearTransferHistoryIfCurrent, GetTransferSnapshot, DownloadFileWithPolicy, PauseTransfer, ResumeTransfer, UploadFileWithPolicy, SetTransferSpeedLimit } from "../../wailsjs/go/app/App";
+import { CancelTransfer, ClearTransferHistoryIfCurrent, GetTransferSnapshot, PauseTransfer, ResumeTransfer, RetryTransfer, SetTransferSpeedLimit } from "../../wailsjs/go/app/App";
 import { EventsOn } from "../../wailsjs/runtime/runtime";
-import { TransfersContext, transferName, normalizeEvent, type RetryItem, type Transfer, type TransferHistoryItem } from "./useTransfers";
+import { TransfersContext, transferName, normalizeEvent, type RetryConflict, type Transfer, type TransferHistoryItem } from "./useTransfers";
 import { inTransferScope, retrySessionId, type TransferSession } from "../utils/transferScope";
 
 type TransfersProviderProps = {
@@ -91,6 +91,10 @@ export function TransfersProvider({ children, sessions }: TransfersProviderProps
           sessionId: data.sessionId,
           runtimeId: data.runtimeId,
           profileId: data.profileId,
+          endpointId: data.endpointId,
+          host: data.host,
+          username: data.username,
+          port: data.port,
           generation: data.generation,
           path: data.path,
           name: transferName(data.path),
@@ -172,18 +176,13 @@ export function TransfersProvider({ children, sessions }: TransfersProviderProps
     }
   }, []);
 
-  const retryTransfer = useCallback(async (item: RetryItem, choice?: string) => {
+  const retryTransfer = useCallback(async (item: TransferHistoryItem, choice?: string, confirmed?: RetryConflict) => {
     if (!item.retryable || !item.sourcePath || !item.targetPath) return false;
-    const sessionId = sessions ? retrySessionId(item, sessions, choice) : item.sessionId;
-    if (!sessionId) return false;
-    try {
-      if (item.direction === "upload") {
-        await UploadFileWithPolicy(sessionId, item.sourcePath, item.targetPath, item.overwrite === true);
-      } else {
-        await DownloadFileWithPolicy(sessionId, item.sourcePath, item.targetPath, item.overwrite === true);
-      }
-    } catch {
-      return false;
+    const sessionId = retrySessionId(item, sessions || [], choice);
+    if (!sessionId || (confirmed && confirmed.sessionId !== sessionId)) return false;
+    const result = await RetryTransfer(item.jobId, sessionId, !!choice, confirmed?.overwriteVersion || "");
+    if (result.overwriteVersion) {
+      return { sessionId, overwriteVersion: result.overwriteVersion, size: result.size ?? 0, modTime: result.modTime };
     }
     return true;
   }, [sessions]);

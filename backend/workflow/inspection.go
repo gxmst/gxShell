@@ -56,6 +56,14 @@ type Evidence struct {
 	SourceEvidenceID string    `json:"sourceEvidenceId,omitempty"`
 }
 
+type InspectionTarget struct {
+	SessionID     string `json:"sessionId"`
+	ProfileID     string `json:"profileId"`
+	Target        string `json:"target"`
+	Generation    uint64 `json:"generation,omitempty"`
+	SSHEndpointID string `json:"sshEndpointId,omitempty"`
+}
+
 type Run struct {
 	ID                  string           `json:"id"`
 	Workflow            string           `json:"workflow"`
@@ -98,6 +106,7 @@ type Run struct {
 	WorkflowVersion   string    `json:"workflowVersion,omitempty"`
 	PromptVersion     string    `json:"promptVersion,omitempty"`
 	EndpointID        string    `json:"endpointId,omitempty"`
+	SSHEndpointID     string    `json:"sshEndpointId,omitempty"`
 	ReportMode        string    `json:"reportMode,omitempty"`
 	BatchID           string    `json:"batchId,omitempty"`
 	BatchConcurrency  int       `json:"batchConcurrency,omitempty"`
@@ -270,15 +279,36 @@ func (m *Manager) update(id string, fn func(*Run)) error {
 }
 
 func (m *Manager) Start(parent context.Context, sessionID, profileID, target, language string, cfg ai.Config) (Run, error) {
-	return m.start(parent, sessionID, profileID, target, language, cfg, "host_inspection", "", 0)
+	return m.StartForTarget(parent, InspectionTarget{SessionID: sessionID, ProfileID: profileID, Target: target}, language, cfg, "host_inspection", "", 0)
 }
 
-func (m *Manager) start(parent context.Context, sessionID, profileID, target, language string, cfg ai.Config, workflow, service string, port int) (Run, error) {
-	return m.startWithContext(parent, sessionID, profileID, target, language, cfg, workflow, service, port, nil)
+func (m *Manager) StartForTarget(parent context.Context, target InspectionTarget, language string, cfg ai.Config, workflow, service string, port int) (Run, error) {
+	switch workflow {
+	case "service_diagnosis":
+		if err := ValidateDiagnosis(service, port); err != nil {
+			return Run{}, err
+		}
+	case "disk_diagnosis", "host_inspection":
+		service, port = "", 0
+	default:
+		return Run{}, fmt.Errorf("unsupported inspection workflow")
+	}
+	return m.start(parent, target, language, cfg, workflow, service, port, nil)
 }
 
-func (m *Manager) startWithContext(parent context.Context, sessionID, profileID, target, language string, cfg ai.Config, workflow, service string, port int, source *Run) (Run, error) {
-	if sessionID == "" {
+func (target InspectionTarget) newRun(id, workflow, language string, cfg ai.Config) *Run {
+	run := &Run{
+		ID: id, Workflow: workflow, SessionID: target.SessionID, ProfileID: target.ProfileID, Target: target.Target,
+		SessionGeneration: target.Generation, SSHEndpointID: target.SSHEndpointID,
+		State: "queued", Step: "system", CreatedAt: time.Now(), Evidence: []Evidence{}, ReportSchemaVersion: 2,
+		Provider: string(cfg.Provider), Model: cfg.Model, Language: NormalizeLanguage(language),
+	}
+	stampRun(run, cfg)
+	return run
+}
+
+func (m *Manager) start(parent context.Context, target InspectionTarget, language string, cfg ai.Config, workflow, service string, port int, source *Run) (Run, error) {
+	if target.SessionID == "" {
 		return Run{}, fmt.Errorf("connected SSH target is required")
 	}
 	if cfg.Model == "" {
@@ -291,9 +321,8 @@ func (m *Manager) startWithContext(parent context.Context, sessionID, profileID,
 	if _, err := rand.Read(bytes[:]); err != nil {
 		return Run{}, err
 	}
-	run := &Run{ID: hex.EncodeToString(bytes[:]), Workflow: workflow, SessionID: sessionID, ProfileID: profileID, Target: target, State: "queued", Step: "system", CreatedAt: time.Now(), Evidence: []Evidence{}, Provider: string(cfg.Provider), Model: cfg.Model, Language: NormalizeLanguage(language), Service: service, Port: port}
-	run.ReportSchemaVersion = 2
-	stampRun(run, cfg)
+	run := target.newRun(hex.EncodeToString(bytes[:]), workflow, language, cfg)
+	run.Service, run.Port = service, port
 	if source != nil {
 		run.ParentID, run.Question, run.FocusEvidenceID = source.ID, source.Question, source.FocusEvidenceID
 		run.Evidence = followupEvidence(*source)
@@ -322,13 +351,13 @@ func (m *Manager) startWithContext(parent context.Context, sessionID, profileID,
 	}
 	ctx, cancel := context.WithTimeout(parent, m.timeout)
 	m.mu.Lock()
-	if dossier, ok := m.dossiers[profileID]; ok && !dossier.Deleted {
+	if dossier, ok := m.dossiers[run.ProfileID]; ok && !dossier.Deleted {
 		copy := dossier
 		copy.History = nil
 		run.Dossier = &copy
 	}
 	for id := range m.active {
-		if m.runs[id].ProfileID == profileID && (profileID != "" || m.runs[id].SessionID == sessionID) {
+		if sameRunServer(*run, *m.runs[id]) {
 			m.mu.Unlock()
 			cancel()
 			return Run{}, fmt.Errorf("an inspection is already running for this server")
@@ -428,6 +457,15 @@ func (m *Manager) clean(id, text string, limit int) string {
 	return text
 }
 
+type queryGroupKey struct{}
+
+// QueryGroupID links terminal events for all queries in an inspection or
+// multi-host batch. Further queries can be requested as evidence arrives.
+func QueryGroupID(ctx context.Context) string {
+	id, _ := ctx.Value(queryGroupKey{}).(string)
+	return id
+}
+
 func (m *Manager) collect(ctx context.Context, id string, query Query, reason string) (Evidence, error) {
 	if err := ctx.Err(); err != nil {
 		return Evidence{}, err
@@ -454,7 +492,11 @@ func (m *Manager) collect(ctx context.Context, id string, query Query, reason st
 	if traceErr != nil {
 		return Evidence{}, traceErr
 	}
-	evidence := m.execute(ctx, run.SessionID, query)
+	groupID := run.BatchID
+	if groupID == "" {
+		groupID = run.ID
+	}
+	evidence := m.execute(context.WithValue(ctx, queryGroupKey{}, groupID), run.SessionID, query)
 	evidence.Query = query
 	evidence.Reason = reason
 	evidence.Truncated = evidence.Truncated || len(evidence.Output) > maxOutput

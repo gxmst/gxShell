@@ -5,13 +5,14 @@ export type SftpComparableEntry = {
   modTime?: unknown;
 };
 
-export type SftpDiffStatus = "only" | "newer" | "older" | "diff" | "same";
+export type SftpDiffStatus = "only" | "newer" | "older" | "diff" | "same" | "metadataMatch" | "unknown";
 
 export type SftpDiffResult = {
   local: Map<string, SftpDiffStatus>;
   remote: Map<string, SftpDiffStatus>;
   changedLocalNames: Set<string>;
   changedRemoteNames: Set<string>;
+  hasSameSizeFiles: boolean;
   summary: {
     localOnly: number;
     remoteOnly: number;
@@ -23,15 +24,18 @@ export type SftpDiffResult = {
 
 const MTIME_TOLERANCE_MS = 2000;
 
-function parseTimeMs(value: unknown): number {
-  if (!value) return 0;
-  const ts = new Date(value as string | number | Date).getTime();
-  return Number.isFinite(ts) ? ts : 0;
+function parseTimeMs(value: unknown): number | null {
+  if (typeof value !== "string" && typeof value !== "number" && !(value instanceof Date)) return null;
+  const ts = new Date(value).getTime();
+  // Missing SFTP timestamps can arrive as the Unix epoch, and empty Go
+  // time.Time values serialize as the first instant of year one.
+  return Number.isFinite(ts) && ts !== 0 && ts !== -62135596800000 ? ts : null;
 }
 
 export function computeSftpDiff(
   localEntries: SftpComparableEntry[],
   remoteEntries: SftpComparableEntry[],
+  checkedContents?: ReadonlyMap<string, boolean>,
 ): SftpDiffResult {
   const localByName = new Map(localEntries.map((entry) => [entry.name, entry]));
   const remoteByName = new Map(remoteEntries.map((entry) => [entry.name, entry]));
@@ -39,21 +43,21 @@ export function computeSftpDiff(
   const remote = new Map<string, SftpDiffStatus>();
   const changedLocalNames = new Set<string>();
   const changedRemoteNames = new Set<string>();
+  let hasSameSizeFiles = false;
   const summary = { localOnly: 0, remoteOnly: 0, newerLocal: 0, newerRemote: 0, diff: 0 };
 
   for (const lEntry of localEntries) {
     const rEntry = remoteByName.get(lEntry.name);
     if (!rEntry) {
       local.set(lEntry.name, "only");
-      changedLocalNames.add(lEntry.name);
+      if (!lEntry.isDir) changedLocalNames.add(lEntry.name);
       summary.localOnly++;
       continue;
     }
     if (lEntry.isDir !== rEntry.isDir) {
       local.set(lEntry.name, "diff");
       remote.set(rEntry.name, "diff");
-      changedLocalNames.add(lEntry.name);
-      changedRemoteNames.add(rEntry.name);
+      // A file cannot replace a folder in either direction.
       summary.diff++;
       continue;
     }
@@ -64,19 +68,23 @@ export function computeSftpDiff(
     }
     const lTime = parseTimeMs(lEntry.modTime);
     const rTime = parseTimeMs(rEntry.modTime);
-    if (lEntry.size === rEntry.size && (lTime === 0 || rTime === 0 || Math.abs(lTime - rTime) <= MTIME_TOLERANCE_MS)) {
-      local.set(lEntry.name, "same");
-      remote.set(rEntry.name, "same");
-    } else if (lTime > 0 && rTime > 0 && lTime - rTime > MTIME_TOLERANCE_MS) {
+    const timeDifference = lTime !== null && rTime !== null ? lTime - rTime : 0;
+    const contentsMatch = checkedContents?.get(lEntry.name);
+    if (lEntry.size === rEntry.size) hasSameSizeFiles = true;
+    if (lEntry.size === rEntry.size && contentsMatch !== false) {
+      const status = contentsMatch === true ? "same"
+        : lTime !== null && rTime !== null && Math.abs(timeDifference) <= MTIME_TOLERANCE_MS
+          ? "metadataMatch" : "unknown";
+      local.set(lEntry.name, status);
+      remote.set(rEntry.name, status);
+    } else if (timeDifference > MTIME_TOLERANCE_MS) {
       local.set(lEntry.name, "newer");
       remote.set(rEntry.name, "older");
       changedLocalNames.add(lEntry.name);
-      changedRemoteNames.add(rEntry.name);
       summary.newerLocal++;
-    } else if (lTime > 0 && rTime > 0 && rTime - lTime > MTIME_TOLERANCE_MS) {
+    } else if (timeDifference < -MTIME_TOLERANCE_MS) {
       local.set(lEntry.name, "older");
       remote.set(rEntry.name, "newer");
-      changedLocalNames.add(lEntry.name);
       changedRemoteNames.add(rEntry.name);
       summary.newerRemote++;
     } else {
@@ -91,10 +99,10 @@ export function computeSftpDiff(
   for (const rEntry of remoteEntries) {
     if (!localByName.has(rEntry.name)) {
       remote.set(rEntry.name, "only");
-      changedRemoteNames.add(rEntry.name);
+      if (!rEntry.isDir) changedRemoteNames.add(rEntry.name);
       summary.remoteOnly++;
     }
   }
 
-  return { local, remote, changedLocalNames, changedRemoteNames, summary };
+  return { local, remote, changedLocalNames, changedRemoteNames, hasSameSizeFiles, summary };
 }

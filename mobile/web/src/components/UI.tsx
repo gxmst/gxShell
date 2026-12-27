@@ -42,7 +42,13 @@ export function Sheet({ title, locale, children, onClose, busy = false, large = 
   return createPortal(
     <dialog ref={ref} aria-labelledby={id} aria-modal="true" aria-busy={busy}
       className={`sheet${closing ? " leaving" : ""}${large ? " large" : ""}`}
-      onCancel={event => { event.preventDefault(); dismiss(); }}
+      onCancel={event => {
+        // React propagates cancel through portals. Android Back and Escape
+        // must only dismiss the top dialog, including when it is busy.
+        event.preventDefault();
+        event.stopPropagation();
+        dismiss();
+      }}
       onClick={event => { if (event.target === event.currentTarget) dismiss(); }}>
       <div className="sheet-content">
         <header className="sheet-title">
@@ -120,17 +126,17 @@ export function SearchField({ query, onChange, placeholder, locale }: {
   </div>;
 }
 
-export function NoSession({ locale, onGoHosts, container, onChoose }: {
+export function NoSession({ locale, onGoHosts, attached, onChoose }: {
   locale: Locale;
   onGoHosts: () => void;
-  container?: boolean;
+  attached?: boolean;
   onChoose?: () => void;
 }) {
   return <div className="main-scroll">
     <div className="empty-state">
       <span className="empty-art"><Server size={32} /></span>
       <h2>{t(locale, onChoose ? "selectSession" : "noActiveSession")}</h2>
-      <p>{t(locale, container ? "containerOnly" : onChoose ? "sessionEnded" : "noActiveSessionDesc")}</p>
+      <p>{t(locale, attached ? "hostOnly" : onChoose ? "sessionEnded" : "noActiveSessionDesc")}</p>
       <button type="button" className="btn btn-primary" onClick={onChoose || onGoHosts}>{t(locale, onChoose ? "switchSession" : "goToHosts")}</button>
     </div>
   </div>;

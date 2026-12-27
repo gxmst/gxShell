@@ -3,13 +3,18 @@
 The global terminal settings and each saved profile's terminal override now
 include character encoding, TERM, Backspace and Delete preferences.
 
-- UTF-8 remains the default. SSH terminals also support GBK/CP936, GB18030,
-  Big5/CP950 and Windows-1252. Input is encoded before entering the write queue;
-  stdout and stderr have independent streaming decoders before the UI, session
-  logs and asciinema recordings. An unsupported input character reports an error
-  instead of substituting a different character in a command.
-- Encoding and TERM belong to the SSH connection and take effect after
-  reconnecting. TERM defaults to `xterm-256color`; alternatives include `xterm`,
+- Auto uses UTF-8, including on Windows OpenSSH. The SSH banner identifies the
+  server implementation but gives no shell code page. SSH terminals also
+  support GBK/CP936, GB18030, Big5/CP950 and Windows-1252. Input is encoded
+  before entering the write queue. Independent streaming decoders convert
+  stdout and stderr to UTF-8 for the UI, session logs and asciinema recordings.
+  Unsupported input characters trigger an error before the command enters
+  the queue.
+- The status bar in the workbench and detached windows shows the current
+  encoding. Choose another encoding there to change subsequent input and
+  output for that terminal. Reconnecting restores the saved profile override
+  or the global terminal settings. Saved TERM changes also apply on the next
+  connection. TERM defaults to `xterm-256color`. Alternatives include `xterm`,
   `vt100`, `vt220`, `ansi`, `linux`, `screen`, `screen-256color` and `dumb`.
   Changing TERM advertises capabilities to the remote PTY; the renderer remains
   xterm.js. Recordings include the negotiated TERM.

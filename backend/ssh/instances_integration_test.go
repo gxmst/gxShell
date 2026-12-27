@@ -188,6 +188,33 @@ func TestConnectionUsesOriginatingWindowForHostKeyDecisions(t *testing.T) {
 	}
 }
 
+func TestSavedProfileEditCannotRedirectLiveSSH(t *testing.T) {
+	first, known, _ := echoSSHServer(t)
+	second, _, _ := echoSSHServer(t)
+	first.Name, first.Color = "database", "red"
+	m := NewManager(known, func(string, any) {}, nil)
+	info, err := m.Connect(first, 3, 80, 24)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Disconnect(info.ID)
+	if info.EndpointID == "" || info.Host != first.Host || info.Username != first.Username || info.Port != first.Port || info.Color != "red" {
+		t.Fatalf("missing connection snapshot: %+v", info)
+	}
+	first.Name = "renamed"
+	reused, opened, err := m.ConnectViaJumpWithStatus(first, types.Profile{}, 3, 80, 24)
+	if err != nil || opened || reused.ID != info.ID {
+		t.Fatalf("rename lost connection: %+v %v", reused, err)
+	}
+	got, opened, err := m.ConnectViaJumpWithStatus(second, types.Profile{}, 3, 80, 24)
+	if !errors.Is(err, ErrEndpointChanged) || opened || got.ID != "" {
+		t.Fatalf("port edit reused connection: %+v %v", got, err)
+	}
+	if current, err := m.Get(info.ID); err != nil || current.State != types.SessionConnected || current.Port != first.Port {
+		t.Fatalf("original connection was replaced: %+v %v", current, err)
+	}
+}
+
 func TestTerminalInstancesOverRealSSH(t *testing.T) {
 	profile, known, drop := echoSSHServer(t)
 	var mu sync.Mutex

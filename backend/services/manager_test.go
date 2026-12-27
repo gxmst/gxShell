@@ -1,8 +1,11 @@
 package services
 
 import (
+	"errors"
+	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"gxShell/backend/types"
 )
@@ -215,6 +218,53 @@ func TestServiceActionValidation(t *testing.T) {
 	// Non-destructive actions on critical units need no force gate.
 	if !isCriticalUnit("ssh.service") || isCriticalUnit("nginx.service") {
 		t.Fatal("isCriticalUnit misclassifies units")
+	}
+}
+
+type reloadSSH struct {
+	serviceSSH
+	t         *testing.T
+	reloadErr error
+	state     string
+}
+
+func (s reloadSSH) Exec(_ string, command string, _ time.Duration) (string, error) {
+	switch {
+	case command == "id -u":
+		return "0", nil
+	case command == "systemctl reload nginx.service":
+		return "", s.reloadErr
+	case strings.HasPrefix(command, "systemctl show nginx.service ") && strings.Contains(command, "ReloadResult"):
+		return s.state, nil
+	default:
+		s.t.Fatalf("unexpected command: %s", command)
+		return "", nil
+	}
+}
+
+func TestServiceReload(t *testing.T) {
+	unsupported := errors.New("unit does not support reload")
+	for _, tc := range []struct {
+		name     string
+		state    string
+		err      error
+		verified bool
+	}{
+		{"running", "ActiveState=active\nReloadResult=success", nil, true},
+		{"older systemd", "ActiveState=active", nil, true},
+		{"reload failed while running", "ActiveState=active\nReloadResult=exit-code", nil, false},
+		{"stopped", "ActiveState=inactive\nReloadResult=success\nExecMainStatus=0", nil, false},
+		{"missing readback", "", nil, false},
+		{"unsupported", "", unsupported, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := NewManager(nil)
+			m.ssh = reloadSSH{t: t, reloadErr: tc.err, state: tc.state}
+			result, err := m.ServiceActionVerified("s", "nginx.service", "reload", false)
+			if !errors.Is(err, tc.err) || result.Verified != tc.verified || (err == nil && result.Verification == "") {
+				t.Fatalf("reload result = %+v, error = %v", result, err)
+			}
+		})
 	}
 }
 

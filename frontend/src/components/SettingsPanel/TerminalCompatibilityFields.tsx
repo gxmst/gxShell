@@ -1,4 +1,5 @@
 import type { types } from "../../../wailsjs/go/models";
+import { terminalEncodings } from "../../constants";
 import { t } from "../../i18n";
 
 export function TerminalCompatibilityFields({ value, onChange, locale }: {
@@ -11,11 +12,7 @@ export function TerminalCompatibilityFields({ value, onChange, locale }: {
       <span className="settings-field-label">{t(locale, "terminalEncoding")}</span>
       <select className="input compact-input" value={value.encoding || "auto"} onChange={(event) => onChange({ encoding: event.target.value })}>
         <option value="auto">{t(locale, "terminalEncodingAuto")}</option>
-        <option value="utf-8">UTF-8</option>
-        <option value="gbk">GBK / CP936</option>
-        <option value="gb18030">GB18030</option>
-        <option value="big5">Big5 / CP950</option>
-        <option value="windows-1252">Windows-1252</option>
+        {Object.entries(terminalEncodings).map(([name, label]) => <option key={name} value={name}>{label}</option>)}
       </select>
     </label>
     <label className="settings-field">

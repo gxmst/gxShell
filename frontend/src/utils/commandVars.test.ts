@@ -4,7 +4,7 @@ import {
   extractPlaceholderSpecs,
   fillPlaceholders,
   loadRememberedVars,
-  resolveCommandContext,
+  usesCommandDirectory,
   saveRememberedVars,
 } from "./commandVars";
 
@@ -33,11 +33,16 @@ describe("commandVars", () => {
     expect(extractPlaceholders("cat <<EOF > out.txt 2>&1 && cmd < file")).toEqual([]);
   });
 
-  it("resolves built-in session context variables without touching custom vars", () => {
+  it("prompts only for unresolved variables and expands the original template once", () => {
     const cmd = "echo {{host}} {{user}} {{port}} {{cwd}} {{service:nginx}}";
-    expect(resolveCommandContext(cmd, { host: "10.0.0.1", user: "root", port: "22", cwd: "/var/www" }))
-      .toBe("echo 10.0.0.1 root 22 /var/www {{service:nginx}}");
-    expect(resolveCommandContext("cd {{cwd}}", {})).toBe("cd {{cwd}}");
+    const context = { host: "10.0.0.1", user: "root", port: "22", cwd: "/var/{{host}}/<service>" };
+    expect(extractPlaceholderSpecs(cmd, "all", context)).toEqual([{ name: "service", defaultValue: "nginx" }]);
+    expect(fillPlaceholders(cmd, { service: "api" }, context)).toBe("echo 10.0.0.1 root 22 /var/{{host}}/<service> api");
+    expect(fillPlaceholders("cd {{cwd}}", {}, {})).toBe("cd {{cwd}}");
+    expect(fillPlaceholders("cd {{cwd}}", { cwd: "/var" }, {})).toBe("cd /var");
+    expect(usesCommandDirectory("cd {{CWD:/tmp}}")).toBe(true);
+    expect(usesCommandDirectory("cd <cwd>")).toBe(false);
+    expect(fillPlaceholders("echo <cwd> {{cwd:/default}}", { cwd: "/shared" }, {}, "batch")).toBe("echo /shared /default");
   });
 
   it("fills placeholders using provided value, inline default, and strips newlines", () => {

@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { types } from "../../../wailsjs/go/models";
 import { SettingsPanel } from "./SettingsPanel";
@@ -54,6 +54,119 @@ function makeSettings() {
     },
   });
 }
+
+function pendingSave() {
+  let complete!: (saved: types.AppSettings) => void;
+  const onSave = vi.fn((_next: types.AppSettings) => new Promise<types.AppSettings>(resolve => { complete = resolve; }));
+  return { onSave, finish: (saved: types.AppSettings) => act(async () => complete(saved)) };
+}
+
+describe("SettingsPanel saving", () => {
+  it.each([true, false])("accepts the normalized receipt when its event arrives first (standalone=%s)", async standalone => {
+    const settings = makeSettings();
+    settings.proxy.mode = "manual";
+    const { onSave, finish } = pendingSave();
+    const panel = (value: types.AppSettings) => (
+      <SettingsPanel standalone={standalone} initialCategory="connections" settings={value} language="en" onSave={onSave} onOpenData={vi.fn()} dataDir="" />
+    );
+    const { rerender } = render(panel(settings));
+    const url = screen.getByPlaceholderText("http://127.0.0.1:7890");
+    fireEvent.change(url, { target: { value: "  http://localhost:8080  " } });
+    fireEvent.change(screen.getByLabelText("Timeout"), { target: { value: "0" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+    const saved = new types.AppSettings({ ...settings, proxy: { ...settings.proxy, url: "http://localhost:8080" } });
+    rerender(panel(saved));
+    expect(screen.queryByRole("alert")).toBeNull();
+    await finish(saved);
+    expect(url).toHaveValue("http://localhost:8080");
+    expect(screen.getByLabelText("Timeout")).toHaveValue(15);
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.getByRole("button", { name: "Save" })).toBeDisabled();
+  });
+
+  it("keeps the raw input after failure and clears it on a successful Ctrl+S normalized back to the original value", async () => {
+    const settings = makeSettings();
+    const onSave = vi.fn().mockRejectedValueOnce(new Error("write failed")).mockResolvedValue(settings);
+    const onNotify = vi.fn();
+    render(<SettingsPanel standalone initialCategory="terminal" settings={settings} language="en" onSave={onSave}
+      onOpenData={vi.fn()} onNotify={onNotify} dataDir="" />);
+    const size = screen.getByLabelText("Size");
+    fireEvent.change(size, { target: { value: "99" } });
+    fireEvent.keyDown(size, { key: "s", ctrlKey: true });
+    await waitFor(() => expect(onNotify).toHaveBeenCalledWith("Error: write failed", "error"));
+    expect(onSave.mock.calls[0][0].terminal.fontSize).toBe(14);
+    expect(size).toHaveValue(99);
+    expect(screen.getByRole("button", { name: "Save changes" })).toBeEnabled();
+    fireEvent.keyDown(size, { key: "s", ctrlKey: true });
+    await waitFor(() => expect(size).toHaveValue(14));
+    expect(screen.getByRole("button", { name: "Save" })).toBeDisabled();
+  });
+
+  it.each([true, false])("joins a pending save from the close prompt (edited again=%s)", async editedAgain => {
+    const settings = makeSettings();
+    const { onSave, finish } = pendingSave();
+    let saveBeforeClose!: () => Promise<boolean>;
+    render(<SettingsPanel standalone initialCategory="connections" settings={settings} language="en" onSave={onSave}
+      onOpenData={vi.fn()} onDirtyChange={(_, save) => { saveBeforeClose = save; }} dataDir="" />);
+    const timeout = screen.getByLabelText("Timeout");
+    fireEvent.change(timeout, { target: { value: "30" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+    if (editedAgain) fireEvent.change(timeout, { target: { value: "44" } });
+    const closing = saveBeforeClose();
+    expect(onSave).toHaveBeenCalledOnce();
+    await finish(new types.AppSettings({ ...settings, connectionTimeout: 30 }));
+    expect(await closing).toBe(!editedAgain);
+    expect(timeout).toHaveValue(editedAgain ? 44 : 30);
+  });
+
+  it("keeps later edits and unrelated pushes while waiting, without closing or submitting twice", async () => {
+    const settings = makeSettings();
+    const { onSave, finish } = pendingSave();
+    let saveBeforeClose!: () => Promise<boolean>;
+    const panel = (value: types.AppSettings) => (
+      <SettingsPanel standalone initialCategory="connections" settings={value} language="en" onSave={onSave} onOpenData={vi.fn()}
+        onDirtyChange={(_, save) => { saveBeforeClose = save; }} dataDir="" />
+    );
+    const { rerender } = render(panel(settings));
+    const timeout = screen.getByLabelText("Timeout");
+    fireEvent.change(timeout, { target: { value: "0" } });
+    let closing!: Promise<boolean>;
+    act(() => { closing = saveBeforeClose(); });
+    fireEvent.change(timeout, { target: { value: "44" } });
+    fireEvent.keyDown(timeout, { key: "s", ctrlKey: true });
+    expect(onSave).toHaveBeenCalledTimes(1);
+    rerender(panel(new types.AppSettings({ ...settings, keepAliveIntervalSec: 60 })));
+    await finish(settings);
+    expect(await closing).toBe(false);
+    expect(timeout).toHaveValue(44);
+    expect(screen.getByLabelText(/SSH KeepAlive/i)).toHaveValue(60);
+    expect(screen.queryByRole("alert")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Discard" }));
+    expect(timeout).toHaveValue(15);
+    expect(screen.getByLabelText(/SSH KeepAlive/i)).toHaveValue(60);
+  });
+
+  it("still reports a genuine concurrent edit after the save echo", async () => {
+    const settings = makeSettings();
+    const { onSave, finish } = pendingSave();
+    const panel = (value: types.AppSettings) => (
+      <SettingsPanel standalone initialCategory="connections" settings={value} language="en" onSave={onSave} onOpenData={vi.fn()} dataDir="" />
+    );
+    const { rerender } = render(panel(settings));
+    const timeout = screen.getByLabelText("Timeout");
+    fireEvent.change(timeout, { target: { value: "30" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+    const saved = new types.AppSettings({ ...settings, connectionTimeout: 30 });
+    rerender(panel(saved));
+    fireEvent.change(timeout, { target: { value: "45" } });
+    rerender(panel(settings));
+    await finish(saved);
+    expect(timeout).toHaveValue(45);
+    expect(screen.getByRole("alert")).toHaveTextContent("connectionTimeout");
+    fireEvent.click(screen.getByRole("button", { name: "Use saved values" }));
+    expect(timeout).toHaveValue(15);
+  });
+});
 
 describe("SettingsPanel standalone two-column layout", () => {
   beforeEach(() => {

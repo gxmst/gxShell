@@ -47,6 +47,7 @@ interface MarkdownViewerProps {
   filePath?: string;
   remotePath?: string;
   sessionId?: string;
+  resolveRemoteSession?: (publish?: boolean) => Promise<string>;
   active?: boolean;
   visible?: boolean;
   locale?: string;
@@ -54,6 +55,7 @@ interface MarkdownViewerProps {
   onNotify?: (text: string, tone?: 'info' | 'error' | 'success') => void;
   onOpenMarkdownFile?: (target: MarkdownOpenTarget) => void;
   onDirtyChange?: (dirty: boolean, save: () => Promise<boolean>) => void;
+  onDraftChange?: (text: string | null, eol: Eol) => void;
   documentId?: string;
   readingIdentity?: string;
   onOutlineChange?: (documentId: string, outline: DocumentOutline | null) => void;
@@ -122,6 +124,7 @@ export default function MarkdownViewer({
   filePath,
   remotePath,
   sessionId,
+  resolveRemoteSession,
   active,
   visible,
   locale = 'en',
@@ -129,6 +132,7 @@ export default function MarkdownViewer({
   onNotify,
   onOpenMarkdownFile,
   onDirtyChange,
+  onDraftChange,
   documentId,
   readingIdentity,
   onOutlineChange,
@@ -207,6 +211,7 @@ export default function MarkdownViewer({
   const [restorePreview, setRestorePreview] = useState<{
     backup: types.RemoteFile;
     content: string;
+    eol: Eol;
     backupVersion: string;
     targetVersion: string;
   } | null>(null);
@@ -316,7 +321,7 @@ export default function MarkdownViewer({
     setBackupsOpen(false);
     setRestorePreview(null);
     setRestoreBusy(false);
-    restoringRef.current = false;
+    return () => { restoringRef.current = false; };
   }, [documentKey, source, displayPath, sessionId]);
 
   useLayoutEffect(() => {
@@ -412,13 +417,23 @@ export default function MarkdownViewer({
     viewer.style.removeProperty('--md-live-scale');
   }, [zoom]);
 
-  const loadFile = useCallback(async () => {
+  // Recheck the native window's original route for explicit reads and
+  // restores. Publishing a replacement here would reset the active preview.
+  const resolveForAction = async () => {
+    const id = resolveRemoteSession ? await resolveRemoteSession(false) : sessionId;
+    if (!id) throw new Error(t(lang, 'transferReconnectFirst'));
+    return id;
+  };
+
+  const loadFile = useCallback(async (lookup?: () => Promise<string>) => {
     const generation = ++loadGenerationRef.current;
     try {
       setLoading(true);
+      const readSession = lookup ? await lookup() : sessionId || '';
+      if (generation !== loadGenerationRef.current) return;
       if (pdfMode) {
         setPdfURL(source === 'remote'
-          ? remotePDFURL(sessionId || '', remotePath || '')
+          ? remotePDFURL(readSession, remotePath || '')
           : localPDFURL(filePath || ''));
         setContent('');
         draftRef.current = '';
@@ -428,7 +443,7 @@ export default function MarkdownViewer({
         return;
       }
       const loaded = source === 'remote'
-        ? await ReadRemoteTextFile(sessionId || '', remotePath || '')
+        ? await ReadRemoteTextFile(readSession, remotePath || '')
         : await ReadLocalFile(filePath || '');
       if (generation !== loadGenerationRef.current) return;
       const text = loaded.content;
@@ -446,12 +461,18 @@ export default function MarkdownViewer({
       draftRef.current = normalized;
       setDraft(normalized);
       setError('');
-    } catch (err: any) {
-      if (generation === loadGenerationRef.current) setError(err.toString());
+    } catch (err) {
+      if (generation !== loadGenerationRef.current) return;
+      // A failed reload must leave the open draft available for retry.
+      if (lookup) throw err;
+      setError(String(err));
     } finally {
       if (generation === loadGenerationRef.current) setLoading(false);
     }
   }, [source, filePath, remotePath, sessionId, pdfMode]);
+
+  const reloadFile = () => loadFile(resolveRemoteSession ? resolveForAction : undefined)
+    .catch(err => onNotify?.(documentErrorMessage(err, lang), 'error'));
 
   useEffect(() => {
     const sameDocument = loadedDocumentRef.current === documentKey;
@@ -473,6 +494,11 @@ export default function MarkdownViewer({
   }, [documentKey, loadFile]);
 
   const dirty = editing && (draft.length !== content.length || draft !== content || eol !== loadedEol);
+  useLayoutEffect(() => {
+    if (!dirty || !onDraftChange) return;
+    onDraftChange(draft, eol);
+    return () => onDraftChange(null, eol);
+  }, [draft, dirty, eol, onDraftChange]);
 
   useEffect(() => {
     if (!editing || !splitPreview || !isVisible) return;
@@ -653,10 +679,19 @@ export default function MarkdownViewer({
         // while a worker was parsing. Newer edits stay in draftRef/eolRef.
         const payload = applyEol(snapshot.draft, snapshot.eol);
         const expectedVersion = expectedVersionOverride ?? loadedVersionRef.current;
+        let writeSession = target.sessionId;
+        if (target.source === 'remote' && resolveRemoteSession) {
+          writeSession = await resolveRemoteSession();
+          if (controller.signal.aborted || documentTargetRef.current.key !== documentKey) return false;
+          if (!writeSession || !expectedVersion) {
+            onNotify?.(t(lang, !writeSession ? 'documentReconnectRequired' : 'documentVersionMissing'), 'error');
+            return false;
+          }
+        }
         const result = target.source === 'remote'
           ? createBackup
-            ? await WriteRemoteTextFileWithBackup(target.sessionId, target.path, payload, expectedVersion, true)
-            : await WriteRemoteTextFile(target.sessionId, target.path, payload, expectedVersion)
+            ? await WriteRemoteTextFileWithBackup(writeSession, target.path, payload, expectedVersion, true)
+            : await WriteRemoteTextFile(writeSession, target.path, payload, expectedVersion)
           : await WriteLocalFile(target.path, payload, expectedVersion);
 
         if (controller.signal.aborted || documentTargetRef.current.key !== documentKey) return false;
@@ -708,7 +743,7 @@ export default function MarkdownViewer({
   const reloadConflict = () => {
     setConflictVersion(null);
     // Deliberate: the user chose the version on disk over their draft.
-    void loadFile();
+    void reloadFile();
   };
 
   const overwriteConflict = async () => {
@@ -739,7 +774,9 @@ export default function MarkdownViewer({
     setBackupsOpen(true);
     setBackupsLoading(true);
     try {
-      const list = await ListRemoteBackups(target.sessionId, target.path);
+      const id = await resolveForAction();
+      if (documentTargetRef.current !== target) return;
+      const list = await ListRemoteBackups(id, target.path);
       if (documentTargetRef.current === target) setBackups(list || []);
     } catch (err) {
       onNotify?.(documentErrorMessage(err, lang), 'error');
@@ -755,10 +792,15 @@ export default function MarkdownViewer({
     setBackupsOpen(false);
     const targetVersion = loadedVersionRef.current;
     try {
-      const loaded = await ReadRemoteBackup(target.sessionId, target.path, backup.path);
+      const id = await resolveForAction();
+      if (documentTargetRef.current !== target) return;
+      const loaded = await ReadRemoteBackup(id, target.path, backup.path);
       if (documentTargetRef.current !== target || loadedVersionRef.current !== targetVersion) return;
       if (editingRef.current && (draftRef.current !== content || eolRef.current !== loadedEol)) return;
-      setRestorePreview({ backup, content: toLf(loaded.content), targetVersion, backupVersion: loaded.version });
+      setRestorePreview({
+        backup, content: toLf(loaded.content), eol: detectEol(loaded.content),
+        targetVersion, backupVersion: loaded.version,
+      });
     } catch (err) {
       onNotify?.(documentErrorMessage(err, lang), 'error');
     }
@@ -771,8 +813,10 @@ export default function MarkdownViewer({
     restoringRef.current = true;
     setRestoreBusy(true);
     try {
+      const id = await resolveForAction();
+      if (!restoringRef.current || documentTargetRef.current !== target || loadedVersionRef.current !== restorePreview.targetVersion) return;
       const restored = await RestoreRemoteBackup(
-        target.sessionId, target.path, restorePreview.backup.path, restorePreview.targetVersion, restorePreview.backupVersion,
+        id, target.path, restorePreview.backup.path, restorePreview.targetVersion, restorePreview.backupVersion,
       );
       if (documentTargetRef.current !== target) return;
       if (restored.conflict) {
@@ -803,9 +847,12 @@ export default function MarkdownViewer({
     }
   };
 
-  useEffect(() => {
-    dirtyCallbackRef.current?.(dirty, () => saveRef.current());
-  }, [dirty]);
+  // Undo can match the old content while a different snapshot is being written.
+  // Keep the close guard until the saved version and the draft can be compared.
+  const needsCloseGuard = dirty || saving;
+  useLayoutEffect(() => {
+    dirtyCallbackRef.current?.(needsCloseGuard, () => saveRef.current());
+  }, [needsCloseGuard]);
 
   useEffect(() => () => {
     dirtyCallbackRef.current?.(false, () => Promise.resolve(false));
@@ -1470,7 +1517,7 @@ export default function MarkdownViewer({
         )}
         {pdfMode ? (
           <>
-            <button onClick={() => { beforeLayoutChange(); void loadFile(); }} className="markdown-viewer-tbtn" title={t(lang, 'refresh')}>
+            <button onClick={() => { beforeLayoutChange(); void reloadFile(); }} className="markdown-viewer-tbtn" title={t(lang, 'refresh')}>
               <RefreshCw size={15} />
             </button>
             <button onClick={onClose} className="markdown-viewer-tbtn" title={t(lang, 'close')}>
@@ -1501,7 +1548,7 @@ export default function MarkdownViewer({
             <button onClick={startEdit} className="markdown-viewer-tbtn" title={t(lang, 'documentEdit')}>
               <Pencil size={15} />
             </button>
-            <button onClick={() => { beforeLayoutChange(); void loadFile(); }} className="markdown-viewer-tbtn" title={t(lang, 'refresh')}>
+            <button onClick={() => { beforeLayoutChange(); void reloadFile(); }} className="markdown-viewer-tbtn" title={t(lang, 'refresh')}>
               <RefreshCw size={15} />
             </button>
             <button onClick={onClose} className="markdown-viewer-tbtn" title={t(lang, 'close')}>
@@ -1718,6 +1765,8 @@ export default function MarkdownViewer({
           rightLabel={t(lang, 'diffDraft')}
           oldText={content}
           newText={draft}
+          oldEol={loadedEol}
+          newEol={eol}
           locale={lang}
           allowBackupOption={source === 'remote'}
           defaultCreateBackup={source === 'remote'}
@@ -1738,6 +1787,8 @@ export default function MarkdownViewer({
           rightLabel={restorePreview.backup.name}
           oldText={content}
           newText={restorePreview.content}
+          oldEol={loadedEol}
+          newEol={restorePreview.eol}
           locale={lang}
           confirmBusy={restoreBusy || dirty || saving}
           onClose={() => { if (!restoringRef.current) setRestorePreview(null); }}

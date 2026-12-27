@@ -54,6 +54,7 @@ type Manager struct {
 	transferMu   sync.Mutex
 	transfers    map[string]*transferJob
 	partCleanups map[string]bool
+	promotions   sync.Map // destination keys held during final validation and publication
 	bandwidth    transferBandwidth
 }
 
@@ -63,6 +64,10 @@ type transferJob struct {
 	sessionID         string
 	runtimeID         string
 	profileID         string
+	endpointID        string
+	host              string
+	port              int
+	username          string
 	generation        uint64
 	path              string
 	direction         string
@@ -71,12 +76,16 @@ type transferJob struct {
 	// in memory only; transfer history never persists these paths to disk.
 	sourcePath string
 	targetPath string
-	overwrite  bool
-	retryable  bool
-	ctx        context.Context
-	cancel     context.CancelFunc
-	once       sync.Once
-	cancelled  atomic.Bool
+	// Only the worker reads or writes the source identity. It is published
+	// with the terminal event, never with concurrent progress or pause events.
+	sourceVersion string
+	sourceSHA256  string
+	overwrite     bool
+	retryable     bool
+	ctx           context.Context
+	cancel        context.CancelFunc
+	once          sync.Once
+	cancelled     atomic.Bool
 	// lifecycleMu makes event ordering explicit. sequence is monotonic and a
 	// terminal status permanently fences all later pause/progress events.
 	lifecycleMu sync.Mutex
@@ -391,8 +400,17 @@ func (m *Manager) evictLRULocked() {
 // mutex is dropped as well: session IDs are never reused, so without this the
 // createMu map grows by one entry per connection for the life of the process.
 func (m *Manager) InvalidateClient(sessionID string) {
+	m.invalidateClient(sessionID, nil)
+}
+
+// An error from an older operation must not evict a reconnected client.
+func (m *Manager) invalidateClient(sessionID string, failed *sftp.Client) {
 	m.mu.Lock()
 	cc, ok := m.cache[sessionID]
+	if failed != nil && (!ok || cc.client != failed) {
+		m.mu.Unlock()
+		return
+	}
 	if ok {
 		cc.closing = true
 		delete(m.cache, sessionID)
@@ -452,13 +470,7 @@ func (m *Manager) beginTransfer(sessionID, transferPath, direction string) *tran
 		cancel:    cancel,
 		startedAt: time.Now(),
 	}
-	if provider, ok := m.sessions.(sshSessionInfoProvider); ok {
-		if info, err := provider.Get(sessionID); err == nil {
-			job.runtimeID = info.RuntimeID
-			job.profileID = info.ProfileID
-			job.generation = info.Generation
-		}
-	}
+	m.bindTransferSession(job)
 	m.transferMu.Lock()
 	if m.transfers == nil {
 		m.transfers = make(map[string]*transferJob)
@@ -467,6 +479,20 @@ func (m *Manager) beginTransfer(sessionID, transferPath, direction string) *tran
 	m.transferMu.Unlock()
 	m.emitTransfer(job, "started", 0, 0, nil)
 	return job
+}
+
+func (m *Manager) bindTransferSession(job *transferJob) {
+	if provider, ok := m.sessions.(sshSessionInfoProvider); ok {
+		if info, err := provider.Get(job.sessionID); err == nil {
+			job.runtimeID = info.RuntimeID
+			job.profileID = info.ProfileID
+			job.endpointID = info.EndpointID
+			job.host = info.Host
+			job.port = info.Port
+			job.username = info.Username
+			job.generation = info.Generation
+		}
+	}
 }
 
 // setTransferPaths publishes the paths used by a transfer. It is separate
@@ -517,6 +543,33 @@ func (m *Manager) claimPart(job *transferJob, partPath string) error {
 	job.partPath = partPath
 	job.partKey = key
 	return nil
+}
+
+var errDestinationBusy = errors.New("another transfer is updating this destination")
+
+// Remote saves, copies and archive creation have no transfer job of their own.
+// Bind the same endpoint identity used by concurrent uploads to this server.
+func (m *Manager) claimRemotePromotion(sessionID, destination string) (func(), error) {
+	job := &transferJob{sessionID: sessionID, direction: "upload"}
+	m.bindTransferSession(job)
+	return m.claimPromotion(job, destination)
+}
+
+// Different sources have different partial files. Two windows can therefore
+// finish staging independently, but only one may check and replace a given
+// destination at a time. Archive merges use the same claim as uploads.
+func (m *Manager) claimPromotion(job *transferJob, destination string) (func(), error) {
+	key, err := transferPartKey(destination, job.direction)
+	if err != nil {
+		return nil, err
+	}
+	if job.direction == "upload" {
+		key += "\x00" + job.remoteIdentity()
+	}
+	if _, busy := m.promotions.LoadOrStore(key, struct{}{}); busy {
+		return nil, errDestinationBusy
+	}
+	return func() { m.promotions.Delete(key) }, nil
 }
 
 // partsInUse is the set of temp files live transfers are writing. Callers use it
@@ -598,9 +651,9 @@ func (m *Manager) emitTransferWithFields(job *transferJob, status string, done, 
 		eta = float64(total-done) / speed
 	}
 	sourcePath, targetPath, overwrite, retryable := job.sourcePath, job.targetPath, job.overwrite, job.retryable
-	if errors.Is(err, ErrOverwriteRequired) {
-		// A policy conflict is actionable in the overwrite dialog, but blindly
-		// retrying it would only reproduce the same conflict forever.
+	if errors.Is(err, ErrOverwriteRequired) || errors.Is(err, errRetrySourceChanged) {
+		// Resolve a conflict in the original dialog, or select the new source
+		// in the file browser instead of retrying this secondary failure.
 		retryable = false
 	}
 	job.metricsMu.Unlock()
@@ -609,6 +662,10 @@ func (m *Manager) emitTransferWithFields(job *transferJob, status string, done, 
 		"sessionId":  job.sessionID,
 		"runtimeId":  job.runtimeID,
 		"profileId":  job.profileID,
+		"endpointId": job.endpointID,
+		"host":       job.host,
+		"port":       job.port,
+		"username":   job.username,
 		"generation": job.generation,
 		"sequence":   sequence,
 		"path":       job.path,
@@ -632,6 +689,10 @@ func (m *Manager) emitTransferWithFields(job *transferJob, status string, done, 
 		// Keep finished for compatibility with older frontend builds while the
 		// richer status field carries the actual terminal outcome.
 		event["finished"] = true
+		if retryable && status != "succeeded" {
+			event["sourceVersion"] = job.sourceVersion
+			event["sourceSHA256"] = job.sourceSHA256
+		}
 	}
 	if err != nil {
 		event["error"] = err.Error()

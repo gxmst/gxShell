@@ -110,8 +110,9 @@ export function SettingsWindow() {
   }, []);
 
   const handleSave = useCallback(async (next: types.AppSettings) => {
-    await UpdatePreferences(next);
+    const saved = await UpdatePreferences(next);
     notify(t(next.language || lang, "settingsSaved"), "success");
+    return saved;
   }, [lang, notify]);
 
   return (

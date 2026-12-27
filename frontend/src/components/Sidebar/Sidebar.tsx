@@ -3,13 +3,16 @@ import clsx from "clsx";
 import { ArrowUpRight, Bot, ChevronDown, ChevronRight, Clock, Edit3, FileText, Folder, FolderOpen, MoreHorizontal, PanelLeftClose, PanelLeftOpen, Play, Plus, Search, Server, Settings, Star, Trash2, X, Zap } from "lucide-react";
 import { types } from "../../../wailsjs/go/models";
 import { TraceRoute, PingHost, UpdateSidebarLayout } from "../../../wailsjs/go/app/App";
-import type { AutomationActivityRecord, AutomationIndicator, Drawer, RecentMarkdownItem, Tab, Toast } from "../../types";
+import type { AutomationActivityRecord, AutomationIndicator, Drawer, RecentMarkdownItem, RunbookLaunch, Tab, Toast } from "../../types";
 import type { AppContextMenu } from "../../hooks/useTerminal";
 import { drawerIcon } from "../../constants";
 import { stateClass } from "../../utils/format";
+import { isHostTerminal, isRemoteSession, matchesEndpoint } from "../../utils/sessionIdentity";
 import { handleTabKeyDown } from "../../utils/tabNavigation";
 import { t, navLabel } from "../../i18n";
 import { DocumentPanel } from "./DocumentPanel";
+import { HostScopeButton } from "../TabBar/HostScopeButton";
+import { tabHostKey } from "../TabBar/tabLayout";
 import type { DocumentOutline } from "../../utils/documentPresentation";
 import { MonitorPanel } from "../MonitorPanel/MonitorPanel";
 import { FleetOverview } from "../MonitorPanel/FleetOverview";
@@ -140,12 +143,13 @@ export function Sidebar(props: {
   onOpenTerminalInDir?: (sessionId: string, path: string) => boolean | void | Promise<boolean | void>;
   onNotify: (text: string, tone?: Toast["tone"]) => void;
   onRunCommand: (command: types.CommandTemplate) => void;
+  onOpenRunbooks?: (launch: RunbookLaunch) => void;
   onRunCommandInSession: (command: types.CommandTemplate, sessionId: string) => void;
   onRunCommandAll: (command: types.CommandTemplate) => void;
   onEditCommand: (command: types.CommandTemplate) => void;
   onDeleteCommand: (id: string) => void;
   onNewCommand: () => void;
-  onSaveSettings: (settings: types.AppSettings) => void | Promise<void>;
+  onSaveSettings: (settings: types.AppSettings) => void | Promise<void | types.AppSettings>;
   onOpenSettingsWindow?: () => void;
   onSelectTab?: (id: string) => void;
   onOpenSessionPanel?: (kind: "sftp" | "monitor", tab: Tab) => void;
@@ -157,6 +161,9 @@ export function Sidebar(props: {
   getTerminalLines: (id: string, lineCount: number) => string;
   activeTabId: string;
   tabs: Tab[];
+  mainTabs?: Tab[];
+  hostScope?: string;
+  onHostScopeChange?: (scope: string) => void;
   profileStates?: Record<string, { state: string; count: number; error?: string }>;
   detectedOsMap?: Record<string, ServerOsType>;
   activityHistory?: AutomationActivityRecord[];
@@ -199,7 +206,7 @@ export function Sidebar(props: {
   });
   const [monitorView, setMonitorView] = useState<"current" | "fleet">("current");
   const connectedSshTabs = useMemo(
-    () => (props.tabs || []).filter((tab) => !tab.local && tab.type !== "markdown" && tab.state === "connected"),
+    () => props.tabs.filter(isRemoteSession),
     [props.tabs],
   );
   const showFleetSwitch = connectedSshTabs.length >= 2;
@@ -380,7 +387,8 @@ export function Sidebar(props: {
 
   const isMonitor = props.drawer === "monitor";
   const activePrimary = primaryForDrawer(props.drawer);
-  const canBrowseRemote = !!props.active && props.active.type !== "markdown" && !props.active.local && props.active.state === "connected";
+  const canBrowseRemote = isRemoteSession(props.active);
+  const currentServer = props.active && isHostTerminal(props.active) ? props.active : undefined;
   const hasAutomationActivity = useMemo(
     () => Object.values(props.automationByProfile || {}).some((activity) => activity.phase === "started"),
     [props.automationByProfile]
@@ -428,7 +436,9 @@ export function Sidebar(props: {
   const renderServerRow = (profile: types.Profile) => {
     const automation = props.automationByProfile?.[profile.id];
     const session = props.profileStates?.[profile.id];
-    const isActiveTab = !!props.active && !props.active.local && props.active.profileId === profile.id;
+    const mainTab = props.mainTabs?.find((tab) => tab.profileId === profile.id && matchesEndpoint(tab, profile) && tabHostKey(tab));
+    const scope = mainTab && tabHostKey(mainTab);
+    const isActiveTab = !!props.active && !props.active.local && props.active.profileId === profile.id && matchesEndpoint(props.active, profile);
     const isConnected = session?.state === "connected";
     const osType = detectServerOs(profile, props.detectedOsMap?.[profile.id]);
     const statusLabel = session?.state === "connected"
@@ -443,6 +453,18 @@ export function Sidebar(props: {
     const sessionCountTitle = session?.count
       ? t(lang, session.count === 1 ? "activeSessionCountOne" : "activeSessionCountMany", { count: String(session.count) })
       : undefined;
+    const count = session?.count ? <span className="server-session-count" title={sessionCountTitle}>{session.count}</span> : null;
+    const scopeButton = scope && props.onHostScopeChange && (
+      <HostScopeButton
+        host={profile.name || profile.host}
+        scope={scope}
+        selected={props.hostScope === scope}
+        onChange={props.onHostScopeChange}
+        lang={lang}
+      >
+        {count}
+      </HostScopeButton>
+    );
     const fullTarget = `${profile.username}@${profile.host}:${profile.port}`;
     return (
       <div
@@ -466,7 +488,7 @@ export function Sidebar(props: {
             <div className="server-title-line">
               <div className="server-title-group">
                 <div className="server-title">{profile.name || profile.host}</div>
-                {!!session?.count && <span className="server-session-count" title={sessionCountTitle}>{session.count}</span>}
+                {!scopeButton && count}
                 {profile.favorite && <Star size={10} className="server-favorite-indicator" />}
               </div>
               {automation && <span className={clsx("automation-badge", `automation-${automation.source}`, automation.phase === "started" && "automation-running", automation.phase === "failed" && "automation-failed")}>{automation.source.toUpperCase()}</span>}
@@ -479,6 +501,7 @@ export function Sidebar(props: {
             </div>
           </div>
         </button>
+        {scopeButton}
         {props.onRevokeCliTrust && (
           <CliTrustIndicator
             profile={profile}
@@ -775,7 +798,7 @@ export function Sidebar(props: {
                   />
                 ) : (
                   <MonitorPanel
-                    active={props.active}
+                    active={currentServer}
                     locale={lang}
                     collapsed={monitorCollapsed}
                     onExpand={() => {
@@ -783,11 +806,11 @@ export function Sidebar(props: {
                       try { localStorage.setItem(MONITOR_COLLAPSED_KEY, "false"); } catch {}
                     }}
                     onStart={props.onStartMonitor}
-                    onCpuClick={props.active ? () => openFloat("cpu") : undefined}
-                    onPingClick={props.active ? () => openFloat("path") : undefined}
-                    onNetworkClick={props.active ? () => openFloat("network") : undefined}
-                    onDiskClick={props.active ? () => openFloat("disk") : undefined}
-                    onMemClick={props.active ? () => openFloat("memory") : undefined}
+                    onCpuClick={currentServer ? () => openFloat("cpu") : undefined}
+                    onPingClick={currentServer ? () => openFloat("path") : undefined}
+                    onNetworkClick={currentServer ? () => openFloat("network") : undefined}
+                    onDiskClick={currentServer ? () => openFloat("disk") : undefined}
+                    onMemClick={currentServer ? () => openFloat("memory") : undefined}
                   />
                 )}
               </div>
@@ -803,7 +826,7 @@ export function Sidebar(props: {
             busy={props.markdownSiblingsBusy} error={props.markdownSiblingsError}
             outline={props.documentOutline}
             recent={props.recentMarkdown || []} collapsed={props.collapsed} language={lang}
-            host={props.profiles.find((profile) => profile.id === props.active?.profileId)?.host}
+            host={props.active?.host || props.profiles.find((profile) => profile.id === props.active?.profileId)?.host}
             onOpen={props.onOpenMarkdownFile} onPick={props.onPickTextFile} onRefresh={props.onRefreshMarkdownSiblings}
             onOpenRecent={props.onOpenRecentMarkdown} onRemoveRecent={props.onRemoveRecentMarkdown}
           />}
@@ -833,7 +856,7 @@ export function Sidebar(props: {
                   still be on screen (and confirmable) while host B is showing.
                   Remounting per session removes that whole class of leak. */}
               <div className="tool-panel-body" key={`${props.drawer}:${props.active?.id || ""}`}>
-                {props.drawer === "commands" && <CommandPanel commands={props.commands} tabs={props.tabs} active={props.active} locale={lang} onRun={props.onRunCommand} onRunInSession={props.onRunCommandInSession} onRunAll={props.onRunCommandAll} onEdit={props.onEditCommand} onDelete={props.onDeleteCommand} onNew={props.onNewCommand} />}
+                {props.drawer === "commands" && <CommandPanel commands={props.commands} tabs={props.tabs} active={props.active} locale={lang} onOpenRunbooks={props.onOpenRunbooks} onRun={props.onRunCommand} onRunInSession={props.onRunCommandInSession} onRunAll={props.onRunCommandAll} onEdit={props.onEditCommand} onDelete={props.onDeleteCommand} onNew={props.onNewCommand} />}
                 {props.drawer === "tunnels" && <TunnelPanel active={props.active} locale={lang} onNotify={notifyForSession} />}
                 {props.drawer === "logs" && <LogsPanel locale={lang} onOpenLog={props.onOpenLog} activities={props.activityHistory || []} />}
                 {props.drawer === "containers" && <ContainerPanel active={props.active} locale={lang} onNotify={notifyForSession} onExecContainer={props.onExecContainer} />}
@@ -850,15 +873,15 @@ export function Sidebar(props: {
         {aiMounted && (
           <div className="tool-body-full ai-persistent-host" style={{ display: props.drawer === "ai" ? undefined : "none" }}>
             <Suspense fallback={<DrawerFallback />}>
-              <AiPanel locale={lang} onNotify={props.onNotify} getTerminalLines={props.getTerminalLines} activeTabId={props.activeTabId} tabs={props.tabs} />
+              <AiPanel locale={lang} onOpenRunbooks={props.onOpenRunbooks} onNotify={props.onNotify} getTerminalLines={props.getTerminalLines} activeTabId={props.activeTabId} tabs={props.tabs} />
             </Suspense>
           </div>
         )}
       </section>
 
-      {floats.path && props.active && (
+      {floats.path && currentServer && (
         <NetworkPathCard
-          sessionId={props.active.id}
+          sessionId={currentServer.id}
           initialLeft={floatLeft()}
           initialTop={60}
           locale={lang}
@@ -868,9 +891,9 @@ export function Sidebar(props: {
         />
       )}
 
-      {floats.memory && (
+      {floats.memory && currentServer && (
         <MemoryCard
-          sessionId={props.active?.id}
+          sessionId={currentServer.id}
           initialLeft={floatLeft()}
           initialTop={60}
           locale={lang}
@@ -878,11 +901,11 @@ export function Sidebar(props: {
         />
       )}
 
-      {(["cpu", "disk", "network"] as MonitorDetailKind[]).map((kind) => floats[kind] ? (
+      {currentServer && (["cpu", "disk", "network"] as MonitorDetailKind[]).map((kind) => floats[kind] ? (
         <MonitorDetailCard
           key={kind}
           kind={kind}
-          sessionId={props.active?.id}
+          sessionId={currentServer.id}
           initialLeft={floatLeft()}
           initialTop={kind === "cpu" ? 60 : kind === "disk" ? 90 : 120}
           locale={lang}

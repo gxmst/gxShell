@@ -24,7 +24,8 @@ try {
     window.smokeEmit = (name, data) => { for (const callback of events.get(name) || []) callback(data); };
     window.smokeClosed = []; window.smokeSaved = []; window.smokeFailSave = false;
     const settings = { themeName: 'Light', language: 'zh-CN', monitorEnabled: false, monitorIntervalSec: 5, connectionTimeout: 15, sidebarWidth: 290, sidebarSplitPct: 45, highlightLevel: 'off', highlightRules: [], restoreWorkspace: false, cliServerEnabled: false, updateCheckEnabled: false, ai: { provider: '', endpoint: '', apiKey: '', model: '' }, terminal: { fontFamily: 'Consolas', fontSize: 14, lineHeight: 1.25, scrollbackLines: 5000, cursorStyle: 'block', themeName: 'Light' } };
-    const profiles = ['db', 'web', 'cache'].map((id) => ({ id, name: `${id}-01`, host: `${id}.example.test`, username: 'ops', port: 22, group: 'Production', authType: 'agent', tunnels: [] }));
+    const hostIds = window.location.search === '?mixed' ? ['db', 'web'] : ['db', 'web', 'cache'];
+    const profiles = hostIds.map((id) => ({ id, name: `${id}-01`, host: `${id}.example.test`, username: 'ops', port: 22, group: 'Production', authType: 'agent', tunnels: [] }));
     let sessions = profiles.flatMap((profile) => Array.from({ length: 8 }, (_, index) => ({ id: `session-${profile.id}-${index}`, profileId: profile.id, instanceId: index ? `instance-${index}` : '', runtimeId: `profile:${profile.id}:${index}`, generation: 1, name: profile.name, state: 'connected', cols: 80, rows: 24 })));
     const app = {
       GetSettings: () => settings, UpdateSettings: (value) => Object.assign(settings, value), GetVersion: () => '1.8.0', GetAppInfo: () => ({ dataDir: 'isolated-data' }), GetStartupFile: () => '',
@@ -208,8 +209,94 @@ try {
   await page.waitForFunction(() => document.querySelector('.tab-list-toggle .tab-count').textContent.startsWith('+'));
   await assertLayout(5, 'session-cache-0');
   await assertTabCount(5);
+
+  // Recreate the mixed workspace from the review in a fresh document. Open
+  // the files after hydration so the third document is always tab 19.
+  await page.setViewportSize({ width: 900, height: 720 });
+  await page.goto(server.resolvedUrls.local[0] + '?mixed');
+  await page.waitForFunction(() => window.smokeReady && document.querySelector('.tab-list-toggle'));
+  await assertTabCount(16);
+  await page.evaluate(() => {
+    for (let index = 1; index <= 8; index++) window.smokeEmit('file:open-external', `/note-${index}.md`);
+  });
+  await assertTabCount(24);
+  const selected = (label) => page.getByRole('tab', { name: label, exact: true, selected: true });
+  const goToTerminal = async (label, id) => {
+    await page.keyboard.press('Control+k');
+    const palette = page.locator('.cmdk-global');
+    const search = palette.getByRole('combobox');
+    await search.fill('@' + label);
+    const result = palette.getByRole('option', { selected: true });
+    assert.equal(await result.getAttribute('aria-setsize'), '1', 'A numbered search matched multiple tabs');
+    assert.equal(await result.locator('.cmdk-item-title').textContent(), label);
+    await search.press('Enter');
+    await palette.waitFor({ state: 'hidden' });
+    await selected(label).waitFor();
+    assert.equal(await page.locator('.terminal-stage .terminal-host:not(.terminal-hidden)').getAttribute('data-tab-id'), id);
+  };
+  await goToTerminal('db-01 · 3', 'session-db-2');
+  await pick('db-01 · 2');
+  await pick('note-3.md');
+  const hosts = page.locator('.terminal-stage .terminal-host');
+  assert.equal(await hosts.nth(1).getAttribute('data-tab-id'), 'session-db-1');
+  assert.equal(await hosts.nth(18).getAttribute('data-tab-id'), await page.locator('.tab-active').getAttribute('data-tab-id'));
+  await page.keyboard.press('Control+Shift+e');
+  await selected('db-01 · 2').waitFor();
+  await page.keyboard.press('Control+Shift+e');
+  await selected('note-3.md').waitFor();
+  await page.locator('.markdown-viewer[data-active="true"]').waitFor();
+
+  const filter = page.getByRole('button', { name: '显示全部标签（当前只看 db-01）', exact: true });
+  const filterDb = async () => {
+    await pick('db-01 · 8');
+    const menu = await openAll();
+    await menu.getByRole('button', { name: '只看 db-01 的标签', exact: true }).click();
+    await menu.waitFor({ state: 'hidden' });
+    await filter.waitFor();
+    await selected('db-01 · 8').waitFor();
+  };
+  await filterDb();
+  await page.keyboard.press('Control+Tab');
+  await selected('db-01 · 1').waitFor();
+  await page.keyboard.press('Control+Shift+Tab');
+  await selected('db-01 · 8').waitFor();
+  await page.evaluate(() => {
+    window.smokeEmit('terminal:data', { sessionId: 'session-web-2', runtimeId: 'profile:web:2', generation: 1, data: 'New output' });
+    window.smokeEmit('terminal:disconnected', { id: 'session-web-3', runtimeId: 'profile:web:3', generation: 1, state: 'disconnected' });
+  });
+  const unread = allTabs.locator('.tab-unread-dot');
+  await unread.waitFor();
+  await allTabs.locator('.tab-hidden-issues').waitFor();
+  const summary = await allTabs.getAttribute('aria-description');
+  assert.match(summary, /有新输出的隐藏标签 1 个/);
+  assert.match(summary, /异常或断开的隐藏标签 1 个/);
+  await assertLayout(24, 'session-db-7');
+  await page.screenshot({ path: join(out, 'filtered-tabs.png') });
+  await goToTerminal('web-01 · 3', 'session-web-2');
+  await filter.waitFor({ state: 'hidden' });
+  await unread.waitFor({ state: 'hidden' });
+
+  await filterDb();
+  await tab('session-db-7').click({ button: 'right' });
+  await page.getByRole('menuitem', { name: '关闭其他标签', exact: true }).click();
+  await assertTabCount(17);
+  assert.deepEqual(await page.evaluate(() => window.smokeClosed), Array.from({ length: 7 }, (_, index) => 'session-db-' + index));
+  await selected('db-01 · 8').waitFor();
+  await filter.click();
+  await pick('note-3.md');
+  await pick('web-01 · 3');
   assert.deepEqual(errors, []);
-  console.log(JSON.stringify({ status: 'passed', mode: production ? 'production' : 'development', screenshots: out, checks: ['24 numbered terminals', 'equal-width tabs and overflow count', 'selecting a hidden tab preserves its group and width', 'keyboard focus follows an overflowed tab', 'server grouping and address search', 'drag reorder preserves numbering', '1440/900/540px layouts and compact pinned picker', 'close-right cancel and failed-save protection', 'save before bulk close', 'close-others preserves pinned tabs', 'resizing with five tabs preserves the active tab'] }));
+  console.log(JSON.stringify({
+    status: 'passed', mode: production ? 'production' : 'development', screenshots: out,
+    checks: [
+      '24 numbered terminals', 'equal-width tabs and overflow count', 'selecting a hidden tab preserves its group and width',
+      'keyboard focus follows an overflowed tab', 'server grouping and address search', 'drag reorder preserves numbering',
+      '1440/900/540px layouts and compact pinned picker', 'close-right cancel and failed-save protection', 'save before bulk close',
+      'close-others preserves pinned tabs', 'resizing with five tabs preserves the active tab',
+      '16 terminals and 8 files: exact numbered palette selection', 'last-used switch between tabs 2 and 19',
+      'host-scoped cycling and bulk close', 'hidden output and disconnect indicators', 'cross-host search clears the filter',
+    ],
+  }));
 } catch (error) {
   if (page) await page.screenshot({ path: join(out, 'failure.png') }).catch(() => undefined);
   console.error(JSON.stringify({ status: 'failed', screenshots: out }));

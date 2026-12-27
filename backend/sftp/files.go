@@ -269,10 +269,17 @@ func (m *Manager) WriteRemoteFileChecked(sessionID, remotePath string, data []by
 	tmpPath := target + ".gxshell-" + randomSuffix() + ".tmp"
 	defaultMode, err := writeRemoteFileAt(client, tmpPath, data)
 	if err != nil {
-		_ = client.Remove(tmpPath)
 		m.invalidateOnConnErr(sessionID, err)
 		return fmt.Errorf("write remote temporary file; original preserved: %w", err)
 	}
+	// A save and an upload to the same path must not both approve the same
+	// original version and then publish in succession.
+	unclaim, err := m.claimRemotePromotion(sessionID, target)
+	if err != nil {
+		_ = client.Remove(tmpPath)
+		return err
+	}
+	defer unclaim()
 	// Ownership first: chown clears the setuid and setgid bits, so the mode has
 	// to be applied after it or those bits are lost again.
 	if !owner.known {
@@ -447,6 +454,10 @@ func openPrivateRemoteFile(client *sftp.Client, remotePath string, flags int) (*
 	mode, err := protectRemoteFileHandle(dst)
 	if err != nil {
 		_ = dst.Close()
+		// Only an exclusive create gives this operation ownership of the name.
+		if flags&os.O_EXCL != 0 {
+			_ = client.Remove(remotePath)
+		}
 		return nil, 0, fmt.Errorf("protect remote temporary file: %w", err)
 	}
 	return dst, mode, nil
@@ -472,10 +483,15 @@ func protectRemoteFileHandle(dst privateRemoteFileHandle) (os.FileMode, error) {
 	return info.Mode().Perm(), nil
 }
 
+func remoteOperationUnsupported(err error) bool {
+	var status *sftp.StatusError
+	return errors.Is(err, sftp.ErrSSHFxOpUnsupported) || errors.As(err, &status) && status.FxCode() == sftp.ErrSSHFxOpUnsupported
+}
+
 func permanentRemoteMetadataError(err error) bool {
 	var status *sftp.StatusError
-	return errors.Is(err, os.ErrPermission) || errors.Is(err, sftp.ErrSSHFxPermissionDenied) || errors.Is(err, sftp.ErrSSHFxOpUnsupported) ||
-		(errors.As(err, &status) && (status.FxCode() == sftp.ErrSSHFxPermissionDenied || status.FxCode() == sftp.ErrSSHFxOpUnsupported))
+	return errors.Is(err, os.ErrPermission) || errors.Is(err, sftp.ErrSSHFxPermissionDenied) || remoteOperationUnsupported(err) ||
+		(errors.As(err, &status) && status.FxCode() == sftp.ErrSSHFxPermissionDenied)
 }
 
 func writeRemoteFileAt(client *sftp.Client, remotePath string, data []byte) (os.FileMode, error) {
@@ -485,11 +501,12 @@ func writeRemoteFileAt(client *sftp.Client, remotePath string, data []byte) (os.
 	}
 	_, writeErr := io.Copy(dst, bytes.NewReader(data))
 	closeErr := dst.Close()
-	if writeErr != nil {
-		return 0, writeErr
+	if writeErr == nil {
+		writeErr = closeErr
 	}
-	if closeErr != nil {
-		return 0, closeErr
+	if writeErr != nil {
+		_ = client.Remove(remotePath)
+		return 0, writeErr
 	}
 	return mode, nil
 }
@@ -527,6 +544,11 @@ func (m *Manager) CommitRemoteArchive(sessionID, temporary, destination string, 
 	if !info.Mode().IsRegular() || info.Size() == 0 {
 		return errors.New("archive output is missing or empty")
 	}
+	unclaim, err := m.claimRemotePromotion(sessionID, destination)
+	if err != nil {
+		return err
+	}
+	defer unclaim()
 	return replaceRemoteTemp(client, temporary, destination, overwrite)
 }
 
@@ -543,6 +565,9 @@ func replaceRemoteTemp(client *sftp.Client, tmpPath, remotePath string, overwrit
 			return client.Rename(tmpPath, remotePath)
 		}
 		if err := promoteRemoteNoReplace(client, tmpPath, remotePath); err != nil {
+			if isSFTPConnectionLoss(err) {
+				return err
+			}
 			// A destination created before the link is the same policy conflict as
 			// one observed before the transfer. Re-check so the CLI can return a
 			// stable overwrite_required outcome instead of a server-specific error.
@@ -575,6 +600,9 @@ func replaceRemoteTemp(client *sftp.Client, tmpPath, remotePath string, overwrit
 	}
 
 	if err := client.PosixRename(tmpPath, remotePath); err != nil {
+		if isSFTPConnectionLoss(err) {
+			return err
+		}
 		if fallbackErr := client.Rename(tmpPath, remotePath); fallbackErr != nil {
 			return fmt.Errorf("replace remote file: posix rename failed (%v); fallback rename failed without deleting original: %w", err, fallbackErr)
 		}
@@ -701,7 +729,9 @@ func replaceLocalTempWithFS(fs localReplacementFS, tmpPath, localPath string, ov
 		}
 		return fmt.Errorf("download destination changed to a non-regular file; restore original: %v", restoreErr)
 	}
-	if err := installLocalFile(fs, tmpPath, localPath, false); err != nil {
+	// Approval covered the file moved aside. A file created since then belongs
+	// to another writer and must survive both installation and rollback.
+	if err := promoteLocalNoReplaceWithFS(fs, tmpPath, localPath); err != nil {
 		if restoreErr := promoteLocalNoReplaceWithFS(fs, backupPath, localPath); restoreErr != nil {
 			return fmt.Errorf("promote completed download: %v; restore original from %s: %w", err, backupPath, restoreErr)
 		}

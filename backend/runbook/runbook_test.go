@@ -1,11 +1,72 @@
 package runbook
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 )
+
+func TestSearchSharesBudgetAcrossRoots(t *testing.T) {
+	dir := t.TempDir()
+	a, b := filepath.Join(dir, "large"), filepath.Join(dir, "small")
+	for _, root := range []string{a, b} {
+		if err := os.Mkdir(root, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := range maxScanFiles {
+		if err := os.WriteFile(filepath.Join(a, fmt.Sprintf("%03d.md", i)), []byte("other"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(b, "000.md"), []byte("needle"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	forward := SearchWithReport([]string{a, b}, "needle", 5)
+	reverse := SearchWithReport([]string{b, a}, "needle", 5)
+	if !reflect.DeepEqual(forward, reverse) || forward.ScannedFiles != maxScanFiles || !forward.Truncated || len(forward.Matches) != 1 {
+		t.Fatalf("inconsistent scan: %+v / %+v", forward, reverse)
+	}
+	if got := forward.Format(); !strings.Contains(got, "root-2 [000.md:1-1]") || !strings.Contains(got, "Scan truncated") || strings.Contains(got, dir) {
+		t.Fatalf("bad citation or coverage: %s", got)
+	}
+	exact := SearchWithReport([]string{a}, "missing", 5)
+	if exact.ScannedFiles != maxScanFiles || exact.Truncated || len(exact.Matches) != 0 {
+		t.Fatalf("exact budget is not truncation: %+v", exact)
+	}
+}
+
+func TestSearchReportsSkippedRootsAndDuplicateNames(t *testing.T) {
+	dir := t.TempDir()
+	var roots []string
+	for _, name := range []string{"a", "b"} {
+		root := filepath.Join(dir, name)
+		if err := os.Mkdir(root, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(root, "same.md"), []byte("hello"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		roots = append(roots, root)
+	}
+	roots = append(roots, filepath.Join(dir, "gone"))
+	report := SearchWithReport(roots, "hello", 2)
+	got := report.Format()
+	if report.ScannedFiles != 2 || report.Truncated || !strings.Contains(got, "Skipped roots: root-3") ||
+		!strings.Contains(got, "root-1 [same.md:1-1]") || !strings.Contains(got, "root-2 [same.md:1-1]") {
+		t.Fatal(got)
+	}
+	limited := SearchWithReport(roots, "hello", 1)
+	if limited.OmittedHits != 1 || limited.Truncated || len(limited.Matches) != 1 {
+		t.Fatal(limited.Format())
+	}
+	if got := SearchWithReport(roots, "unknown", 5).Format(); !strings.Contains(got, "Search incomplete") || strings.Contains(got, "no matching runbook excerpts found") {
+		t.Fatal(got)
+	}
+}
 
 func TestSearchAndReadSliceEnforcesAllowlist(t *testing.T) {
 	dir := t.TempDir()

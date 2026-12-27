@@ -58,10 +58,7 @@ func ValidateDiagnosis(service string, port int) error {
 }
 
 func (m *Manager) StartDiagnosis(parentContext context.Context, sessionID, profileID, target, language string, cfg ai.Config, service string, port int) (Run, error) {
-	if err := ValidateDiagnosis(service, port); err != nil {
-		return Run{}, err
-	}
-	return m.start(parentContext, sessionID, profileID, target, language, cfg, "service_diagnosis", service, port)
+	return m.StartForTarget(parentContext, InspectionTarget{SessionID: sessionID, ProfileID: profileID, Target: target}, language, cfg, "service_diagnosis", service, port)
 }
 
 func diagnosisInstructions(run Run) string {
@@ -71,7 +68,7 @@ func diagnosisInstructions(run Run) string {
 	if run.Workflow != "service_diagnosis" {
 		return ""
 	}
-	return fmt.Sprintf("Investigate why service %s on TCP port %d cannot be accessed. The port probe tests only 127.0.0.1 from inside the server. Never infer external reachability, firewall state, DNS or the port owner from a TCP connection alone. Differentiate failed/not-found service, absent listener, local refusal, and unknown external path. Do not assume the named service owns the specified port. ", run.Service, run.Port)
+	return fmt.Sprintf("Investigate why service %s on TCP port %d cannot be accessed. The service check must cite the latest status for the selected unit and may include logs for that unit. Discuss related units separately. The port probe tests only 127.0.0.1 from inside the server. Never infer external reachability, firewall state, DNS or the port owner from a TCP connection alone. Differentiate failed/not-found service, absent listener, local refusal, and unknown external path. Do not assume the named service owns the specified port. ", run.Service, run.Port)
 }
 
 func queryView(language, view string) string {

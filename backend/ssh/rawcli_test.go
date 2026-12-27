@@ -54,6 +54,34 @@ func TestAttachedCommandHasNoHostClient(t *testing.T) {
 	}
 }
 
+func TestAttachedTmuxClosesOnlyItsChannel(t *testing.T) {
+	p, known, _ := echoSSHServer(t)
+	m := NewManager(known, func(string, any) {}, nil)
+	t.Cleanup(m.Shutdown)
+	parent, err := m.Connect(p, 3, 120, 34)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	child, err := m.OpenAttachedCommand(ctx, parent.ID, AttachedCommand{Kind: "tmux", Name: "tmux · build", Command: "noop"})
+	cancel() // The request has finished. The child should remain usable.
+	if err != nil {
+		t.Fatal(err)
+	}
+	if child.AttachedKind != "tmux" || child.EndpointID != parent.EndpointID || !m.HasSession(child.ID) {
+		t.Fatalf("bad attached child: %+v", child)
+	}
+	if err := m.Disconnect(child.ID); err != nil {
+		t.Fatal(err)
+	}
+	if !m.HasSession(parent.ID) || m.HasSession(child.ID) {
+		t.Fatal("detaching closed the wrong session")
+	}
+	if err := m.Write(parent.ID, "still here"); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestRawCLIPagerPromptDetection(t *testing.T) {
 	positives := []string{
 		"interface GigabitEthernet0/0/1\r\n  ---- More ----",

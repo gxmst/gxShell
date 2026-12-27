@@ -50,3 +50,27 @@ func TestUTF8DecoderIsPassThrough(t *testing.T) {
 		t.Fatal("default UTF-8 path should not allocate a transformer")
 	}
 }
+
+func TestPumpChangesEncodingBetweenReads(t *testing.T) {
+	// Switch with a dangling GBK lead byte. It belongs to the old decoder,
+	// while the first byte after it starts a complete UTF-8 character.
+	const legacy = "\xd6\xd0\xce\xc4\x81"
+	const unicode = "中文😀"
+	reader := iotest.OneByteReader(strings.NewReader(legacy + unicode + "\xa4\xa4"))
+	read := 0
+	var result strings.Builder
+	PumpEncoded(reader, nil, func() string {
+		read++
+		switch {
+		case read <= len(legacy):
+			return "gbk"
+		case read <= len(legacy)+len(unicode):
+			return "utf-8"
+		default:
+			return "big5"
+		}
+	}, func(chunk string) { result.WriteString(chunk) })
+	if got := result.String(); got != "中文\ufffd中文😀中" {
+		t.Fatalf("decoded output = %q", got)
+	}
+}

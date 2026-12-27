@@ -3,6 +3,8 @@ declare global {
     AndroidBridge?: {
       saveExportFile?: (requestId: string, filename: string, content: string) => void;
       setLightTheme?: (light: boolean) => void;
+      getDisplayPreference?: (key: string) => string | null;
+      setDisplayPreference?: (key: string, value: string) => void;
     };
     onGxExportResult?: (requestId: string, status: ExportStatus) => void;
     onGxBack?: () => boolean;
@@ -39,6 +41,7 @@ export async function saveExportFile(filename: string, content: string): Promise
 
 export interface Profile {
   id: string;
+  endpointId?: string;
   name: string;
   group: string;
   host: string;
@@ -99,7 +102,13 @@ export interface CommandTemplate {
 export interface SessionInfo {
   id: string;
   profileId: string;
+  attachedKind?: string;
   generation?: number;
+  endpointId?: string;
+  host?: string;
+  username?: string;
+  port?: number;
+  color?: string;
   name: string;
   state: string;
   error?: string;
@@ -107,6 +116,25 @@ export interface SessionInfo {
   rows: number;
   startedAt: string;
 }
+
+export interface EndedSession extends SessionInfo {
+  endedAt: string;
+}
+
+type TerminalOutput = {
+  data: string;
+  generation?: number;
+  startOffset: number;
+  outputOffset: number;
+};
+
+export type TerminalFrame = TerminalOutput & {
+  sessionId: string;
+  subscriptionId: number;
+  replay?: boolean;
+  history?: boolean;
+  truncated?: boolean;
+};
 
 export interface ProcessInfo {
   user: string;
@@ -218,12 +246,57 @@ export class MobileApiError extends Error {
   }
 }
 
+// A disconnect event can precede a successful HTTP connect response.
+export class SessionEndedError extends Error {}
+
 export function sessionKey(session: SessionInfo): string {
-  return session.id + ":" + (session.generation ?? session.startedAt);
+  return session.id + ":" + (session.generation ?? session.startedAt) + ":" + (session.endpointId || "");
 }
 
-export function isContainerSession(session: SessionInfo): boolean {
-  return session.id.startsWith("exec-");
+export function matchesProfile(session: SessionInfo, profile: Profile): boolean {
+  if (session.profileId !== profile.id) return false;
+  if (session.endpointId || profile.endpointId) return session.endpointId === profile.endpointId;
+  // A legacy server may only supply the profile ID. Compare any additional
+  // coordinates it did supply before falling back to the original behavior.
+  return (!session.host || session.host === profile.host) && (!session.username || session.username === profile.username)
+    && (!session.port || session.port === profile.port);
+}
+
+export function sessionAddress(session: SessionInfo): string {
+  if (!session.host) return "";
+  const host = session.host.includes(":") && !session.host.startsWith("[") ? "[" + session.host + "]" : session.host;
+  return (session.username ? session.username + "@" : "") + host + ":" + (session.port || 22);
+}
+
+export interface CommandTarget {
+  generation?: number;
+  endpointId?: string;
+  profileEndpointId: string;
+  production: boolean;
+}
+
+export function isAttachedSession(session: SessionInfo): boolean {
+  return !!session.attachedKind || session.id.startsWith("exec-");
+}
+
+export interface TmuxSession {
+  key: string;
+  pane: string;
+  windows: number;
+  clients: number;
+  name: string;
+}
+
+export interface TmuxPreview {
+  session: TmuxSession;
+  output: string;
+}
+
+function tmuxRequest<T>(host: SessionInfo, action: "list" | "preview" | "attach", target?: Partial<TmuxSession>, signal?: AbortSignal) {
+  return request<T>(`/api/sessions/${encodeURIComponent(host.id)}/tmux/${action}`, {
+    method: "POST", signal,
+    body: JSON.stringify({ endpointId: host.endpointId, generation: host.generation, ...target }),
+  });
 }
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
@@ -288,16 +361,20 @@ export const api = {
     }),
 
   listSessions: () => request<SessionInfo[]>("/api/sessions"),
-  connect: (body: { profileId: string; password?: string; passphrase?: string; cols?: number; rows?: number }) =>
+  listTmux: (host: SessionInfo, signal: AbortSignal) => tmuxRequest<TmuxSession[]>(host, "list", undefined, signal),
+  previewTmux: (host: SessionInfo, key: string, signal: AbortSignal) => tmuxRequest<TmuxPreview>(host, "preview", { key }, signal),
+  attachTmux: (host: SessionInfo, { key, pane, name }: TmuxSession) => tmuxRequest<SessionInfo>(host, "attach", { key, pane, name }),
+  lastOutput: (id: string) => request<TerminalOutput>(`/api/sessions/${encodeURIComponent(id)}/last-output`),
+  connect: (body: { profileId: string; endpointId?: string; password?: string; passphrase?: string; cols?: number; rows?: number }) =>
     request<SessionInfo>("/api/sessions/connect", { method: "POST", body: JSON.stringify(body) }),
   quickConnect: (body: QuickConnectPayload) =>
     request<SessionInfo>("/api/sessions/quick-connect", { method: "POST", body: JSON.stringify(body) }),
   disconnect: (id: string) =>
     request<{ disconnected: boolean }>(`/api/sessions/${encodeURIComponent(id)}/disconnect`, { method: "POST" }),
-  writeSession: (id: string, data: string) =>
+  writeSession: (id: string, data: string, target?: Partial<CommandTarget>) =>
     request<{ ok: boolean }>(`/api/sessions/${encodeURIComponent(id)}/write`, {
       method: "POST",
-      body: JSON.stringify({ data }),
+      body: JSON.stringify({ data, ...target }),
     }),
   getMetrics: (id: string) => request<Metrics>(`/api/sessions/${encodeURIComponent(id)}/metrics`),
 
@@ -361,11 +438,15 @@ export const api = {
 
 type WSHandler = (type: string, data: any) => void;
 
+// Match maxWSMessageBytes in mobile/core/server.go, including the JSON envelope.
+const maxWSMessageBytes = 512 * 1024;
+
 export class MobileWSClient {
   private ws: WebSocket | null = null;
   private retryTimer: number | null = null;
   private handlers = new Set<WSHandler>();
-  private subscribedSessions = new Set<string>();
+  private nextSubscriptionId = 0;
+  private stream?: { sessionId: string; generation?: number; subscriptionId: number; outputOffset: number };
 
   subscribe(handler: WSHandler): () => void {
     this.handlers.add(handler);
@@ -383,9 +464,7 @@ export class MobileWSClient {
     ws.onopen = () => {
       if (this.ws !== ws) return;
       this.emit("mobile:online");
-      for (const sid of this.subscribedSessions) {
-        ws.send(JSON.stringify({ type: "terminal:subscribe", sessionId: sid }));
-      }
+      this.sendSubscription();
     };
     ws.onmessage = (event) => {
       if (this.ws !== ws) return;
@@ -393,6 +472,13 @@ export class MobileWSClient {
       try {
         message = JSON.parse(event.data);
       } catch { return; }
+      if (message?.type === "terminal:data" && !this.acceptOutput(message.data)) return;
+      if (message?.type === "terminal:unread" && this.stream?.sessionId === message.data?.sessionId) return;
+      if (message?.type === "terminal:disconnected" && this.stream && this.stream.sessionId === message.data?.id
+        && (message.data.generation == null || this.stream.generation == null || message.data.generation === this.stream.generation)) {
+        // Fence already queued parser callbacks before the component unmounts.
+        this.stream = undefined;
+      }
       if (message?.type) this.emit(message.type, message.data);
     };
     ws.onclose = () => {
@@ -412,22 +498,64 @@ export class MobileWSClient {
     this.retryTimer = null;
   }
 
-  subscribeSession(sessionId: string): void {
-    if (!sessionId || this.subscribedSessions.has(sessionId)) return;
-    this.subscribedSessions.add(sessionId);
-    if (this.ws?.readyState === WebSocket.OPEN) {
-      this.ws.send(JSON.stringify({ type: "terminal:subscribe", sessionId }));
-    }
+  private sendSubscription(): void {
+    if (!this.stream || this.ws?.readyState !== WebSocket.OPEN) return;
+    this.stream.subscriptionId = ++this.nextSubscriptionId;
+    this.ws.send(JSON.stringify({ type: "terminal:subscribe", ...this.stream }));
+  }
+
+  subscribeSession(sessionId: string, generation?: number, outputOffset = 0): () => void {
+    if (!sessionId) return () => {};
+    const stream = { sessionId, generation, outputOffset, subscriptionId: 0 };
+    this.stream = stream;
+    this.sendSubscription();
+    this.emit("terminal:watching", { sessionId });
+    return () => {
+      if (this.stream === stream) this.unsubscribeSession(sessionId);
+    };
   }
 
   unsubscribeSession(sessionId: string): void {
-    if (!sessionId) return;
-    this.subscribedSessions.delete(sessionId);
+    if (this.stream?.sessionId !== sessionId) return;
+    const { subscriptionId } = this.stream;
+    this.stream = undefined;
+    if (this.ws?.readyState === WebSocket.OPEN) {
+      this.ws.send(JSON.stringify({ type: "terminal:unsubscribe", sessionId, subscriptionId }));
+    }
   }
 
-  sendInput(sessionId: string, data: string): boolean {
+  private accepts(frame: TerminalFrame): boolean {
+    const stream = this.stream;
+    return !!stream && stream.sessionId === frame?.sessionId && stream.subscriptionId === frame.subscriptionId
+      && (stream.generation == null || stream.generation === frame.generation);
+  }
+
+  private acceptOutput(frame: TerminalFrame): boolean {
+    const stream = this.stream;
+    if (!stream || !this.accepts(frame) || typeof frame.data !== "string") return false;
+    if (!frame.replay && frame.startOffset !== stream.outputOffset) {
+      // Reissue from the last contiguous byte. The new ID also fences the
+      // old frame's parser callback on a fast A → B → A switch.
+      this.sendSubscription();
+      return false;
+    }
+    stream.outputOffset = frame.outputOffset;
+    return true;
+  }
+
+  acknowledgeOutput(frame: TerminalFrame): void {
+    if (!this.accepts(frame) || this.ws?.readyState !== WebSocket.OPEN) return;
+    const { sessionId, subscriptionId, outputOffset } = frame;
+    this.ws.send(JSON.stringify({ type: "terminal:ack", sessionId, subscriptionId, outputOffset }));
+  }
+
+  sendInput(sessionId: string, data: string, session?: SessionInfo): boolean | "tooLarge" {
     if (this.ws?.readyState !== WebSocket.OPEN) return false;
-    this.ws.send(JSON.stringify({ type: "terminal:input", sessionId, data }));
+    if (data.length > maxWSMessageBytes) return "tooLarge";
+    const payload = JSON.stringify({ type: "terminal:input", sessionId, data, endpointId: session?.endpointId, generation: session?.generation });
+    // UTF-8 needs at most three bytes per UTF-16 code unit. Skip the allocation for keystrokes.
+    if (payload.length * 3 > maxWSMessageBytes && new TextEncoder().encode(payload).length > maxWSMessageBytes) return "tooLarge";
+    this.ws.send(payload);
     return true;
   }
 

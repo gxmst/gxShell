@@ -13,7 +13,7 @@ describe("terminalAlerts", () => {
     expect(patterns[1].regex.test("found [unclosed token")).toBe(true);
   });
 
-  it("respects keyword cooldown and detects long-command quiet completion", () => {
+  it("respects keyword cooldown and reports each sustained burst going quiet once", () => {
     const tracker = new TerminalAlertTracker({ keywordCooldownMs: 10_000, minActiveMs: 5_000, quietMs: 2_000 });
     const patterns = compileAlertPatterns("ERROR");
 
@@ -30,5 +30,30 @@ describe("terminalAlerts", () => {
     expect(tracker.collectQuietSessions(9_500)).toEqual(["s1"]);
     // Fires only once per burst.
     expect(tracker.collectQuietSessions(12_000)).toEqual([]);
+  });
+
+  it("joins visible text through split CSI and OSC sequences without matching their payload", () => {
+    const tracker = new TerminalAlertTracker({ keywordCooldownMs: 0 });
+    const patterns = compileAlertPatterns("ERROR");
+    const feed = (text: string, id = "a") => tracker.recordOutput(id, text, 0, patterns);
+    for (const chunk of ["E", "\x1b", "[31", "mR", "\x1b]0;ERROR", "\x1b", "\\R", "\x1b[0m"]) {
+      expect(feed(chunk)).toBeNull();
+    }
+    expect(feed("OR", "b")).toBeNull();
+    expect(feed("OR: failed")).toEqual({ sessionId: "a", keyword: "ERROR", excerpt: "ERROR: failed" });
+    expect(feed("more")).toBeNull();
+    expect(feed("err")).toBeNull();
+    expect(feed("or")).toMatchObject({ keyword: "ERROR" });
+    expect(feed("ERR\r\n")).toBeNull();
+    expect(feed("OR")).toBeNull();
+  });
+
+  it("bounds unfinished lines and drops partial matches on disconnect", () => {
+    const tracker = new TerminalAlertTracker();
+    const patterns = compileAlertPatterns("start.*end,ERROR");
+    tracker.recordOutput("a", "start" + "x".repeat(50_000), 0, patterns);
+    expect(tracker.recordOutput("a", "end ERR", 1, patterns)).toBeNull();
+    tracker.prune(new Set());
+    expect(tracker.recordOutput("a", "OR", 2, patterns)).toBeNull();
   });
 });

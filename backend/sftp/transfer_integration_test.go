@@ -128,6 +128,78 @@ func TestDownloadVerifiesResumeContentsAndSource(t *testing.T) {
 	}
 }
 
+func TestTransferPreservesTargetLinkedToLeftoverPart(t *testing.T) {
+	contents := bytes.Repeat([]byte("A"), minResumeBytes*2)
+	for _, tc := range []struct {
+		name string
+		edit []byte
+	}{
+		{"same size", bytes.Repeat([]byte("B"), len(contents))},
+		{"shortened to matching prefix", contents[:minResumeBytes]},
+	} {
+		t.Run("upload/"+tc.name, func(t *testing.T) {
+			handlers := sftp.InMemHandler()
+			first := handlers
+			first.FileCmd = uploadCommitCommands{
+				PosixRenameFileCmder: handlers.FileCmd.(sftp.PosixRenameFileCmder),
+				removeError:          sftp.ErrSSHFxPermissionDenied,
+			}
+			m, client := newTransferTestManager(t, first)
+			source := filepath.Join(t.TempDir(), "source.bin")
+			if err := os.WriteFile(source, contents, 0600); err != nil {
+				t.Fatal(err)
+			}
+			// The hard link succeeded, but removing its staging name failed.
+			const target = "/destination.bin"
+			if err := m.UploadFile("test", source, target); err != nil {
+				t.Fatal(err)
+			}
+			putTransferTestFile(t, client, target, tc.edit)
+			if err := m.UploadFileWithPolicy("test", source, target, true); !errors.Is(err, os.ErrPermission) {
+				t.Fatalf("expected failure to detach the old staging name: %v", err)
+			}
+			if got := readTransferTestFile(t, client, target); !bytes.Equal(got, tc.edit) {
+				t.Fatal("failed cleanup changed the published file")
+			}
+			m, client = newTransferTestManager(t, handlers)
+			if err := m.UploadFile("test", source, target); !IsOverwriteRequired(err) {
+				t.Fatalf("expected overwrite prompt: %v", err)
+			}
+			if got := readTransferTestFile(t, client, target); !bytes.Equal(got, tc.edit) {
+				t.Fatal("upload changed the target before overwrite approval")
+			}
+		})
+		t.Run("download/"+tc.name, func(t *testing.T) {
+			m, client := newTransferTestManager(t, sftp.InMemHandler())
+			const source = "/source.bin"
+			putTransferTestFile(t, client, source, contents)
+			info, err := client.Stat(source)
+			if err != nil {
+				t.Fatal(err)
+			}
+			target := filepath.Join(t.TempDir(), "destination.bin")
+			if err := m.DownloadFile("test", source, target); err != nil {
+				t.Fatal(err)
+			}
+			// Recreate the state after linking but before removing the part.
+			job := &transferJob{sessionID: "test"}
+			part := localPartPath(target, resumeKey{source: job.remoteSourceIdentity(source), size: info.Size(), modTime: info.ModTime()})
+			if err := os.Link(target, part); err != nil {
+				t.Skipf("local hard links unavailable: %v", err)
+			}
+			if err := os.WriteFile(target, tc.edit, 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := m.DownloadFile("test", source, target); !IsOverwriteRequired(err) {
+				t.Fatalf("expected overwrite prompt: %v", err)
+			}
+			if got, err := os.ReadFile(target); err != nil || !bytes.Equal(got, tc.edit) {
+				t.Fatalf("download changed the target before overwrite approval: %v", err)
+			}
+		})
+	}
+}
+
 func TestUploadVerifiesResumePrefix(t *testing.T) {
 	for _, scenario := range []string{"matching", "changed-prefix", "changed-late-prefix", "other-path"} {
 		t.Run(scenario, func(t *testing.T) {
@@ -209,6 +281,79 @@ func TestRemoteArchiveNeedsExplicitOverwriteAtCommit(t *testing.T) {
 	}
 	if string(readTransferTestFile(t, c, "/archive.tar.gz")) != "new" {
 		t.Fatal("replacement did not land")
+	}
+}
+
+// Cancel after the last verification read, when no further reads can observe it.
+type cancelCopyVerification struct {
+	sftp.FileReader
+	cancel context.CancelFunc
+}
+
+func (r cancelCopyVerification) Fileread(req *sftp.Request) (io.ReaderAt, error) {
+	file, err := r.FileReader.Fileread(req)
+	if err != nil || !strings.Contains(req.Filepath, ".gxshell-copy-") {
+		return file, err
+	}
+	return cancelOnCloseReader{file, r.cancel}, nil
+}
+
+type cancelOnCloseReader struct {
+	io.ReaderAt
+	cancel context.CancelFunc
+}
+
+func (r cancelOnCloseReader) Close() error {
+	r.cancel()
+	if closer, ok := r.ReaderAt.(io.Closer); ok {
+		return closer.Close()
+	}
+	return nil
+}
+
+func TestCopyRemoteFileCancelledAfterVerification(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	handlers := sftp.InMemHandler()
+	handlers.FileGet = cancelCopyVerification{handlers.FileGet, cancel}
+	m, client := newTransferTestManager(t, handlers)
+	putTransferTestFile(t, client, "/source", []byte("copy"))
+	putTransferTestFile(t, client, "/target", []byte("original"))
+	if _, err := m.CopyRemoteFile(ctx, "test", "/source", "test", "/target", nil); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected cancellation before promotion: %v", err)
+	}
+	if got := string(readTransferTestFile(t, client, "/target")); got != "original" {
+		t.Fatalf("cancelled copy published %q", got)
+	}
+	if entries, err := client.ReadDir("/"); err != nil || len(entries) != 2 {
+		t.Fatalf("cancelled copy left temporary files: %v, %v", entries, err)
+	}
+	if err := m.WriteRemoteFile("test", "/target", []byte("edit")); err != nil {
+		t.Fatalf("cancelled copy retained its claim: %v", err)
+	}
+}
+
+func TestCopyRemoteFileSurvivesConcurrentUploadCleanup(t *testing.T) {
+	m, client := newTransferTestManager(t, sftp.InMemHandler())
+	putTransferTestFile(t, client, "/source", []byte("copy"))
+	putTransferTestFile(t, client, "/target", []byte("original"))
+	local := filepath.Join(t.TempDir(), "source")
+	if err := os.WriteFile(local, []byte("upload"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	// The uploader sweeps abandoned parts while the copy is still streaming.
+	var uploadErr error
+	_, err := m.CopyRemoteFile(context.Background(), "test", "/source", "test", "/target", func(_, _ int64) {
+		uploadErr = m.UploadFile("test", local, "/target")
+	})
+	if !IsOverwriteRequired(uploadErr) {
+		t.Fatalf("expected an upload conflict: %v", uploadErr)
+	}
+	if err != nil {
+		t.Fatalf("upload interrupted a pending remote copy: %v", err)
+	}
+	if got := string(readTransferTestFile(t, client, "/target")); got != "copy" {
+		t.Fatalf("remote copy published %q", got)
 	}
 }
 

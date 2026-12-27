@@ -29,6 +29,37 @@ func writeSettingsJSON(t *testing.T, s *Store, raw string) {
 	}
 }
 
+func TestCleanupBackupsOnlyRemovesMigratedPlaintext(t *testing.T) {
+	s, err := NewStoreAt(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, data := range map[string]string{
+		"settings.json.bak": `{"ai":{"apiKey":"legacy"}}`,
+		"profiles.json.bak": `[{"privateKeyPassphrase":"legacy"}]`,
+		"notes.bak":         "unrelated",
+	} {
+		if err := os.WriteFile(filepath.Join(s.dir, name), []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s.CleanupBackups()
+	for _, name := range []string{"settings.json.bak", "profiles.json.bak"} {
+		if _, err := os.Stat(filepath.Join(s.dir, name)); !os.IsNotExist(err) {
+			t.Fatalf("legacy backup %q still present: %v", name, err)
+		}
+	}
+	if err := s.SaveProfiles([]types.Profile{{ID: "next"}}); err != nil {
+		t.Fatal(err)
+	}
+	s.CleanupBackups()
+	for _, name := range []string{"notes.bak", "profiles.json.bak"} {
+		if _, err := os.Stat(filepath.Join(s.dir, name)); err != nil {
+			t.Fatalf("lost backup %q: %v", name, err)
+		}
+	}
+}
+
 func TestDefaultSettingsDoesNotRestoreWorkspace(t *testing.T) {
 	if DefaultSettings().RestoreWorkspace {
 		t.Fatal("workspace restore must remain opt-in")

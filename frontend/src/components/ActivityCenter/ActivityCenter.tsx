@@ -28,6 +28,7 @@ export type ActivityCenterProps = {
   className?: string;
   auditEntries?: types.ChangeAuditEntry[];
   onClearAudit?: () => void;
+  onReviewRunbook?: (entry: types.ChangeAuditEntry) => void;
   onJumpToSession?: (sessionId: string) => void;
 };
 
@@ -79,6 +80,7 @@ export function ActivityCenter({
   className = "",
   auditEntries = [],
   onClearAudit,
+  onReviewRunbook,
   onJumpToSession,
 }: ActivityCenterProps) {
   const [internalOpen, setInternalOpen] = useState(defaultOpen);
@@ -202,7 +204,8 @@ export function ActivityCenter({
                 )}
                 {visibleAudit.map((entry) => {
                   const ts = Date.parse(String(entry.timestamp || ""));
-                  const outcomeTone = entry.outcome === "success" ? "ok" : entry.outcome === "verification_failed" ? "warn" : "bad";
+                  const outcomeTone = entry.outcome === "success" ? "ok" : ["verification_failed", "unverified", "queued"].includes(entry.outcome) ? "warn" : "bad";
+                  const manual = entry.runbook;
                   return (
                     <article
                       key={entry.id}
@@ -212,9 +215,9 @@ export function ActivityCenter({
                     >
                       <div className="audit-item-head">
                         <span className="audit-source-pill">{(entry.source || "gui").toUpperCase()}</span>
-                        <strong className="audit-item-op">{entry.operation}</strong>
+                        <strong className="audit-item-op">{manual ? t(locale, "runbookTitle") : entry.operation}</strong>
                         <span className={`audit-outcome-pill audit-pill-${outcomeTone}`}>
-                          {entry.outcome === "success" ? t(locale, "auditOutcomeOk") : entry.outcome === "verification_failed" ? t(locale, "auditOutcomeUnverified") : t(locale, "auditOutcomeFailed")}
+                          {t(locale, entry.outcome === "queued" ? "inspectionQueued" : outcomeTone === "ok" ? "auditOutcomeOk" : outcomeTone === "warn" ? "auditOutcomeUnverified" : "auditOutcomeFailed")}
                         </span>
                         {Number.isFinite(ts) && <time dateTime={new Date(ts).toISOString()}>{formatTimestamp(ts, locale)}</time>}
                       </div>
@@ -225,6 +228,16 @@ export function ActivityCenter({
                         {entry.backupPath && <span className="audit-backup-chip" title={entry.backupPath}>.bak</span>}
                       </div>
                       {entry.detail && <div className="activity-item-detail">{entry.detail}</div>}
+                      {manual && <div className="activity-item-detail">
+                        {manual.rootId} {manual.relPath}:{manual.startLine}–{manual.endLine}
+                        {manual.exitCode != null && " · " + t(locale, "runbookExit", { code: String(manual.exitCode) })}
+                        {manual.review && " · " + t(locale, manual.review === "verified" ? "runbookVerified" : "runbookAttention")}
+                      </div>}
+                      {manual && onReviewRunbook && <button className="btn-secondary" onClick={event => {
+                        event.stopPropagation();
+                        setOpen(false);
+                        onReviewRunbook(entry);
+                      }}>{t(locale, manual.review ? "runbookRecord" : "runbookReview")}</button>}
                     </article>
                   );
                 })}

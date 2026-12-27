@@ -62,13 +62,14 @@ function sizedHost() {
   return host;
 }
 
-function mountTerminal(notify: (text: string, tone?: string) => void) {
+async function mountTerminal(notify: (text: string, tone?: string) => void) {
   const { result, rerender } = renderHook(
     ({ active }: { active: boolean }) => useTerminal("a", active, settings, notify as never),
     { initialProps: { active: false } },
   );
   result.current.terminalHosts.current.a = sizedHost();
   rerender({ active: true });
+  await act(async () => vi.dynamicImportSettled());
   return result;
 }
 
@@ -98,15 +99,15 @@ beforeEach(() => {
 afterEach(() => { vi.restoreAllMocks(); });
 
 describe("terminal WebGL lifecycle", () => {
-  it("attaches hardware rendering when the terminal is opened", () => {
-    mountTerminal(vi.fn());
+  it("attaches hardware rendering when the terminal is opened", async () => {
+    await mountTerminal(vi.fn());
     expect(mocks.addons).toHaveLength(1);
     expect(mocks.loaded).toContain(mocks.addons[0]);
   });
 
-  it("names the renderer it actually fell back to, and says it only once", () => {
+  it("names the renderer it actually fell back to, and says it only once", async () => {
     const notify = vi.fn();
-    mountTerminal(notify);
+    await mountTerminal(notify);
 
     act(() => { mocks.addons[0].contextLoss?.(); });
 
@@ -122,10 +123,10 @@ describe("terminal WebGL lifecycle", () => {
     expect(notify).toHaveBeenCalledTimes(1);
   });
 
-  it("takes a context back when the terminal is shown again", () => {
+  it("takes a context back when the terminal is shown again", async () => {
     // Losing a context used to be permanent for that terminal: it stayed on the
     // slow renderer for the rest of the session even after a transient GPU reset.
-    const result = mountTerminal(vi.fn());
+    const result = await mountTerminal(vi.fn());
     act(() => { mocks.addons[0].contextLoss?.(); });
     expect(mocks.addons).toHaveLength(1);
 
@@ -135,8 +136,8 @@ describe("terminal WebGL lifecycle", () => {
     expect(mocks.addons[1].disposed).toBe(false);
   });
 
-  it("does not ask for another context while it still holds one", () => {
-    const result = mountTerminal(vi.fn());
+  it("does not ask for another context while it still holds one", async () => {
+    const result = await mountTerminal(vi.fn());
     act(() => { result.current.refitTerminal("a"); });
     act(() => { result.current.refitTerminal("a"); });
     expect(mocks.addons).toHaveLength(1);
@@ -144,7 +145,7 @@ describe("terminal WebGL lifecycle", () => {
 });
 
 describe("terminal WebGL budget across tab switches", () => {
-  it("takes a context back on a plain tab switch, with no other trigger", () => {
+  it("takes a context back on a plain tab switch, with no other trigger", async () => {
     // Recovery used to need a font-size change, a split or a window resize:
     // refitTerminal is what hands a context back, and switching tabs never
     // called it. A hidden terminal host keeps its box (visibility: hidden, not
@@ -152,6 +153,7 @@ describe("terminal WebGL budget across tab switches", () => {
     // renderer for the rest of the session.
     const { show } = mountSwitchableTabs(["a", "b"]);
     show("a");
+    await act(async () => vi.dynamicImportSettled());
     show("b");
     expect(mocks.addons).toHaveLength(2);
 
@@ -164,14 +166,16 @@ describe("terminal WebGL budget across tab switches", () => {
     expect(mocks.addons[2].disposed).toBe(false);
   });
 
-  it("spends the limit on a tab nobody is looking at, not the one on screen", () => {
+  it("spends the limit on a tab nobody is looking at, not the one on screen", async () => {
     // The whole point of the budget is that the evicted context is not the one
     // the user is reading. Recording "recently used" only when a context is
     // created made it "recently created" instead, so the thirteenth terminal
     // evicted the oldest tab even while that tab was the visible one.
     const tabs = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m"];
     const { show } = mountSwitchableTabs(tabs);
-    for (const id of tabs.slice(0, 12)) show(id);
+    show(tabs[0]);
+    await act(async () => vi.dynamicImportSettled());
+    for (const id of tabs.slice(1, 12)) show(id);
     expect(mocks.addons).toHaveLength(12);
 
     show("a");

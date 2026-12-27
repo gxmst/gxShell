@@ -191,3 +191,51 @@ func TestLocalShellClosesWithAnIdleOutputReader(t *testing.T) {
 		t.Fatal("idle output reader prevented close")
 	}
 }
+
+func TestLocalShellClosesDuringInputAndResize(t *testing.T) {
+	m := NewManager(func(string, any) {})
+	m.EnableOutputFlowControl()
+	shell := "/bin/sh"
+	if runtime.GOOS == "windows" {
+		shell = "cmd.exe"
+	}
+	info, err := m.ConnectWithOptions(shell, t.TempDir(), 80, 24)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(m.Shutdown)
+	// Queue more input than the pipe can buffer, without submitting a command.
+	if err := m.Write(info.ID, strings.Repeat(" ", 512*1024)); err != nil {
+		t.Fatal(err)
+	}
+	started := make(chan error, 2)
+	finished := make(chan error, 3)
+	for width := 80; width <= 81; width++ {
+		go func() {
+			started <- m.Resize(info.ID, width, 24)
+			for m.Resize(info.ID, width, 24) == nil {
+				runtime.Gosched()
+			}
+			finished <- nil
+		}()
+	}
+	deadline := time.After(5 * time.Second)
+	wait := func(result <-chan error) {
+		t.Helper()
+		select {
+		case err := <-result:
+			if err != nil {
+				t.Fatal(err)
+			}
+		case <-deadline:
+			t.Fatal("terminal stalled during concurrent input, resize and close")
+		}
+	}
+	for range 2 {
+		wait(started)
+	}
+	go func() { finished <- m.Disconnect(info.ID) }()
+	for range 3 {
+		wait(finished)
+	}
+}

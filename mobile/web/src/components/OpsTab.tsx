@@ -3,7 +3,7 @@ import {
   ArrowDown, ArrowUp, Box, ChevronRight, Copy, Cpu, FileText, HardDrive, LoaderCircle, MemoryStick,
   Play, RefreshCw, RotateCw, Server, Square, Terminal,
 } from "lucide-react";
-import { api, type CommandTemplate, type Metrics, type Profile, type SessionInfo } from "../api";
+import { api, type CommandTarget, type CommandTemplate, type Metrics, type Profile, type SessionInfo } from "../api";
 import { formatBytes, formatSpeed } from "../format";
 import { t, type Locale } from "../i18n";
 import { Commands } from "./Commands";
@@ -18,7 +18,7 @@ type Props = {
   commands: CommandTemplate[];
   onCommandsChanged: () => Promise<void>;
   locale: Locale;
-  onRunInTerminal: (sessionId: string, command: string) => Promise<void>;
+  onRunInTerminal: (sessionId: string, command: string, target: CommandTarget) => Promise<void>;
   onOpenContainer: (id: string, name: string) => Promise<void>;
   notify: Notify;
 };
@@ -34,7 +34,7 @@ export function OpsTab(props: Props) {
     <div key={section} className="main-scroll">
       {section === "overview" && <Overview history={metricsHistory} locale={locale} />}
       {section === "commands" && <Commands session={session} profile={profile} commands={commands}
-        onCommandsChanged={onCommandsChanged} onRun={command => onRunInTerminal(session.id, command)} locale={locale} notify={notify} />}
+        onCommandsChanged={onCommandsChanged} onRun={(command, target) => onRunInTerminal(session.id, command, target)} locale={locale} notify={notify} />}
       {(section === "docker" || section === "services") && <Resources {...props} docker={section === "docker"} />}
     </div>
   </div>;

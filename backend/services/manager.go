@@ -11,10 +11,17 @@ import (
 
 	sshmanager "gxShell/backend/ssh"
 	"gxShell/backend/types"
+
+	"golang.org/x/crypto/ssh"
 )
 
+type serviceSSH interface {
+	Exec(id, command string, timeout time.Duration) (string, error)
+	Client(id string) (*ssh.Client, error)
+}
+
 type Manager struct {
-	ssh        *sshmanager.Manager
+	ssh        serviceSSH
 	emit       func(event string, data any)
 	mu         sync.Mutex
 	logStreams map[string]*logStream
@@ -248,7 +255,7 @@ func (m *Manager) executeServiceAction(sessionID, unit, action string, force boo
 		return "", err
 	}
 	switch action {
-	case "start", "stop", "restart", "enable", "disable":
+	case "start", "stop", "restart", "reload", "enable", "disable":
 	default:
 		return "", fmt.Errorf("invalid service action: %s", action)
 	}
@@ -269,11 +276,11 @@ func (m *Manager) ServiceActionVerified(sessionID, unit, action string, force bo
 	if _, err := m.executeServiceAction(sessionID, unit, action, force); err != nil {
 		return result, err
 	}
-	if action == "start" || action == "restart" || action == "stop" {
+	if action == "start" || action == "restart" || action == "stop" || action == "reload" {
 		time.Sleep(250 * time.Millisecond)
 	}
 	for attempt := 0; attempt < 4; attempt++ {
-		observed, err := m.readServiceActionState(sessionID, unit)
+		observed, err := m.readServiceActionState(sessionID, unit, action)
 		if err != nil {
 			result.Verification = "action completed but state readback failed: " + err.Error()
 			return result, nil
@@ -289,8 +296,13 @@ func (m *Manager) ServiceActionVerified(sessionID, unit, action string, force bo
 	return result, nil
 }
 
-func (m *Manager) readServiceActionState(sessionID, unit string) (types.ServiceActionResult, error) {
-	cmd := fmt.Sprintf("systemctl show %s --no-pager --property=LoadState,ActiveState,SubState,UnitFileState,Result,ExecMainStatus", unit)
+func (m *Manager) readServiceActionState(sessionID, unit, action string) (types.ServiceActionResult, error) {
+	resultProperty := "Result"
+	if action == "reload" {
+		// A running service can keep its old configuration after a failed reload.
+		resultProperty = "ReloadResult"
+	}
+	cmd := fmt.Sprintf("systemctl show %s --no-pager --property=LoadState,ActiveState,SubState,UnitFileState,%s,ExecMainStatus", unit, resultProperty)
 	out, err := m.ssh.Exec(sessionID, cmd, 15*time.Second)
 	if err != nil {
 		return types.ServiceActionResult{Unit: unit}, cmdError("systemctl state readback failed", err, out)
@@ -310,7 +322,7 @@ func (m *Manager) readServiceActionState(sessionID, unit string) (types.ServiceA
 			result.SubState = value
 		case "UnitFileState":
 			result.UnitFileState = value
-		case "Result":
+		case resultProperty:
 			result.Result = value
 		case "ExecMainStatus":
 			if parsed, parseErr := strconv.Atoi(value); parseErr == nil {
@@ -336,6 +348,12 @@ func verifyServiceActionResult(result types.ServiceActionResult) (bool, string) 
 	case "stop":
 		verified := result.ActiveState == "inactive"
 		return verified, "observed " + state
+	case "reload":
+		// Older systemd releases only provide the command status and unit state.
+		if result.Result != "" && result.Result != "success" {
+			return false, "observed " + state + ", reload result=" + result.Result
+		}
+		return result.ActiveState == "active", "observed " + state
 	case "start", "restart":
 		if result.ActiveState == "active" {
 			return true, "observed " + state

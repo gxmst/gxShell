@@ -68,6 +68,17 @@ export function PauseTransfer(arg1:string):Promise<boolean>;
 
 export function ResumeTransfer(arg1:string):Promise<boolean>;
 
+export function RetryTransfer(jobID:string,sessionID:string,explicitTarget:boolean,overwriteVersion:string):Promise<{overwriteVersion?:string;size?:number;modTime?:string}>;
+
+export type PlannedFileVersion = { size: number; modTime: string; sha256?: string };
+export type PlannedFileTransfer = {
+  direction: "upload" | "download"; localDir: string; remoteDir: string; name: string;
+  source: PlannedFileVersion; destination?: PlannedFileVersion;
+};
+export function TransferPlannedFile(sessionID: string, plan: PlannedFileTransfer): Promise<void>;
+export type SftpTextDigests = { local: string; remote: string };
+export function CompareSftpTextFiles(sessionID: string, localDir: string, remoteDir: string, name: string, size: number): Promise<SftpTextDigests>;
+
 export function CheckForUpdate():Promise<version.CheckResult>;
 
 export function Connect(arg1:string,arg2:number,arg3:number):Promise<types.SessionInfo>;
@@ -78,6 +89,8 @@ export function ConnectQuick(arg1:types.Profile,arg2:number,arg3:number):Promise
 
 export function ConnectWithSecrets(arg1:string,arg2:string,arg3:string,arg4:number,arg5:number):Promise<types.SessionInfo>;
 export function ConnectTerminal(profileId:string,instanceId:string,password:string,passphrase:string,cols:number,rows:number):Promise<types.SessionInfo>;
+
+export function ConnectTerminalAt(profileId:string,instanceId:string,endpointId:string,password:string,passphrase:string,cols:number,rows:number):Promise<types.SessionInfo>;
 
 export function ContainerLogs(arg1:string,arg2:string,arg3:number):Promise<string>;
 
@@ -275,6 +288,8 @@ export function SendCommandToAll(arg1:string):Promise<void>;
 
 export function SendCommandToTerminal(arg1:string,arg2:string):Promise<void>;
 
+export function SendCommandToTerminalAt(sessionId:string,command:string,target:sshmanager.CommandTarget):Promise<void>;
+
 export function ServiceAction(arg1:string,arg2:string,arg3:string,arg4:boolean):Promise<types.ServiceActionResult>;
 
 export function ServiceLogs(arg1:string,arg2:string,arg3:number):Promise<string>;
@@ -282,6 +297,8 @@ export function ServiceLogs(arg1:string,arg2:string,arg3:number):Promise<string>
 export function SetCronJobEnabled(arg1:string,arg2:string,arg3:boolean):Promise<void>;
 
 export function SetFirewallEnabled(arg1:string,arg2:boolean,arg3:boolean):Promise<types.FirewallActionResult>;
+
+export function SetTerminalEncoding(sessionID:string,encoding:string):Promise<void>;
 
 export function SetWebsiteEnabled(arg1:string,arg2:string,arg3:string,arg4:string,arg5:boolean):Promise<void>;
 
@@ -379,10 +396,19 @@ export function FinishQuickConnection(id: string, message: string): Promise<void
 
 export function GetWindowApproval():Promise<import("../../../src/types").CliApprovalPanelRequest>;
 export function OpenRemoteDocumentWindow(id:string,path:string):Promise<void>;
+export function ResolveRemoteDocumentSession(path:string):Promise<string>;
 export function GetTransferSnapshot():Promise<{revision:number;events:Partial<import("../../../src/hooks/useTransfers").Transfer>[];speedLimit:number;speedLimitRevision:number}>;
 export function ClearTransferHistory(sessionID:string):Promise<void>;
 export function SelectRunbookDir(): Promise<string>;
-export function SearchRunbooks(query: string): Promise<Array<{ path: string; relPath: string; fileName: string; startLine: number; endLine: number; score: number; excerpt: string }>>;
+export type RunbookMatch = types.RunbookSource & { path: string; fileName: string; startLine: number; endLine: number; score: number; excerpt: string };
+export type RunbookReport = { matches: RunbookMatch[]; rootCount: number; scannedFiles: number; skippedRoots: string[]; readErrors: number; truncated: boolean; omittedHits: number };
+export type RunbookDocument = { excerpt: Awaited<ReturnType<typeof ReadRunbookSlice>>; steps: { name: string; startLine: number; endLine: number; command: string }[] };
+export type RunbookResult = { entry: types.ChangeAuditEntry; output: string; truncated: boolean; auditSaved: boolean };
+export function SearchRunbooks(query: string): Promise<RunbookMatch[]>;
+export function SearchRunbookReport(query: string): Promise<RunbookReport>;
+export function ReadRunbookDocument(source: types.RunbookSource, startLine: number): Promise<RunbookDocument>;
+export function ExecuteRunbookStep(request: { source: types.RunbookSource; startLine: number; sessionId: string; target: sshmanager.CommandTarget; mode: types.RunbookAudit["mode"]; inspectionId?: string }): Promise<RunbookResult>;
+export function ReviewRunbookStep(id: string, review: NonNullable<types.RunbookAudit["review"]>, note: string): Promise<types.ChangeAuditEntry>;
 export function ReadRunbookSlice(filePath: string, startLine: number, endLine: number): Promise<{ path: string; fileName: string; startLine: number; endLine: number; totalLines: number; content: string }>;
 export function ClearTransferHistoryIfCurrent(sessionID:string,runtimeID:string,revisions:number[]):Promise<boolean>;
 export function OpenDockerExecTerminal(sessionID: string, containerID: string, containerName: string, cols: number, rows: number): Promise<types.SessionInfo>;
@@ -397,6 +423,11 @@ export function ReadRemoteBackup(sessionID: string, remotePath: string, backupPa
 export function RestoreRemoteBackup(sessionID: string, remotePath: string, backupPath: string, expectedVersion: string, backupVersion: string): Promise<types.DocumentContent>;
 export function CompressRemoteEntries(sessionID: string, baseDir: string, names: string[], archiveName: string, overwrite?: boolean): Promise<string>;
 export function ExtractRemoteArchive(sessionID: string, archivePath: string, targetDir: string): Promise<void>;
+export type ArchiveMergePreview = { version: string; total: number; conflicts: Array<{ path: string; canReplace: boolean }> };
+export type ArchiveMergeChoice = { path: string; action: "skip" | "rename" | "replace"; name?: string };
+export type ArchiveMergeResult = { written: number; skipped: number; failed: number; errors: string[] };
+export function PreviewRemoteArchiveMerge(sessionID: string, archivePath: string): Promise<ArchiveMergePreview>;
+export function ApplyRemoteArchiveMerge(sessionID: string, archivePath: string, version: string, choices: ArchiveMergeChoice[]): Promise<ArchiveMergeResult>;
 export function ListChangeAudit(limit: number): Promise<Array<types.ChangeAuditEntry>>;
 export function ClearChangeAudit(): Promise<void>;
 export function GetOnePasswordStatus(): Promise<types.OnePasswordStatus>;

@@ -3,8 +3,9 @@ import { Braces, Terminal } from "lucide-react";
 import { DialogHeader, ModalShell, Label, ModalDismissButton } from "./ModalShell";
 import {
   fillPlaceholders,
-  loadRememberedVars,
+  initialCommandValues,
   saveRememberedVars,
+  type CommandContext,
   type CommandPlaceholder,
 } from "../../utils/commandVars";
 import { t } from "../../i18n";
@@ -16,6 +17,7 @@ import { isImeComposing } from "../../utils/ime";
 export function CommandVarsDialog({
   commandName,
   template,
+  context,
   placeholders,
   placeholderSpecs,
   locale,
@@ -24,6 +26,7 @@ export function CommandVarsDialog({
 }: {
   commandName: string;
   template: string;
+  context?: CommandContext;
   placeholders: string[];
   placeholderSpecs?: CommandPlaceholder[];
   locale: string;
@@ -31,23 +34,14 @@ export function CommandVarsDialog({
   onClose: () => void;
 }) {
   const specs: CommandPlaceholder[] = placeholderSpecs ?? placeholders.map((name) => ({ name }));
-  const [values, setValues] = useState<Record<string, string>>(() => {
-    const saved = loadRememberedVars();
-    const initial: Record<string, string> = {};
-    for (const spec of specs) {
-      if (saved[spec.name]) initial[spec.name] = saved[spec.name];
-      else if (spec.defaultValue !== undefined) initial[spec.name] = spec.defaultValue;
-      else initial[spec.name] = "";
-    }
-    return initial;
-  });
+  const [values, setValues] = useState(() => initialCommandValues(specs));
   const allFilled = specs.every((spec) => (values[spec.name] || "").trim() !== "");
-  const preview = fillPlaceholders(template, values);
+  const preview = fillPlaceholders(template, values, context);
 
   const submit = () => {
     if (!allFilled) return;
     saveRememberedVars(values);
-    onSubmit(fillPlaceholders(template, values));
+    onSubmit(preview);
   };
 
   return (

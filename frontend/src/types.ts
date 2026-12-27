@@ -4,6 +4,13 @@ export type Drawer = "monitor" | "sftp" | "documents" | "commands" | "tunnels" |
 
 export type SplitDirection = "horizontal" | "vertical" | "grid";
 
+export type RunbookLaunch = {
+  query?: string;
+  sessionId?: string;
+  inspectionId?: string;
+  entry?: types.ChangeAuditEntry;
+};
+
 export type SplitPane = {
   left: string;
   right: string;
@@ -27,17 +34,30 @@ export type RecentMarkdownItem = {
   openedAt: number;
   sessionId?: string;
   profileId?: string;
+  runtimeId?: string;
+  endpointId?: string;
   host?: string;
 };
 
 export type Tab = {
   id: string;
-  /** Stable UI identity that survives a physical SSH session replacement. */
+  /** First session ID, carried forward only by an explicit replacement. */
+  workbenchId?: string;
+  /** Backend runtime. A disconnected tab may share it with a new connection. */
   runtimeId?: string;
   connectionGeneration?: number;
+  endpointId?: string;
+  host?: string;
+  port?: number;
+  username?: string;
+  connectedName?: string;
+  connectedColor?: string;
   profileId: string;
   instanceId?: string;
   title: string;
+  /** Workbench label including the stable terminal number. Never persisted. */
+  displayTitle?: string;
+  encoding?: string;
   state: string;
   unread?: boolean;
   pinned?: boolean;
@@ -150,13 +170,15 @@ export type NotifyOptions = {
 export type NotifyInput = string | NotifyOptions;
 
 export type AutomationActivitySource = "ai" | "cli";
-export type AutomationActivityPhase = "started" | "completed" | "failed" | "unverified";
+export type AutomationActivityPhase = "started" | "completed" | "failed" | "unverified" | "cancelled";
 
 export type AutomationActivityEvent = {
   sessionId: string;
   runtimeId?: string;
   generation?: number;
   activityId: string;
+  batchId?: string;
+  batchSize?: number;
   source: AutomationActivitySource;
   phase: AutomationActivityPhase;
   tool?: string;

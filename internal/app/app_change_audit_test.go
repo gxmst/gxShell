@@ -1,13 +1,18 @@
 package app
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 
 	"gxShell/backend/config"
+	"gxShell/backend/types"
 )
 
 func TestChangeAuditRingBufferPersistenceAndClear(t *testing.T) {
@@ -77,5 +82,117 @@ func TestChangeAuditRedactsBeforeTruncationAndOnReload(t *testing.T) {
 	entries = a.ListChangeAudit(1)
 	if len(entries) != 1 || entries[0].Detail != "password=<redacted>" || entries[0].HostLabel != "prod token=<redacted>" {
 		t.Fatal("loaded historical audit exposed a credential")
+	}
+}
+
+func TestChangeAuditSerializesAppendAndCompaction(t *testing.T) {
+	store, err := config.NewStoreAt(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := &App{store: store}
+	// Force the first append to compact while other records are queued.
+	if err := os.WriteFile(a.changeAuditPath(), bytes.Repeat([]byte{'\n'}, changeAuditTrimBytes), 0600); err != nil {
+		t.Fatal(err)
+	}
+	const count = 40
+	var writers sync.WaitGroup
+	start := make(chan struct{})
+	for i := range count {
+		writers.Go(func() {
+			<-start
+			a.recordAuditEntry("gui", "cron.save", fmt.Sprint(i), "session", "success", "", 1, "", "")
+		})
+	}
+	close(start)
+	writers.Wait()
+	entries := a.ListChangeAudit(0)
+	raw, err := os.ReadFile(a.changeAuditPath())
+	if err != nil || len(entries) != count || bytes.Count(raw, []byte{'\n'}) != count {
+		t.Fatalf("expected %d records, memory=%d file=%d err=%v", count, len(entries), bytes.Count(raw, []byte{'\n'}), err)
+	}
+	reloaded := &App{store: store}
+	reloaded.loadChangeAudit()
+	if !slices.Equal(entries, reloaded.ListChangeAudit(0)) {
+		t.Fatal("compact and append committed in a different order from the published entries")
+	}
+}
+
+func TestChangeAuditFailedClearAndAppendKeepPublishedEntries(t *testing.T) {
+	store, err := config.NewStoreAt(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := &App{store: store}
+	a.recordAuditEntry("gui", "cron.save", "first", "session", "success", "", 1, "", "")
+	before := a.ListChangeAudit(0)
+	// A non-empty directory fails both append and removal on every OS.
+	path := a.changeAuditPath()
+	if err := os.Rename(path, path+".saved"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(path, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(path, "occupied"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.ClearChangeAudit(); err == nil || !slices.Equal(before, a.ListChangeAudit(0)) {
+		t.Fatalf("failed clear changed the timeline: %v", err)
+	}
+	a.recordAuditEntry("gui", "cron.save", "second", "session", "success", "", 1, "", "")
+	if !slices.Equal(before, a.ListChangeAudit(0)) {
+		t.Fatal("failed append changed the timeline")
+	}
+}
+
+func TestChangeAuditDeduplicatesHistoricalIDsBeforeApplyingLimit(t *testing.T) {
+	store, err := config.NewStoreAt(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := &App{store: store}
+	var data bytes.Buffer
+	encoder := json.NewEncoder(&data)
+	for _, entry := range []types.ChangeAuditEntry{
+		{Target: "legacy 1"}, {Target: "legacy 2"}, {ID: "a", Target: "first"}, {ID: "b", Target: "second"},
+	} {
+		if err := encoder.Encode(entry); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for range changeAuditMaxEntries {
+		if err := encoder.Encode(types.ChangeAuditEntry{ID: "a", Target: "first"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(a.changeAuditPath(), data.Bytes(), 0600); err != nil {
+		t.Fatal(err)
+	}
+	a.loadChangeAudit()
+	got := a.ListChangeAudit(0)
+	if len(got) != 4 || got[0].ID != "b" || got[1].ID != "a" || got[2].Target != "legacy 2" || got[3].Target != "legacy 1" {
+		t.Fatalf("reloaded historical audit: %+v", got)
+	}
+	raw, err := os.ReadFile(a.changeAuditPath())
+	if err != nil || bytes.Count(raw, []byte{'\n'}) != 4 {
+		t.Fatalf("duplicates still on disk after reload: %v", err)
+	}
+}
+
+func TestChangeAuditAppendAfterInterruptedLastLine(t *testing.T) {
+	store, err := config.NewStoreAt(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := &App{store: store}
+	if err := os.WriteFile(a.changeAuditPath(), []byte("{\"id\":\"initial\"}\n{\"id\":"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	a.loadChangeAudit()
+	a.recordAuditEntry("gui", "cron.save", "next", "session", "success", "", 1, "", "")
+	a.loadChangeAudit()
+	if got := a.ListChangeAudit(0); len(got) != 2 || got[0].Target != "next" || got[1].ID != "initial" {
+		t.Fatalf("interrupted line swallowed adjacent records: %+v", got)
 	}
 }

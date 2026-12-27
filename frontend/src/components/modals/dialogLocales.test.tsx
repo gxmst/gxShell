@@ -1,4 +1,4 @@
-import { render, screen } from "@testing-library/react";
+import { fireEvent, render, screen } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { types } from "../../../wailsjs/go/models";
 import type { ActionContext, ActionDefinition } from "../../actions/actionRegistry";
@@ -23,6 +23,38 @@ function action(id: string, label: string, category: string, shortcuts: string[]
 }
 
 describe("BatchCommandDialog locale", () => {
+  it("drops a host that becomes production during review until explicitly selected again", () => {
+    const onStart = vi.fn();
+    const dialog = (color: string, endpointId = "host", generation = 1) => (
+      <BatchCommandDialog
+        request={{ commandName: "Check", command: "uptime", targets: [
+          { id: "a", title: "web-a", color, endpointId, generation },
+          { id: "b", title: "web-b", color: "red" },
+          { id: "c", title: "web-c" },
+        ] }}
+        language="zh-CN" running={false} sent={0} total={0}
+        onStart={onStart} onClose={vi.fn()} onStop={vi.fn()}
+      />
+    );
+    const { rerender } = render(dialog("blue"));
+    const a = () => screen.getByRole("button", { name: /web-a/ });
+    const send = screen.getByRole("button", { name: "确认发送" });
+    expect(a()).toHaveAttribute("aria-pressed", "true");
+    rerender(dialog("RED"));
+    expect(a()).toHaveAttribute("aria-pressed", "false");
+    fireEvent.click(send);
+    expect(onStart).toHaveBeenLastCalledWith(expect.anything(), new Map([["c", "uptime"]]));
+    fireEvent.click(a());
+    rerender(dialog("red"));
+    fireEvent.click(send);
+    expect(onStart).toHaveBeenLastCalledWith(expect.anything(), new Map([["a", "uptime"], ["c", "uptime"]]));
+    rerender(dialog("red", "new-host"));
+    expect(a()).toHaveAttribute("aria-pressed", "false");
+    fireEvent.click(a());
+    rerender(dialog("red", "new-host", 2));
+    expect(a()).toHaveAttribute("aria-pressed", "false");
+  });
+
   it("localizes the header, options and footer", () => {
     render(
       <BatchCommandDialog
@@ -38,7 +70,7 @@ describe("BatchCommandDialog locale", () => {
     );
 
     expect(screen.getByText("批量发送命令")).toBeInTheDocument();
-    expect(screen.getByText(/Deploy · 1 个会话/)).toBeInTheDocument();
+    expect(screen.getByText("Deploy · 1 台主机 · 1 个终端")).toBeInTheDocument();
     expect(screen.getByRole("group", { name: "发送模式" })).toBeInTheDocument();
     expect(screen.getByText("整体")).toBeInTheDocument();
     expect(screen.getByText("逐行")).toBeInTheDocument();

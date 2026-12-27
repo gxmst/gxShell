@@ -176,7 +176,8 @@ export function ModalShell({
       dialog.removeEventListener("keydown", onKeyDown);
       window.requestAnimationFrame(() => {
         const restoreTarget = restoreFocusRef.current;
-        if (!hasActiveOverlay() && restoreTarget?.isConnected) restoreTarget.focus();
+        // A palette command may already have focused a different terminal.
+        if (!hasActiveOverlay() && document.activeElement === document.body && restoreTarget?.isConnected) restoreTarget.focus();
       });
     };
   }, [dismissOnEscape, ownsFocus, requestClose]);

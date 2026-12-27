@@ -20,25 +20,6 @@ import "./native-terminal.css";
 const SftpDualPanel = lazy(() => import("../SftpDualPanel/SftpDualPanel").then((m) => ({ default: m.SftpDualPanel })));
 const SFTP_WINDOW_MODE_KEY = "gx:sftpWindowMode";
 
-function readInitialSessionHint(id: string): Tab | undefined {
-  try {
-    const qs = new URLSearchParams(window.location.search);
-    const title = qs.get("title") || "";
-    const state = qs.get("state") || "";
-    const profileId = qs.get("profile") || "";
-    if (!title && !state && !profileId) return undefined;
-    return {
-      id,
-      type: "ssh",
-      title: title || id,
-      profileId,
-      state: (state as Tab["state"]) || "connected",
-    };
-  } catch {
-    return undefined;
-  }
-}
-
 function readInitialSftpMode(): "single" | "dual" {
   try {
     return localStorage.getItem(SFTP_WINDOW_MODE_KEY) === "dual" ? "dual" : "single";
@@ -48,9 +29,14 @@ function readInitialSftpMode(): "single" | "dual" {
 }
 
 export function SessionPanelWindow({ id, kind }: { id: string; kind: "sftp" | "monitor" | "transfers" }) {
-  const [active, setActive] = useState<Tab | undefined>(() => readInitialSessionHint(id));
+  // The session may have closed between creating the window and subscribing to events.
+  const [initialTitle] = useState(() => new URLSearchParams(window.location.search).get("title"));
+  const [active, setActive] = useState<Tab>();
   const [sessionLoaded, setSessionLoaded] = useState(false);
   const [sftpMode, setSftpMode] = useState<"single" | "dual">(readInitialSftpMode);
+  // Opening a remote-only window should not list the local home and a second
+  // remote directory. Once visited, keep the dual-pane transfer queue alive.
+  const [dualMounted, setDualMounted] = useState(sftpMode === "dual");
   const [notice, setNotice] = useState("");
   const [menu, setMenu] = useState<AppContextMenu | null>(null);
   const onError = useCallback((message: string) => setNotice(message), []);
@@ -58,6 +44,7 @@ export function SessionPanelWindow({ id, kind }: { id: string; kind: "sftp" | "m
   const files = useSftp(active, kind === "sftp" && sftpMode === "single" ? "sftp" : "monitor", setNotice);
 
   const switchSftpMode = (mode: "single" | "dual") => {
+    if (mode === "dual") setDualMounted(true);
     setSftpMode(mode);
     try {
       localStorage.setItem(SFTP_WINDOW_MODE_KEY, mode);
@@ -72,7 +59,10 @@ export function SessionPanelWindow({ id, kind }: { id: string; kind: "sftp" | "m
     const update = (session: types.SessionInfo) => {
       if (!live || session.id !== id) return;
       revision++;
-      setActive({ id, type: "ssh", title: session.name, profileId: session.profileId, state: session.state, runtimeId: session.runtimeId });
+      setActive({
+        id, type: "ssh", title: session.name, profileId: session.profileId, state: session.state, runtimeId: session.runtimeId,
+        endpointId: session.endpointId, host: session.host, port: session.port, username: session.username,
+      });
     };
     const off = ["terminal:connected", "terminal:disconnected", "terminal:connecting"].map(event => EventsOn(event, update));
     void ListSessions()
@@ -82,8 +72,9 @@ export function SessionPanelWindow({ id, kind }: { id: string; kind: "sftp" | "m
     return () => { live = false; off.forEach(remove => remove()); };
   }, [id]);
 
-  const entered = useWindowReveal(Boolean(active || sessionLoaded));
-  const transferSessions = active?.id === id && active.state === "connected" ? [active] : [];
+  const entered = useWindowReveal(Boolean(initialTitle || active || sessionLoaded));
+  const connected = active?.id === id && active.state === "connected" ? active : undefined;
+  const transferSessions = connected ? [connected] : [];
 
   return (
     <div
@@ -94,7 +85,7 @@ export function SessionPanelWindow({ id, kind }: { id: string; kind: "sftp" | "m
       onClick={() => setMenu(null)}
     >
       <div className="window-stage">
-        {(active || sessionLoaded) && (
+        {active || sessionLoaded ? (
           kind === "monitor"
             ? <MonitorPanel standalone active={active} locale={language} onStart={() => void StartMonitor(id).catch(error => setNotice(String(error)))} />
             : kind === "transfers"
@@ -106,7 +97,7 @@ export function SessionPanelWindow({ id, kind }: { id: string; kind: "sftp" | "m
                   <header className="sftp-window-bar">
                     <div className="sftp-window-identity">
                       <span className={clsx("status-dot", stateClass(active?.state || "disconnected"))} />
-                      <span className="sftp-window-title">{active?.title || id}</span>
+                      <span className="sftp-window-title">{active?.title || initialTitle || id}</span>
                     </div>
                     <div className="sftp-window-controls">
                       <div className="sftp-mode-switch" role="tablist" aria-label="SFTP view mode">
@@ -134,6 +125,7 @@ export function SessionPanelWindow({ id, kind }: { id: string; kind: "sftp" | "m
                       <button
                         type="button"
                         className="native-terminal-btn"
+                        disabled={!connected}
                         onClick={() => void OpenSessionPanel("transfers", id, (active?.title || "") + " · " + t(language, "transferManager")).catch(err => setNotice(String(err)))}
                       >
                         <ArrowDownUp size={12} />
@@ -142,16 +134,19 @@ export function SessionPanelWindow({ id, kind }: { id: string; kind: "sftp" | "m
                     </div>
                   </header>
                   <TransfersProvider sessions={transferSessions}>
-                    {sftpMode === "dual"
-                      ? <Suspense fallback={<div className="empty compact">{t(language, "loading")}</div>}>
-                          <SftpDualPanel standalone active={active} locale={language} onNotify={setNotice} />
-                        </Suspense>
-                      : <SftpPanel standalone active={active} path={files.remotePath} files={files.remoteFiles} busy={files.sftpBusy} locale={language}
-                          onRefresh={files.refreshSftp} onNotify={setNotice} setCtxMenu={setMenu}
-                          onOpenMarkdownFile={(_, path) => void OpenPanelDocument(path).catch(error => setNotice(String(error)))} />}
+                    <div style={{ display: sftpMode === "dual" ? "none" : "contents" }} aria-hidden={sftpMode === "dual"}>
+                      <SftpPanel standalone active={connected} path={files.remotePath} files={files.remoteFiles} busy={files.sftpBusy} locale={language}
+                        onRefresh={files.refreshSftp} onNotify={setNotice} setCtxMenu={setMenu}
+                        onOpenMarkdownFile={(_, path) => void OpenPanelDocument(path).catch(error => setNotice(String(error)))} />
+                    </div>
+                    {dualMounted && <Suspense fallback={sftpMode === "dual" ? <div className="empty compact">{t(language, "loading")}</div> : null}>
+                      <div style={{ display: sftpMode === "dual" ? "contents" : "none" }} aria-hidden={sftpMode !== "dual"}>
+                        <SftpDualPanel standalone active={connected} locale={language} onNotify={setNotice} />
+                      </div>
+                    </Suspense>}
                   </TransfersProvider>
                 </>
-        )}
+        ) : <div className="empty compact">{t(language, "loading")}</div>}
       </div>
       {menu && <div className="tab-context-menu" role="menu" style={{ left: menu.x, top: menu.y }}>{menu.items.map(item => <button key={item.label} onClick={item.action}>{item.label}</button>)}</div>}
       {notice && <button className="native-terminal-notice" onClick={() => setNotice("")}>{notice}</button>}

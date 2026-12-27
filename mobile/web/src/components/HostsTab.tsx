@@ -3,7 +3,7 @@ import {
   Activity, ArrowUpRight, ChevronDown, CirclePlus, FileKey2, KeyRound, LoaderCircle,
   Pencil, Plus, Server, Star, Terminal, Trash2, Upload, Zap,
 } from "lucide-react";
-import type { Profile, ProfilePayload, QuickConnectPayload, SessionInfo } from "../api";
+import { matchesProfile, type Profile, type ProfilePayload, type QuickConnectPayload, type SessionInfo } from "../api";
 import { t, type I18nKey, type Locale } from "../i18n";
 import { ConfirmSheet, errorText, SearchField, Segments, Sheet, type Notify } from "./UI";
 
@@ -33,7 +33,15 @@ export function HostsTab(props: Props) {
   const [collapsed, setCollapsed] = useState(new Set<string>());
   const [form, setForm] = useState<Form>();
   const [connecting, setConnecting] = useState("");
-  const live = useMemo(() => new Map(sessions.map(s => [s.profileId, s])), [sessions]);
+  const byProfile = useMemo(() => new Map(sessions.map(session => [session.profileId, session])), [sessions]);
+  const live = useMemo(() => {
+    const result = new Map<string, SessionInfo>();
+    for (const profile of profiles) {
+      const session = byProfile.get(profile.id);
+      if (session && matchesProfile(session, profile)) result.set(profile.id, session);
+    }
+    return result;
+  }, [profiles, byProfile]);
   const groups = useMemo(() => {
     const search = query.trim().toLowerCase();
     const result = new Map<string, Profile[]>();
@@ -56,6 +64,7 @@ export function HostsTab(props: Props) {
   const connect = async (p: Profile) => {
     if (connecting) return;
     if (!live.has(p.id)) {
+      if (byProfile.has(p.id)) return notify(t(locale, "endpointChanged"), "error");
       if (p.authType === "password" && !p.hasPassword) return setForm({ kind: "password", profile: p });
       if (p.authType === "privateKey" && !p.hasPrivateKey) {
         notify(t(locale, "savedKeyMissing"));
@@ -140,6 +149,9 @@ function ConnectionForm({ form, close, profiles, locale, onConnect, onQuickConne
   const [draft, setDraft] = useState<ProfilePayload>(() => profile ? { ...profile } : {
     name: "", host: "", username: "root", group: "", port: 22, authType: "password", favorite: false,
   });
+  const usedAsJumpHost = profile && profiles.some(p => p.id !== profile.id && p.proxyJumpId === profile.id);
+  const jumpHosts = usedAsJumpHost ? [] : profiles.filter(p => p.id !== profile?.id && !p.proxyJumpId);
+  const invalidJump = draft.proxyJumpId && !jumpHosts.some(p => p.id === draft.proxyJumpId);
   const [port, setPort] = useState(String(draft.port || 22));
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -244,9 +256,11 @@ function ConnectionForm({ form, close, profiles, locale, onConnect, onQuickConne
           <div className="row">
             <label className="field grow">{t(locale, "group")}<input className="input" value={draft.group || ""} onChange={e => patch({ group: e.target.value })}/></label>
             <label className="field grow">{t(locale, "proxyJump")}
-              <select className="input" value={draft.proxyJumpId || ""} onChange={e => patch({ proxyJumpId: e.target.value })}>
+              <select className="input" value={draft.proxyJumpId || ""} disabled={usedAsJumpHost && !draft.proxyJumpId}
+                onChange={e => patch({ proxyJumpId: e.target.value })}>
                 <option value="">{t(locale, "noJumpHost")}</option>
-                {profiles.filter(p => p.id !== profile?.id).map(p => <option key={p.id} value={p.id}>{p.name} ({p.host})</option>)}
+                {invalidJump && <option disabled value={draft.proxyJumpId}>{t(locale, "invalidJumpHost")}</option>}
+                {jumpHosts.map(p => <option key={p.id} value={p.id}>{p.name} ({p.host})</option>)}
               </select>
             </label>
           </div>

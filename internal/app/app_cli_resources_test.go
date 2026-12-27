@@ -11,6 +11,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"gxShell/backend/types"
 )
 
 func TestNormalizeCliLoopbackEndpoint(t *testing.T) {
@@ -144,14 +146,21 @@ func TestInspectCliLocalFileAndRememberUpload(t *testing.T) {
 	}
 
 	app := NewApp()
-	app.rememberCliUploadedFile("profile-1", "/tmp/deploy.sh", info)
+	profile := types.Profile{ID: "profile-1", EndpointID: "route-a"}
+	app.rememberCliUploadedFile(profile, "/tmp/deploy.sh", info)
 	assessment := classifyCommand("bash /tmp/deploy.sh")
-	matched := app.applyCliUploadedFileRisk("profile-1", "bash /tmp/deploy.sh", &assessment)
+	matched := app.applyCliUploadedFileRisk(profile, "bash /tmp/deploy.sh", &assessment)
 	if len(matched) != 1 || matched[0].SHA256 != wantHash || assessment.Tier < tierBounded {
 		t.Fatalf("uploaded execution context = %#v, assessment = %#v", matched, assessment)
 	}
-	other := classifyCommand("bash /tmp/deploy.sh")
-	if matched := app.applyCliUploadedFileRisk("profile-2", "bash /tmp/deploy.sh", &other); len(matched) != 0 {
-		t.Fatalf("upload provenance leaked across profiles: %#v", matched)
+	for _, other := range []types.Profile{
+		{ID: "profile-2", EndpointID: "route-a"},
+		{ID: "profile-1", EndpointID: "route-b"},
+		{ID: "profile-1"},
+	} {
+		assessment := classifyCommand("bash /tmp/deploy.sh")
+		if matched := app.applyCliUploadedFileRisk(other, "bash /tmp/deploy.sh", &assessment); len(matched) != 0 {
+			t.Fatalf("unexpected upload context for %q at %q: %#v", other.ID, other.EndpointID, matched)
+		}
 	}
 }

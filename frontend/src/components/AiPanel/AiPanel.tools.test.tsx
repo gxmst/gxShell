@@ -20,12 +20,12 @@ const storedChat = (toolResult: Record<string, unknown>) => JSON.stringify([{
       toolResults: [{ toolCallId: "call-1", content: "", executing: false, executed: false, ...toolResult }] },
   ],
 }]);
-const mountWith = (chats: string) => {
+const mountWith = (chats: string, onOpenRunbooks?: () => void) => {
   vi.stubGlobal("localStorage", {
     getItem: vi.fn((key: string) => key === "gx:ai-sessions" ? chats : key === "gx:ai-active-session" ? "chat-a" : null),
     setItem: vi.fn(), removeItem: vi.fn(), clear: vi.fn(),
   });
-  render(<AiPanel locale="en" onNotify={vi.fn()} getTerminalLines={() => ""} activeTabId="ssh-a" tabs={[tab as never]} />);
+  render(<AiPanel locale="en" onNotify={vi.fn()} onOpenRunbooks={onOpenRunbooks} getTerminalLines={() => ""} activeTabId="ssh-a" tabs={[tab as never]} />);
 };
 
 beforeEach(() => {
@@ -34,6 +34,18 @@ beforeEach(() => {
   vi.mocked(GetAiUsage).mockResolvedValue(new types.AiTokenUsage({ promptTokens: 0, completionTokens: 0, totalTokens: 0 }));
   vi.mocked(AiContinueChat).mockResolvedValue();
   vi.mocked(AiChat).mockResolvedValue();
+});
+
+it("opens a local search from a runbook result without treating model text as a command", async () => {
+  const open = vi.fn();
+  const chats = JSON.parse(storedChat({ executed: true, content: "model-supplied output" }));
+  chats[0].messages[1].toolContinued = true;
+  chats[0].messages[1].toolCalls[0].function = { name: "search_runbooks", arguments: JSON.stringify({ query: "uptime" }) };
+  mountWith(JSON.stringify(chats), open);
+  fireEvent.click(await screen.findByRole("button", { name: "Runbooks" }));
+  expect(open).toHaveBeenCalledWith({ query: "uptime", sessionId: "ssh-a" });
+  expect(AiExecuteTools).not.toHaveBeenCalled();
+  expect(AiContinueChat).not.toHaveBeenCalled();
 });
 
 it("sends a rejection with its reason back to the model without running the tool", async () => {

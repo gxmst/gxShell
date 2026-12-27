@@ -4,13 +4,22 @@ import type { InspectionRun } from "../../../wailsjs/go/workflow";
 import { t } from "../../i18n";
 import { inspectionCheckLabel } from "./inspectionLabels";
 
+function sameReportTarget(current: InspectionRun, baseline: InspectionRun) {
+  if (current.profileId !== baseline.profileId) return false;
+  if (current.sshEndpointId && baseline.sshEndpointId) {
+    if (current.sshEndpointId !== baseline.sshEndpointId) return false;
+    if (current.profileId) return true;
+  }
+  return !!current.sessionId && current.sessionId === baseline.sessionId;
+}
+
 export function InspectionComparison({ run, history, locale, onUpdated, onError }: {
   run: InspectionRun; history: InspectionRun[]; locale: string; onUpdated: (run: InspectionRun) => void; onError: (message: string) => void;
 }) {
   const [baseline, setBaseline] = useState("");
   const [busy, setBusy] = useState(false);
   const candidates = history.filter((r) => r.id !== run.id && r.workflow === run.workflow && r.service === run.service && r.port === run.port &&
-    (run.profileId ? r.profileId === run.profileId : r.sessionId === run.sessionId) && Date.parse(r.createdAt) < Date.parse(run.createdAt) &&
+    sameReportTarget(run, r) && Date.parse(r.createdAt) < Date.parse(run.createdAt) &&
     ["completed", "partial", "cancelled", "failed", "interrupted"].includes(r.state));
   const selected = candidates.find((r) => r.id === baseline)?.id || candidates[0]?.id || "";
   const compare = async () => {

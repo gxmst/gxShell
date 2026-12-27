@@ -271,6 +271,45 @@ func TestServiceDiagnosisCompletesWithStoredEvidence(t *testing.T) {
 	}
 }
 
+func TestServiceReportIgnoresEvidenceForRelatedService(t *testing.T) {
+	run := Run{
+		Workflow: "service_diagnosis", Service: "nginx.service", Language: "zh-CN",
+		Evidence: []Evidence{
+			{ID: "target", Query: Query{Check: "service", Service: "nginx.service", View: "status"}, Status: "collected", Output: "LoadState=loaded\nActiveState=active"},
+			{ID: "log", Query: Query{Check: "service", Service: "nginx.service", View: "logs"}, Status: "collected", Output: "Old entry: ActiveState=failed"},
+			{ID: "related", Query: Query{Check: "service", Service: "php-fpm.service", View: "status"}, Status: "collected", Output: "LoadState=loaded\nActiveState=inactive"},
+		},
+	}
+	doc := fallbackDocument(run)
+	if len(doc.Findings) != 0 {
+		t.Fatalf("logs or related service changed the target conclusion: %+v", doc.Findings)
+	}
+	if got := evidenceFor(run, "service").ID; got != "target" {
+		t.Fatalf("evidenceFor selected %q", got)
+	}
+	for _, wrongID := range []string{"related", "log"} {
+		for i := range doc.Checks {
+			if doc.Checks[i].Check == "service" {
+				doc.Checks[i].Status, doc.Checks[i].Reading = "critical", "服务已停止"
+				doc.Checks[i].EvidenceIDs = []string{wrongID}
+			}
+		}
+		data, err := json.Marshal(doc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		corrected, _, err := normalizeReport(string(data), run)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, check := range corrected.Checks {
+			if check.Check == "service" && (check.Status != "unknown" || check.Reading == "服务已停止" || !containsCheck(check.EvidenceIDs, "target") || containsCheck(check.EvidenceIDs, "related")) {
+				t.Fatalf("incorrect attribution after repairing %s: %+v", wrongID, check)
+			}
+		}
+	}
+}
+
 func TestMeasurementsComeFromEvidence(t *testing.T) {
 	for _, test := range []struct{ check, output, want string }{
 		{"disk", "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/vda1 100 90 10 90% /\ntmpfs 100 0 100 0% /run", "/ · 90%"},

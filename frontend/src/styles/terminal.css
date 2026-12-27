@@ -1226,8 +1226,33 @@
   background: color-mix(in srgb, var(--panel-raised) 80%, transparent);
 }
 
+.broadcast-target-list {
+  display: flex;
+  align-items: center;
+  gap: 4px 8px;
+  flex-wrap: wrap;
+  flex-shrink: 0;
+  max-height: min(120px, 25vh);
+  overflow: auto;
+  padding: 6px 10px;
+  border-top: 1px solid var(--border);
+  background: var(--panel);
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+
+.broadcast-target-list .mini-btn {
+  width: auto;
+  padding-inline: 6px;
+  max-width: 100%;
+  white-space: normal;
+  height: auto;
+  min-height: 24px;
+}
+
 .broadcast-input-bar {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
   padding: 6px 10px;
@@ -1237,6 +1262,7 @@
 
 .broadcast-input-badge {
   display: inline-flex;
+  cursor: pointer;
   align-items: center;
   gap: 5px;
   flex: 0 0 auto;
@@ -1249,7 +1275,7 @@
 }
 
 .broadcast-input-field {
-  flex: 1 1 auto;
+  flex: 1 1 110px;
   min-width: 0;
   height: 26px;
   padding: 0 9px;
@@ -1385,6 +1411,7 @@
 
 .exec-result-title {
   flex: 0 0 auto;
+  max-width: 100%;
   font-size: var(--text-xs);
   font-weight: 700;
   color: var(--text);
@@ -1408,10 +1435,13 @@
   display: flex;
   flex-wrap: wrap;
   gap: 4px;
+  max-height: 80px;
+  overflow-y: auto;
 }
 
 .exec-target-pill {
   display: inline-flex;
+  max-width: min(100%, 24rem);
   align-items: center;
   gap: 4px;
   padding: 1px 7px;
@@ -1420,6 +1450,12 @@
   font-size: 10.5px;
   font-weight: 560;
   transition: transform var(--dur-fast) var(--ease), filter var(--dur-fast) var(--ease);
+}
+
+.exec-target-pill > span:last-child {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .exec-target-pill:hover {

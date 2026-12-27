@@ -323,8 +323,8 @@ build/bin/gxShell.exe
 
 ## 已知限制
 
-1. **文档编辑**：本地和远程文档统一在主工作台打开。
+1. **文档编辑**支持主工作台标签。从 SFTP 打开的远程文本使用独立编辑窗口。
 2. **xterm WebGL 模式下 DOM 无文本**：终端内容抓取必须使用 buffer API
 3. **AI 工具调用需要用户确认**：出于安全考虑，每次执行命令都需用户点击 Run
 4. **Docker 管理依赖 SSH**：不支持本地 Docker socket 直连
-5. **监控仅支持 Linux**：通过解析 `/proc` 文件系统采集数据
+5. **远程监控**在 Linux 上读取 `/proc` 等信息，在 Windows 上通过 SSH 调用 PowerShell 采集指标。
