@@ -80,6 +80,6 @@
     "mermaid": {
       "katex": "0.18.2"
     },
-    "minimatch": "11.0.22"
+    "minimatch": "11.0.33"
   }
 }
