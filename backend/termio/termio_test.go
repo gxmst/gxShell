@@ -5,6 +5,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 	"unicode/utf8"
 )
@@ -131,6 +132,7 @@ func TestPumpFlushesOnEOF(t *testing.T) {
 // data, and must not leak the reader goroutine on its next handoff.
 func TestPumpStops(t *testing.T) {
 	r := newScriptedReader()
+	defer close(r.chunks)
 	stop := make(chan struct{})
 	_, wait := collect(t, r, stop)
 
@@ -141,26 +143,21 @@ func TestPumpStops(t *testing.T) {
 // A reader that produces data while nobody consumes (session gone) exits via
 // the stop select instead of blocking forever on the handoff channel.
 func TestPumpReaderGoroutineExitsAfterStop(t *testing.T) {
-	r := newScriptedReader()
-	stop := make(chan struct{})
-	_, wait := collect(t, r, stop)
+	synctest.Test(t, func(t *testing.T) {
+		r := newScriptedReader()
+		stop := make(chan struct{})
+		_, wait := collect(t, r, stop)
 
-	r.chunks <- []byte("data before stop")
-	close(stop)
-	wait()
+		r.chunks <- []byte("data before stop")
+		// Let the first handoff finish so the reader is inside its next Read
+		// when stop closes. Otherwise it can legitimately exit before that Read.
+		synctest.Wait()
+		close(stop)
+		wait()
 
-	// The pump has exited. The reader goroutine may be blocked handing off one
-	// last chunk; its select on stop must release it.
-	delivered := make(chan struct{})
-	go func() {
+		// Release Read and supply EOF in case the buffered handoff wins the
+		// select. synctest fails if the reader stays blocked after Pump exits.
 		r.chunks <- []byte("late chunk")
-		close(delivered)
-	}()
-	select {
-	case <-delivered:
-		// Reader consumed it (still in Read loop) — also fine; it will exit on
-		// the next handoff select since stop is closed.
-	case <-time.After(500 * time.Millisecond):
-		t.Fatal("reader goroutine appears blocked after stop")
-	}
+		close(r.chunks)
+	})
 }
