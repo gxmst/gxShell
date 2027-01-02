@@ -21,8 +21,8 @@ separately. Locate the CLI on `PATH` or use its known full path. In PowerShell,
 an executable in the current directory needs `./gxshell-cli.exe`; a quoted full
 path needs the call operator `&`.
 
-The user must enable **CLI / MCP server** in gxShell Settings, restart the app,
-and enable access with an alias on each intended server. Keep gxShell running.
+The user must select **Enable AI access** in gxShell Settings, restart the app,
+and select **Allow external AI access** with an alias on each intended server. Keep gxShell running.
 Check access without exposing the local authentication token:
 
 ```sh
@@ -86,8 +86,8 @@ example `cp -a /etc/nginx/nginx.conf /etc/nginx/nginx.conf.bak.$(date +%Y%m%d%H%
 or saving current rules/state), and verify the resulting remote state afterwards
 rather than assuming exit code 0 means success.
 
-Current CLI approvals use risk tiers T0–T3, scoped trust and a separate **Full
-trust for 1 hour** option. Inspect `riskTier`, `approval`, `blockedBy`, `reason`
+Current CLI approvals use risk tiers T0–T3, scoped trust and full trust for
+1 hour or until gxShell exits. Inspect `riskTier`, `approval`, `blockedBy`, `reason`
 and `detail`; do not infer approval behavior from an old command-name whitelist.
 Existing trust does not expand the user's task or authorize enabling broader
 trust. A pending native approval can explain a pause; do not submit duplicates.

@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, within } from '@testing-library/react';
+import { act, fireEvent, render, screen } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import { emptyProfile } from '../../constants';
 import { ProfileModal } from './ProfileModal';
@@ -65,11 +65,12 @@ describe('ProfileModal shortcuts', () => {
       />,
     );
 
+    fireEvent.change(screen.getByLabelText('Host'), { target: { value: 'example.test' } });
+    fireEvent.click(screen.getByRole('tab', { name: 'Advanced' }));
     const description = screen.getByLabelText('Description');
     expect(description.tagName).toBe('TEXTAREA');
     expect((description as HTMLTextAreaElement).value).toBe('first line\nsecond line');
 
-    fireEvent.change(screen.getByLabelText('Host'), { target: { value: 'example.test' } });
     fireEvent.keyDown(window, { key: 's', ctrlKey: true });
 
     expect(onSave).toHaveBeenCalledTimes(1);
@@ -186,34 +187,44 @@ describe('ProfileModal full CLI trust', () => {
     if (mode) profile.cliTrustUntil = new Date(Date.now() + 30 * 60 * 1000).toISOString();
     const onSave = vi.fn();
     render(<ProfileModal profile={profile} profiles={[]} language="zh-CN" onClose={vi.fn()} onSave={onSave} onPickKey={async () => ''} onDelete={vi.fn()} onDuplicate={vi.fn()} />);
-    return { onSave, select: screen.getByLabelText('限时信任外部 AI CLI 自动化') };
+    fireEvent.click(screen.getByRole('tab', { name: '高级选项' }));
+    return { onSave, select: screen.getByLabelText('外部 AI 限时信任') };
   }
 
-  it('offers exactly one full-trust duration and saves a one-hour deadline', () => {
+  it('offers the five approval choices and saves a one-hour full trust deadline', () => {
     const now = Date.now();
     vi.spyOn(Date, 'now').mockReturnValue(now);
     const { onSave, select } = renderProfile();
-    const fullOptions = Array.from((select as HTMLSelectElement).options).filter((option) => option.textContent?.includes('完全信任'));
-    expect(fullOptions.map((option) => option.value)).toEqual(['full-1']);
+    expect(Array.from((select as HTMLSelectElement).options, option => option.value)).toEqual(['off', '1', '12', 'full-1', 'full-session']);
     fireEvent.change(select, { target: { value: 'full-1' } });
-    expect(within(select).getByRole('option', { selected: true })).toHaveTextContent('完全信任生效至');
+    expect(select).toHaveDisplayValue(/完全信任生效至/);
     fireEvent.keyDown(window, { key: 's', ctrlKey: true });
     expect(onSave).toHaveBeenCalledTimes(1);
     expect(onSave.mock.calls[0][0].cliTrustMode).toBe('full');
     expect(Date.parse(onSave.mock.calls[0][0].cliTrustUntil)).toBe(now + 60 * 60 * 1000);
   });
 
-  it.each(['off', '4'])('clears full-trust mode when selecting %s', (duration) => {
+  it('replaces a deadline with a session-only choice', () => {
+    const { onSave, select } = renderProfile('full');
+    fireEvent.change(select, { target: { value: 'full-session' } });
+    fireEvent.keyDown(window, { key: 's', ctrlKey: true });
+    expect(onSave.mock.calls[0][0]).toMatchObject({ cliTrustMode: 'full-session', cliTrustUntil: undefined });
+  });
+
+  it.each(['off', '12'])('clears full-trust mode when selecting %s', (duration) => {
+    const now = Date.now();
+    vi.spyOn(Date, 'now').mockReturnValue(now);
     const { onSave, select } = renderProfile('full');
     fireEvent.change(select, { target: { value: duration } });
     fireEvent.keyDown(window, { key: 's', ctrlKey: true });
     expect(onSave.mock.calls[0][0].cliTrustMode).toBeUndefined();
     if (duration === 'off') expect(onSave.mock.calls[0][0].cliTrustUntil).toBeUndefined();
+    else expect(Date.parse(onSave.mock.calls[0][0].cliTrustUntil)).toBe(now + 12 * 60 * 60 * 1000);
   });
 
   it('clears both the mode and deadline when disabling CLI access', () => {
     const { onSave } = renderProfile('full');
-    fireEvent.click(screen.getByLabelText('允许 CLI / MCP 访问'));
+    fireEvent.click(screen.getByLabelText('允许外部 AI 访问'));
     fireEvent.keyDown(window, { key: 's', ctrlKey: true });
     expect(onSave.mock.calls[0][0]).toMatchObject({ cliEnabled: false, cliTrustMode: undefined, cliTrustUntil: undefined });
   });
@@ -227,11 +238,61 @@ describe('ProfileModal connection test', () => {
     return { onSave, test: screen.getByRole('button', { name: 'Test connection' }), host: screen.getByLabelText('Host') };
   }
 
+  it('reveals all missing fields, focuses the first one and preserves edits on other tabs', () => {
+    const { onSave } = setup(vi.fn());
+    fireEvent.change(screen.getByLabelText('Username'), { target: { value: ' ' } });
+    fireEvent.change(screen.getByLabelText('Port'), { target: { value: '' } });
+    fireEvent.click(screen.getByRole('tab', { name: 'Advanced' }));
+    fireEvent.change(screen.getByLabelText('Description'), { target: { value: 'keep this' } });
+    fireEvent.click(screen.getByRole('checkbox', { name: /external AI/i }));
+    fireEvent.keyDown(window, { key: 's', ctrlKey: true });
+    expect(screen.getByLabelText('Host')).toHaveFocus();
+    expect(screen.getByLabelText('Host')).toHaveAccessibleDescription('Host is required');
+    expect(screen.getByLabelText('Port')).toHaveValue('');
+    expect(screen.getByLabelText('Port')).toHaveAttribute('aria-invalid', 'true');
+    expect(screen.getByLabelText('Username')).toHaveAttribute('aria-invalid', 'true');
+    fireEvent.change(screen.getByLabelText('Host'), { target: { value: 'host.test' } });
+    expect(screen.getByLabelText('Host')).not.toHaveAttribute('aria-invalid');
+    fireEvent.change(screen.getByLabelText('Username'), { target: { value: ' user ' } });
+    fireEvent.change(screen.getByLabelText('Port'), { target: { value: '2222' } });
+    fireEvent.keyDown(window, { key: 's', ctrlKey: true });
+    expect(screen.getByRole('tab', { name: 'Advanced' })).toHaveAttribute('aria-selected', 'true');
+    expect(screen.getByLabelText('Description')).toHaveValue('keep this');
+    expect(document.activeElement).toHaveAttribute('aria-invalid', 'true');
+    expect(onSave).not.toHaveBeenCalled();
+    fireEvent.change(document.activeElement!, { target: { value: 'worker' } });
+    fireEvent.keyDown(window, { key: 's', ctrlKey: true });
+    expect(onSave.mock.calls[0][0]).toMatchObject({ host: 'host.test', port: 2222, username: 'user', description: 'keep this' });
+  });
+
+  it('prevents duplicate copies and saves until the first copy completes', async () => {
+    const profile = emptyProfile();
+    profile.id = 'saved';
+    profile.host = 'saved.test';
+    const onSave = vi.fn();
+    let finish!: () => void;
+    const onDuplicate = vi.fn(() => new Promise<void>(resolve => { finish = resolve; }));
+    render(<ProfileModal profile={profile} profiles={[profile]} language="en" onClose={vi.fn()}
+      onSave={onSave} onPickKey={async () => ''} onDelete={vi.fn()} onDuplicate={onDuplicate} />);
+    const duplicate = screen.getByRole('button', { name: 'Duplicate' });
+    fireEvent.click(duplicate);
+    fireEvent.click(duplicate);
+    fireEvent.keyDown(window, { key: 's', ctrlKey: true });
+    expect(duplicate).toBeDisabled();
+    expect(onDuplicate).toHaveBeenCalledExactlyOnceWith('saved');
+    expect(onSave).not.toHaveBeenCalled();
+    await act(async () => finish());
+    expect(duplicate).toBeEnabled();
+  });
+
   it('validates the draft, reports failures and retries without saving', async () => {
     const onTest = vi.fn().mockRejectedValueOnce(new Error('authentication refused')).mockResolvedValueOnce(undefined);
     const { onSave, test, host } = setup(onTest);
     fireEvent.click(test);
-    expect(screen.getByRole('status')).toHaveTextContent('Host is required');
+    expect(host).toHaveFocus();
+    expect(host).toHaveAccessibleDescription('Host is required');
+    expect(screen.getAllByText('Host is required')).toHaveLength(1);
+    expect(screen.getByRole('status')).toBeEmptyDOMElement();
     expect(onTest).not.toHaveBeenCalled();
     fireEvent.change(host, { target: { value: 'example.test' } });
     fireEvent.click(test);

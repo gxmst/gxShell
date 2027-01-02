@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type Dispatch, type SetStateAction } from "react";
-import { GetStartupFile } from "../../wailsjs/go/app/App";
+import { drainLaunchFiles, openLiveLaunch } from "../utils/documentLaunch";
 import { EventsOn } from "../../wailsjs/runtime/runtime";
 import type { Drawer, Tab } from "../types";
 import type { KiRequest } from "../components/modals/KeyboardInteractiveDialog";
@@ -29,6 +29,7 @@ export function useAppFileEvents({
   const [kiRequests, setKiRequests] = useState<KiRequest[]>([]);
   const langRef = useRef(language);
   langRef.current = language;
+  const pullingStartupFiles = useRef(false);
 
   useEffect(() => {
 
@@ -43,7 +44,7 @@ export function useAppFileEvents({
       if (!isSupportedDocumentPath(filePath)) return;
       openMarkdownFile(filePath);
     };
-    const unsubExternalFileOpen = EventsOn("file:open-external", openExternalDocument);
+    const unsubExternalFileOpen = EventsOn("file:open-external", (path: string) => openLiveLaunch(path, openExternalDocument));
 
     const unsubRecordingError = EventsOn("recording:error", (payload: { error?: string }) => {
       notify(payload?.error || "Failed to finalize recording", "error");
@@ -75,14 +76,12 @@ export function useAppFileEvents({
       }));
     });
 
-    // Pull side of the file-open handshake. On first launch the Go side may emit
-    // "file:open" during OnDomReady, before this listener exists, so the pushed
-    // event is lost and the app opens without the document. Pulling once here,
-    // right after the listener is registered, recovers that file. Both paths are
-    // idempotent because openMarkdownFile de-duplicates by tab.
-    GetStartupFile().then((filePath) => {
-      if (filePath) openExternalDocument(filePath);
-    }).catch(() => undefined);
+    // Subscribe before draining launches that arrived during startup. React
+    // may re-run this effect while the first bridge call is still pending.
+    if (!pullingStartupFiles.current) {
+      pullingStartupFiles.current = true;
+      void drainLaunchFiles(openExternalDocument).catch(() => { pullingStartupFiles.current = false; });
+    }
 
     // 托盘菜单事件监听
     const unsubTrayNewConnection = EventsOn("tray:new-connection", handleNewConnection);

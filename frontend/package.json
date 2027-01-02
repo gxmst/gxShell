@@ -1,7 +1,7 @@
 {
   "name": "frontend",
   "private": true,
-  "version": "1.9.0",
+  "version": "1.9.1",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -30,6 +30,7 @@
     "@codemirror/state": "6.7.1",
     "@codemirror/view": "6.43.8",
     "@lezer/highlight": "1.2.1",
+    "@lezer/markdown": "1.7.2",
     "@wailsio/runtime": "3.1.0",
     "@xterm/addon-fit": "^0.11.0",
     "@xterm/addon-search": "^0.16.0",
@@ -41,6 +42,7 @@
     "dompurify": "^3.4.17",
     "highlight.js": "^11.11.1",
     "jsonc-parser": "3.3.1",
+    "katex": "0.18.2",
     "lucide-react": "^1.14.0",
     "marked": "^18.0.3",
     "mermaid": "^11.16.0",

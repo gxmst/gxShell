@@ -1,6 +1,12 @@
 package app
 
-import "context"
+import (
+	"context"
+	"path/filepath"
+	"strings"
+
+	"github.com/wailsapp/wails/v3/pkg/application"
+)
 
 // This file is the seam between the root Wails entry point (package main) and
 // the application implementation, which lives here so the repository root stays
@@ -27,8 +33,8 @@ import "context"
 type Hooks struct {
 	Startup              func(ctx context.Context) error
 	PrepareWindow        func(ctx context.Context)
-	BeforeClose          func(ctx context.Context) (prevent bool)
 	Shutdown             func(ctx context.Context)
+	CanLaunch            func() bool
 	SecondInstanceLaunch func(args []string)
 }
 
@@ -38,8 +44,8 @@ func NewHooks(a *App) Hooks {
 	return Hooks{
 		Startup:              a.startup,
 		PrepareWindow:        a.prepareWindow,
-		BeforeClose:          a.beforeClose,
 		Shutdown:             a.shutdown,
+		CanLaunch:            a.canLaunch,
 		SecondInstanceLaunch: a.handleSecondInstanceLaunch,
 	}
 }
@@ -51,6 +57,23 @@ func SetTrayIcon(a *App, icon []byte) {
 	a.trayIcon = append([]byte(nil), icon...)
 }
 
+// LaunchDocuments also handles older Wails senders that pass relative paths.
+func LaunchDocuments(args []string, workingDir string) []string {
+	var paths []string
+	for _, path := range args {
+		if path == "" || strings.HasPrefix(path, "-") || !isSupportedDocumentPath(path) {
+			continue
+		}
+		if !filepath.IsAbs(path) && filepath.IsAbs(workingDir) {
+			path = filepath.Join(workingDir, path)
+		}
+		if abs, err := filepath.Abs(path); err == nil {
+			paths = append(paths, abs)
+		}
+	}
+	return paths
+}
+
 // SetStartupFilePath records a document the OS passed on the command line (an
 // "Open with" or double-click launch). prepareWindow authorizes and stashes it.
 //
@@ -58,7 +81,20 @@ func SetTrayIcon(a *App, icon []byte) {
 // in prepareWindow, and a renderer that could set it would be choosing what the app
 // treats as a genuine user file choice.
 func SetStartupFilePath(a *App, path string) {
-	a.startupFilePath = path
+	a.startupFilePaths = append(a.startupFilePaths, path)
+}
+
+// InitialWindowOptions creates only one WebView for an Explorer launch. File
+// names are delivered through the native queue, never through the URL.
+func InitialWindowOptions(a *App) application.WebviewWindowOptions {
+	options := workbenchOptions()
+	if readerLaunch(a.startupFilePaths) {
+		options = readerOptions()
+	} else if len(a.startupFilePaths) > 0 {
+		options.URL = "/?openDocument=1"
+	}
+	ApplyInitialMainWindowTheme(&options)
+	return options
 }
 
 // SetupSystemTray installs the Wails tray menu for the workbench.

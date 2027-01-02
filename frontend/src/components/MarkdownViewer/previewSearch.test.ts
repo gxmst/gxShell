@@ -10,6 +10,14 @@ describe('rendered document search', () => {
     expect(matches.every((range) => range.toString() === '证据')).toBe(true);
   });
 
+  it('keeps a match intact across highlighted spans and inline formatting but not across blocks', () => {
+    const root = document.createElement('div');
+    root.innerHTML = '<p>一段<strong>加粗</strong>文字</p><pre><code><span>const</span> amount = <span>42</span></code></pre>';
+    expect(findPreviewRanges(root, '段加粗文')[0].toString()).toBe('段加粗文');
+    expect(findPreviewRanges(root, 'const amount = 42')[0].toString()).toBe('const amount = 42');
+    expect(findPreviewRanges(root, '文字const')).toEqual([]);
+  });
+
   it('matches literal punctuation and preserves Unicode offsets', () => {
     const root = document.createElement('div');
     root.textContent = 'İx A[0] a[0] 中文😀';
@@ -27,6 +35,14 @@ describe('rendered document search', () => {
       expect(found.length).toBeGreaterThan(0);
       expect(found.every((match) => match.toLowerCase() === query.toLowerCase())).toBe(true);
     }
+  });
+
+  it('expands numbered, named and unmatched optional captures using the original source', () => {
+    const text = '一二 一';
+    const result = findTextMatches(text, '(?<first>一)(?<second>二)?', { regex: true }, '$<second>-$12-$2-$&-$$');
+    expect(result.replacements).toEqual(['二-一2-二-一二-$', '-一2--一-$']);
+    expect(findTextMatches(text, '(?=一)', { regex: true }, 'a').offsets).toEqual(new Uint32Array([0, 0, 3, 3]));
+    expect(() => findTextMatches(text, '[', { regex: true })).toThrow(SyntaxError);
   });
 
   it('searches offscreen text and bounds match storage for repetitive large files', () => {

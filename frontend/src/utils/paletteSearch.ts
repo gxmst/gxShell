@@ -1,3 +1,5 @@
+import { parseConnectionAddress } from "./connectionAddress";
+
 export type PaletteMode = "all" | "commands" | "sessions" | "connections";
 
 export type PaletteResultLike = {
@@ -42,41 +44,9 @@ export type ParsedQuickConnectTarget = {
  * `user@host:port`, including bracketed IPv6 `user@[::1]:2222`).
  */
 export function parseQuickConnectTarget(raw: string): ParsedQuickConnectTarget | null {
-  const trimmed = raw.trim();
-  if (!trimmed || /\s/.test(trimmed)) return null;
-  const at = trimmed.indexOf("@");
-  if (at <= 0 || at === trimmed.length - 1) return null;
-  const username = trimmed.slice(0, at);
-  if (!/^[A-Za-z0-9._-]+$/.test(username)) return null;
-  const rest = trimmed.slice(at + 1);
-  let host = "";
-  let port = 22;
-  if (rest.startsWith("[")) {
-    const end = rest.indexOf("]");
-    if (end <= 1) return null;
-    host = rest.slice(1, end);
-    const tail = rest.slice(end + 1);
-    if (tail.startsWith(":")) {
-      const parsedPort = Number(tail.slice(1));
-      if (!Number.isInteger(parsedPort) || parsedPort < 1 || parsedPort > 65535) return null;
-      port = parsedPort;
-    } else if (tail !== "") {
-      return null;
-    }
-  } else {
-    if (rest.indexOf(":") !== rest.lastIndexOf(":")) return null;
-    const colon = rest.lastIndexOf(":");
-    if (colon > 0) {
-      const parsedPort = Number(rest.slice(colon + 1));
-      if (!Number.isInteger(parsedPort) || parsedPort < 1 || parsedPort > 65535) return null;
-      host = rest.slice(0, colon);
-      port = parsedPort;
-    } else {
-      host = rest;
-    }
-  }
-  if (!host || !/^[A-Za-z0-9._:-]+$/.test(host) || !/[A-Za-z0-9]/.test(host)) return null;
-  return { username, host, port };
+  const address = parseConnectionAddress(raw);
+  if (!address?.username) return null;
+  return { username: address.username, host: address.host, port: address.port ?? 22 };
 }
 
 export function parsePaletteQuery(raw: string): ParsedPaletteQuery {

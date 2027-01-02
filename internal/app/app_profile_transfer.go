@@ -401,8 +401,11 @@ func (a *App) mergeImportedProfiles(candidates []profileImportCandidate) (map[st
 	if result["added"] == 0 && result["updated"] == 0 {
 		return result, nil
 	}
-	if err := a.store.SaveProfiles(existing); err != nil {
+	if err := a.commitProfiles(existing); err != nil {
 		return nil, err
+	}
+	for index := range importedProfileIndexes {
+		a.cliSessionTrust.Delete(existing[index].ID)
 	}
 	a.refreshSystemTray()
 	for profileID, secret := range secretUpdates {

@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import clsx from "clsx";
-import { Activity, BookOpen, Check, Database, Download, FileText, FolderPlus, Globe, HardDrive, KeyRound, Palette, RefreshCw, RotateCcw, Save, Search, Settings2, ShieldCheck, TerminalSquare, Trash2, X } from "lucide-react";
+import { Activity, BookOpen, Bot, Check, Database, Download, FileText, FolderPlus, Globe, HardDrive, KeyRound, Palette, RefreshCw, RotateCcw, Save, Search, Settings2, ShieldCheck, TerminalSquare, Trash2, X } from "lucide-react";
 import { CheckForUpdate, ExportHistory, GetVersion, IsTextContextMenuRegistered, RegisterTextContextMenu, SelectRunbookDir, UnregisterTextContextMenu } from "../../../wailsjs/go/app/App";
 import { BrowserOpenURL } from "../../../wailsjs/runtime/runtime";
 import { types, version as versionModel } from "../../../wailsjs/go/models";
@@ -8,11 +8,15 @@ import { appThemes, fontPresets, terminalThemes, themeDisplayName } from "../../
 import { normalizeAppTheme } from "../../utils/format";
 import { defaultSessionLog, defaultSessionLogRetention, normalizeFontSize, normalizeLineHeight, normalizeScrollbackLines } from "../../utils/terminalSettings";
 import { t } from "../../i18n";
+import { AIAccessDetails } from "./AIAccessDetails";
 import { KnownHostsManager } from "./KnownHostsManager";
 import { NamedSecretsManager } from "./NamedSecretsManager";
 import { HighlightRulesEditor } from "./HighlightRulesEditor";
 import { SessionLogFields, SessionLogRetentionFields } from "./SessionLogFields";
 import { TerminalCompatibilityFields } from "./TerminalCompatibilityFields";
+import { isImeComposing } from "../../utils/ime";
+import { hasActiveOverlay } from "../../utils/overlayManager";
+import { handleTabKeyDown } from "../../utils/tabNavigation";
 import { highlightRuleError } from "../../utils/highlight";
 import { useSettingsDraft, type SaveSettings } from "./useSettingsDraft";
 import { useActiveIndicator } from "../../hooks/useActiveIndicator";
@@ -32,24 +36,26 @@ const themePreview: Record<string, { bg: string; surface: string; accent: string
   "Twilight Amber": { bg: "#120d09", surface: "#3a281c", accent: "#ffb86b" },
 };
 
-function SettingsSection({ icon, title, description, category, children }: { icon: ReactNode; title: string; description: string; category?: SettingsCategory; children: ReactNode }) {
+function SettingsSection({ icon, title, description, category, searchTerms, hideHeading, children }: { hideHeading?: boolean; icon: ReactNode; title: string; description: string; category?: SettingsCategory; searchTerms?: string; children: ReactNode }) {
   return (
-    <section className="settings-card" data-category={category}>
-      <div className="settings-card-heading">
-        <span className="settings-card-icon">{icon}</span>
-        <div className="min-w-0">
-          <div className="settings-card-title">{title}</div>
-          <div className="settings-card-description">{description}</div>
+    <section className="settings-card" data-category={category} data-search-terms={searchTerms}>
+      {!hideHeading && (
+        <div className="settings-card-heading">
+          <span className="settings-card-icon">{icon}</span>
+          <div className="min-w-0">
+            <div className="settings-card-title">{title}</div>
+            <div className="settings-card-description">{description}</div>
+          </div>
         </div>
-      </div>
+      )}
       <div className="settings-card-body">{children}</div>
     </section>
   );
 }
 
-function SettingsField({ label, hint, children, wide = false }: { label: string; hint?: string; children: ReactNode; wide?: boolean }) {
+function SettingsField({ label, hint, children, searchTerms, wide = false }: { searchTerms?: string; label: string; hint?: string; children: ReactNode; wide?: boolean }) {
   return (
-    <label className={wide ? "settings-field settings-field-wide" : "settings-field"}>
+    <label className={wide ? "settings-field settings-field-wide" : "settings-field"} data-search-terms={searchTerms}>
       <span className="settings-field-label">{label}</span>
       {children}
       {hint && <span className="settings-field-hint">{hint}</span>}
@@ -99,6 +105,7 @@ export function SettingsPanel({
   const { draft, setDraft, dirty, discard, conflicts, resolve, save, saving } = useSettingsDraft(settings);
   const [category, setCategory] = useState<SettingsCategory>(initialCategory);
   const [settingsQuery, setSettingsQuery] = useState("");
+  const searchInput = useRef<HTMLInputElement>(null);
   const [searchMatchCount, setSearchMatchCount] = useState<number | null>(null);
   const settingsPageRef = useRef<HTMLDivElement>(null);
   const mainScrollRef = useRef<HTMLDivElement>(null);
@@ -143,9 +150,18 @@ export function SettingsPanel({
   // made during the write still need saving.
   const commit = useCallback(async () => {
     if (!dirty) return true;
-    if (conflictMessage) { onNotify?.(conflictMessage, "error"); return false; }
+    if (conflictMessage) return false;
     const ruleError = (draft.highlightRules || []).map((rule) => highlightRuleError(rule, lang)).find(Boolean);
-    if (ruleError) { onNotify?.(ruleError, "error"); return false; }
+    if (ruleError) {
+      setSettingsQuery("");
+      setCategory("terminal");
+      window.requestAnimationFrame(() => {
+        const invalid = settingsPageRef.current?.querySelector<HTMLInputElement>('.highlight-rule-row [aria-invalid="true"]');
+        invalid?.focus({ preventScroll: true });
+        invalid?.closest(".highlight-rule-row")?.parentElement?.scrollIntoView?.({ block: "center" });
+      });
+      return false;
+    }
     try {
       if (!await save(normalizedDraft, onSave)) return false;
       setSavedFeedback(true);
@@ -175,10 +191,48 @@ export function SettingsPanel({
   // navigation after the panel is gone.
   useEffect(() => () => dirtyCallbackRef.current?.(false, async () => true), []);
 
-  // Ctrl+S is the reflex for a form with a Save button. Bound on the panel
-  // subtree rather than the window so it cannot shadow a terminal's Ctrl+S.
+  useEffect(() => {
+    if (!standalone) return;
+    const shortcut = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || isImeComposing(event) || hasActiveOverlay()) return;
+      if (!(event.ctrlKey || event.metaKey) || event.altKey || event.shiftKey) return;
+      if (event.key.toLowerCase() === "f") {
+        event.preventDefault();
+        searchInput.current?.focus();
+        searchInput.current?.select();
+      } else if (event.key.toLowerCase() === "s") {
+        event.preventDefault();
+        void commitRef.current();
+      }
+    };
+    window.addEventListener("keydown", shortcut);
+    return () => window.removeEventListener("keydown", shortcut);
+  }, [standalone]);
+
+  const endSearch = () => {
+    setSettingsQuery("");
+    searchInput.current?.focus();
+  };
+
   const onKeyDown = (event: React.KeyboardEvent) => {
-    if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "s") {
+    if (event.defaultPrevented || isImeComposing(event) || hasActiveOverlay()) return;
+    if (event.key === "Escape" && settingsQuery && (standalone || event.target === searchInput.current)) {
+      event.preventDefault();
+      event.stopPropagation();
+      endSearch();
+      return;
+    }
+    if (event.key === "Enter" && settingsQuery && event.target === searchInput.current) {
+      event.preventDefault();
+      const root = settingsPageRef.current;
+      const match = root?.querySelector<HTMLElement>(".settings-search-match")
+        ?? root?.querySelector<HTMLElement>(".settings-card:not(.settings-card-hidden)");
+      const control = match?.matches("button") ? match : match?.querySelector<HTMLElement>("input:enabled, select:enabled, button:enabled, textarea:enabled");
+      control?.focus({ preventScroll: true });
+      match?.scrollIntoView?.({ block: "nearest" });
+      return;
+    }
+    if (!standalone && (event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "s") {
       event.preventDefault();
       void commit();
     }
@@ -189,10 +243,11 @@ export function SettingsPanel({
   // In standalone mode, searching expands all categories and hides non-matching
   // cards so every preference is reachable from one search box; in sidebar mode
   // search remains additive and scrolls to the first match.
-  useEffect(() => {
+  useLayoutEffect(() => {
     const root = settingsPageRef.current;
     if (!root) return;
-    const query = settingsQuery.trim().toLocaleLowerCase();
+    const normalize = (text: string) => text.toLocaleLowerCase().replace(/\s+/g, "");
+    const query = normalize(settingsQuery);
     const cards = Array.from(root.querySelectorAll<HTMLElement>(".settings-card"));
     const candidates = Array.from(root.querySelectorAll<HTMLElement>(
       ".settings-field, .settings-toggle-row, .theme-choice, .settings-card",
@@ -204,11 +259,12 @@ export function SettingsPanel({
       return;
     }
     const fields = candidates.filter((element) => !element.classList.contains("settings-card"));
-    const matches = fields.filter((element) => (element.textContent || "").toLocaleLowerCase().includes(query));
+    const matchesQuery = (element: HTMLElement) => [element.textContent, element.dataset.searchTerms].some(text => text && normalize(text).includes(query));
+    const matches = fields.filter(matchesQuery);
     if (standalone) {
       let visibleCards = 0;
       cards.forEach((card) => {
-        const cardMatches = (card.textContent || "").toLocaleLowerCase().includes(query);
+        const cardMatches = matchesQuery(card) || matches.some(field => card.contains(field));
         if (!cardMatches) {
           card.classList.add("settings-card-hidden");
         } else {
@@ -220,22 +276,24 @@ export function SettingsPanel({
         fields.filter((element) => !matches.includes(element)).forEach((element) => element.classList.add("settings-search-dim"));
       }
       setSearchMatchCount(visibleCards);
+      if (mainScrollRef.current) mainScrollRef.current.scrollTop = 0;
+      matches[0]?.scrollIntoView?.({ block: "nearest" });
       return;
     }
-    const targets = matches.length ? matches : cards.filter((element) => (element.textContent || "").toLocaleLowerCase().includes(query));
+    const targets = matches.length ? matches : cards.filter(matchesQuery);
     if (!targets.length) {
       setSearchMatchCount(0);
       return;
     }
     setSearchMatchCount(targets.length);
     targets[0].classList.add("settings-search-match");
-    targets[0].scrollIntoView?.({ block: "center", behavior: "smooth" });
+    targets[0].scrollIntoView?.({ block: "center" });
     if (matches.length) {
       fields.filter((element) => !matches.includes(element)).forEach((element) => element.classList.add("settings-search-dim"));
     }
     const clear = window.setTimeout(() => targets[0]?.classList.remove("settings-search-match"), 1800);
     return () => window.clearTimeout(clear);
-  }, [settingsQuery, standalone, category]);
+  }, [settingsQuery, standalone, category, lang]);
 
   const selectCategory = (next: SettingsCategory) => {
     setCategory(next);
@@ -253,6 +311,15 @@ export function SettingsPanel({
       IsTextContextMenuRegistered().then(setMdMenu).catch(() => {});
     }
   };
+
+  const aiAccessSettings = (
+    <SettingsSection category={standalone ? "security" : "connections"} icon={<Bot size={15} />}
+      title={t(lang, "aiAccessTitle")} description={t(lang, "aiAccessHint")} searchTerms="MCP CLI Skill Codex Claude">
+      <SettingsToggle checked={draft.cliServerEnabled ?? false} onChange={checked => update({ cliServerEnabled: checked })}
+        label={t(lang, "cliServerEnabled")} hint={t(lang, "cliServerEnabledHint")} />
+      <AIAccessDetails lang={lang} enabled={draft.cliServerEnabled ?? false} onNotify={onNotify} />
+    </SettingsSection>
+  );
 
   // The manual check reports whatever it finds, including "up to date" and
   // failures. That is the difference from the startup check, which stays quiet
@@ -288,8 +355,8 @@ export function SettingsPanel({
     { id: "terminal", icon: <TerminalSquare size={15} />, label: t(lang, "settingsTerminal"), description: t(lang, "settingsTerminalHint") },
     { id: "connections", icon: <Activity size={15} />, label: t(lang, "settingsConnections"), description: t(lang, "settingsConnectionsHint") },
     { id: "vault", icon: <KeyRound size={15} />, label: t(lang, "settingsNavVault"), description: t(lang, "secretVaultHint") },
-    { id: "security", icon: <ShieldCheck size={15} />, label: t(lang, "settingsNavSecurity"), description: t(lang, "settingsSystemIntegrationHint") },
-    { id: "data", icon: <Database size={15} />, label: t(lang, "settingsNavData"), description: t(lang, "settingsDataTrustHint") },
+    { id: "security", icon: <ShieldCheck size={15} />, label: t(lang, "settingsNavSecurity"), description: t(lang, "settingsNavSecurityHint") },
+    { id: "data", icon: <Database size={15} />, label: t(lang, "settingsNavData"), description: t(lang, "settingsNavDataHint") },
   ];
 
   const activeNav = navItems.find((item) => item.id === category) || navItems[0];
@@ -299,26 +366,26 @@ export function SettingsPanel({
   const sections = (
     <>
       {showCategory("appearance") && (
-        <SettingsSection category="appearance" icon={<Palette size={15} />} title={t(lang, "settingsAppearance")} description={t(lang, "settingsAppearanceHint")}>
+        <SettingsSection category="appearance" hideHeading={standalone && !isSearching} searchTerms="appearance 外观" icon={<Palette size={15} />} title={t(lang, "settingsAppearance")} description={t(lang, "settingsAppearanceHint")}>
           <div className="settings-grid">
-            <SettingsField label={t(lang, "lang")}>
+            <SettingsField searchTerms="language 语言" label={t(lang, "lang")}>
               <select className="input compact-input" value={draft.language || "en"} onChange={(event) => update({ language: event.target.value })}><option value="en">English</option><option value="zh-CN">简体中文</option></select>
             </SettingsField>
-            <SettingsField label={t(lang, "interfaceScale")}>
+            <SettingsField searchTerms="zoom scale 缩放" label={t(lang, "interfaceScale")}>
               <select className="input compact-input" value={draft.uiScale || 100} onChange={event => update({ uiScale: Number(event.target.value) })}>
                 {[90, 100, 110, 125].map(value => <option key={value} value={value}>{value}%</option>)}
               </select>
             </SettingsField>
-            <SettingsField label={t(lang, "theme")} wide={standalone}>
+            <SettingsField searchTerms="theme 主题" label={t(lang, "theme")} wide={standalone}>
               <select className="input compact-input" value={normalizeAppTheme(draft.themeName)} onChange={(event) => setAppTheme(event.target.value)}>{appThemes.map((theme) => <option key={theme} value={theme}>{themeDisplayName(theme, lang)}</option>)}</select>
             </SettingsField>
           </div>
-          <div className="theme-picker" role="list" aria-label={t(lang, "theme")}>
+          <div className="theme-picker" role="group" aria-label={t(lang, "theme")}>
             {appThemes.map((theme) => {
               const preview = themePreview[theme] || themePreview.Dark;
               const selected = normalizeAppTheme(draft.themeName) === theme;
               return (
-                <button key={theme} type="button" className={selected ? "theme-choice theme-choice-active" : "theme-choice"} onClick={() => setAppTheme(theme)} title={themeDisplayName(theme, lang)}>
+                <button key={theme} type="button" aria-pressed={selected} className={selected ? "theme-choice theme-choice-active" : "theme-choice"} onClick={() => setAppTheme(theme)} title={themeDisplayName(theme, lang)}>
                   <span className="theme-choice-preview" style={{ background: preview.bg }}><span style={{ background: preview.surface }} /><i style={{ background: preview.accent }} /></span>
                   <span>{themeDisplayName(theme, lang)}</span>
                 </button>
@@ -335,7 +402,7 @@ export function SettingsPanel({
       )}
 
       {showCategory("terminal") && (
-        <SettingsSection category="terminal" icon={<TerminalSquare size={15} />} title={t(lang, "settingsTerminal")} description={t(lang, "settingsTerminalHint")}>
+        <SettingsSection category="terminal" hideHeading={standalone && !isSearching} searchTerms="terminal 终端" icon={<TerminalSquare size={15} />} title={t(lang, "settingsTerminal")} description={t(lang, "settingsTerminalHint")}>
           <div className="settings-grid">
             <SettingsField label={t(lang, "termTheme")}><select className="input compact-input" value={draft.terminal.themeName} onChange={(event) => updateTerm({ themeName: event.target.value })}>{Object.keys(terminalThemes).map((theme) => <option key={theme} value={theme}>{themeDisplayName(theme, lang)}</option>)}</select></SettingsField>
             <SettingsField label={t(lang, "size")}><input className="input compact-input" type="number" min={9} max={30} value={draft.terminal.fontSize} onChange={(event) => { const value = event.currentTarget.valueAsNumber; if (Number.isFinite(value)) updateTerm({ fontSize: value }); }} onBlur={() => updateTerm({ fontSize: normalizeFontSize(draft.terminal.fontSize) })} /></SettingsField>
@@ -361,7 +428,7 @@ export function SettingsPanel({
                 <option value="underline">{t(lang, "cursorUnderline")}</option>
               </select>
             </SettingsField>
-            <SettingsField label={t(lang, "scrollbackLabel")} hint={t(lang, "scrollbackHint")} wide={!standalone}>
+            <SettingsField searchTerms="scrollback 回滚" label={t(lang, "scrollbackLabel")} hint={t(lang, "scrollbackHint")} wide={!standalone}>
               <input
                 className="input compact-input"
                 type="number"
@@ -376,9 +443,9 @@ export function SettingsPanel({
                 onBlur={() => updateTerm({ scrollbackLines: normalizeScrollbackLines(draft.terminal.scrollbackLines) })}
               />
             </SettingsField>
-            <SettingsField label={t(lang, "font")} wide={!standalone}><select className="input compact-input" value={draft.terminal.fontFamily} onChange={(event) => updateTerm({ fontFamily: event.target.value })}>{fontPresets.map((font) => <option key={font} value={font}>{font.split(",")[0].trim()}</option>)}</select></SettingsField>
-            <SettingsField label={t(lang, "highlighting")} wide={!standalone}><select className="input compact-input" value={draft.highlightLevel || "off"} onChange={(event) => update({ highlightLevel: event.target.value })}><option value="off">{t(lang, "highlightOff")}</option><option value="basic">{t(lang, "highlightBasic")}</option><option value="full">{t(lang, "highlightFull")}</option></select></SettingsField>
-            <SettingsField label={t(lang, "rightClickAction")} hint={t(lang, "rightClickActionHint")} wide={!standalone}>
+            <SettingsField searchTerms="font 字体" label={t(lang, "font")} wide={!standalone}><select className="input compact-input" value={draft.terminal.fontFamily} onChange={(event) => updateTerm({ fontFamily: event.target.value })}>{fontPresets.map((font) => <option key={font} value={font}>{font.split(",")[0].trim()}</option>)}</select></SettingsField>
+            <SettingsField searchTerms="highlight 高亮" label={t(lang, "highlighting")} wide={!standalone}><select className="input compact-input" value={draft.highlightLevel || "off"} onChange={(event) => update({ highlightLevel: event.target.value })}><option value="off">{t(lang, "highlightOff")}</option><option value="basic">{t(lang, "highlightBasic")}</option><option value="full">{t(lang, "highlightFull")}</option></select></SettingsField>
+            <SettingsField searchTerms="right click 右键" label={t(lang, "rightClickAction")} hint={t(lang, "rightClickActionHint")} wide={!standalone}>
               <select className="input compact-input" value={draft.terminal.rightClickAction || "menu"} onChange={(event) => updateTerm({ rightClickAction: event.target.value })}>
                 <option value="menu">{t(lang, "rightClickActionMenu")}</option>
                 <option value="paste">{t(lang, "rightClickActionPaste")}</option>
@@ -423,11 +490,11 @@ export function SettingsPanel({
 
       {showCategory("connections") && (
         <>
-          <SettingsSection category="connections" icon={<Activity size={15} />} title={t(lang, "settingsConnections")} description={t(lang, "settingsConnectionsHint")}>
+          <SettingsSection category="connections" hideHeading={standalone && !isSearching} searchTerms="connections 自动化 连接" icon={<Activity size={15} />} title={t(lang, "settingsConnections")} description={t(lang, "settingsConnectionsHint")}>
             <div className="settings-grid">
               <SettingsField label={t(lang, "monitorInterval")}><input className="input compact-input" type="number" min={1} value={draft.monitorIntervalSec} onChange={(event) => update({ monitorIntervalSec: Number(event.target.value) })} /></SettingsField>
-              <SettingsField label={t(lang, "timeout")}><input className="input compact-input" type="number" min={1} value={draft.connectionTimeout} onChange={(event) => update({ connectionTimeout: Number(event.target.value) })} /></SettingsField>
-              <SettingsField label={t(lang, "keepAliveInterval")} hint={t(lang, "keepAliveIntervalHint")} wide>
+              <SettingsField searchTerms="timeout 连接超时" label={t(lang, "timeout")}><input className="input compact-input" type="number" min={1} value={draft.connectionTimeout} onChange={(event) => update({ connectionTimeout: Number(event.target.value) })} /></SettingsField>
+              <SettingsField searchTerms="SSH KeepAlive 心跳 保活" label={t(lang, "keepAliveInterval")} hint={t(lang, "keepAliveIntervalHint")} wide>
                 <input
                   className="input compact-input"
                   type="number"
@@ -457,15 +524,10 @@ export function SettingsPanel({
               label={t(lang, "settingsRestoreWorkspace")}
               hint={t(lang, "settingsRestoreWorkspaceHint")}
             />
-            {!standalone && (
-              <>
-                <SettingsToggle checked={draft.cliServerEnabled ?? false} onChange={(checked) => update({ cliServerEnabled: checked })} label={t(lang, "cliServerEnabled")} hint={t(lang, "cliServerEnabledHint")} />
-                {draft.cliServerEnabled && <p className="settings-field-hint">{t(lang, "mcpConnectionHint")}</p>}
-              </>
-            )}
           </SettingsSection>
+          {!standalone && aiAccessSettings}
 
-          <SettingsSection category="connections" icon={<Globe size={15} />} title={t(lang, "settingsProxy")} description={t(lang, "settingsProxyHint")}>
+          <SettingsSection category="connections" searchTerms="proxy 代理 SOCKS HTTP" icon={<Globe size={15} />} title={t(lang, "settingsProxy")} description={t(lang, "settingsProxyHint")}>
             <div className="settings-grid">
               <SettingsField label={t(lang, "proxyMode")}>
                 <select className="input compact-input" value={draft.proxy.mode} onChange={(event) => update({ proxy: new types.ProxySettings({ ...draft.proxy, mode: event.target.value }) })}>
@@ -489,20 +551,15 @@ export function SettingsPanel({
       )}
 
       {showCategory("vault") && (
-        <SettingsSection category="vault" icon={<KeyRound size={15} />} title={t(lang, "secretVault")} description={t(lang, "secretVaultHint")}>
+        <SettingsSection category="vault" hideHeading={standalone && !isSearching} searchTerms="vault credentials 密钥库" icon={<KeyRound size={15} />} title={t(lang, "secretVault")} description={t(lang, "secretVaultHint")}>
           <NamedSecretsManager language={lang} onNotify={onNotify} />
         </SettingsSection>
       )}
 
       {showCategory("security") && (
         <>
+          {standalone && aiAccessSettings}
           <SettingsSection category="security" icon={<ShieldCheck size={15} />} title={t(lang, "settingsSystemIntegration")} description={t(lang, "settingsSystemIntegrationHint")}>
-            {standalone && (
-              <>
-                <SettingsToggle checked={draft.cliServerEnabled ?? false} onChange={(checked) => update({ cliServerEnabled: checked })} label={t(lang, "cliServerEnabled")} hint={t(lang, "cliServerEnabledHint")} />
-                {draft.cliServerEnabled && <p className="settings-field-hint">{t(lang, "mcpConnectionHint")}</p>}
-              </>
-            )}
             <SettingsToggle checked={mdMenu} onChange={toggleMdMenu} label={t(lang, "mdContextMenu")} hint={t(lang, "mdContextMenuHint")} />
           </SettingsSection>
           {standalone && (
@@ -614,15 +671,15 @@ export function SettingsPanel({
           <div className="settings-search" role="search">
             <Search size={13} aria-hidden="true" />
             <input
-              className="input settings-search-input"
+              ref={searchInput} className="input settings-search-input"
               value={settingsQuery}
               onChange={(event) => setSettingsQuery(event.currentTarget.value)}
-              placeholder={t(lang, "searchPlaceholder")}
+              placeholder={t(lang, "settingsSearchPlaceholder")}
               aria-label={t(lang, "search")}
               spellCheck={false}
             />
             {settingsQuery && (
-              <button type="button" className="settings-search-clear" onClick={() => setSettingsQuery("")} aria-label={t(lang, "close")} title={t(lang, "close")}>
+              <button type="button" className="settings-search-clear" onClick={endSearch} aria-label={t(lang, "settingsEndSearch")} title={t(lang, "settingsEndSearch")}>
                 <X size={12} />
               </button>
             )}
@@ -634,6 +691,7 @@ export function SettingsPanel({
             data-indicator-ready={navIndicator.ready ? "true" : "false"}
             role="tablist"
             aria-orientation="vertical"
+            onKeyDown={handleTabKeyDown}
           >
             <span
               className={clsx("settings-nav-indicator", navIndicator.animated && "sliding-indicator-animated")}
@@ -647,7 +705,8 @@ export function SettingsPanel({
                   key={item.id}
                   type="button"
                   role="tab"
-                  aria-selected={active}
+                  aria-selected={active} tabIndex={item.id === category ? 0 : -1}
+                  title={item.label}
                   className={active ? "settings-nav-item settings-nav-item-active" : "settings-nav-item"}
                   onClick={() => selectCategory(item.id)}
                 >
@@ -664,11 +723,11 @@ export function SettingsPanel({
             {isSearching ? (
               <div className="settings-search-banner">
                 <div>
-                  <div className="settings-main-title">{t(lang, "settingsSearchResults", { query: settingsQuery.trim() })}</div>
-                  <div className="settings-main-desc">{t(lang, "settingsHeroHint")}</div>
+                  <div className="settings-main-title" title={settingsQuery.trim()}>{t(lang, "settingsSearchResults", { query: settingsQuery.trim() })}</div>
+                  <div className="settings-main-desc" role="status">{t(lang, "settingsSearchMatches", { count: String(searchMatchCount ?? 0) })}</div>
                 </div>
-                <button type="button" className="btn-secondary" onClick={() => setSettingsQuery("")}>
-                  <X size={12} /> {t(lang, "close")}
+                <button type="button" className="btn-secondary" onClick={endSearch}>
+                  <X size={12} /> {t(lang, "settingsEndSearch")}
                 </button>
               </div>
             ) : (
@@ -685,7 +744,7 @@ export function SettingsPanel({
               {isSearching && searchMatchCount === 0 && (
                 <div className="settings-empty-search">
                   <Search size={18} />
-                  <span>{t(lang, "settingsSearchNoResults", { query: settingsQuery.trim() })}</span>
+                  <span title={settingsQuery.trim()}>{t(lang, "settingsSearchNoResults", { query: settingsQuery.trim() })}</span>
                 </div>
               )}
             </div>
@@ -693,9 +752,9 @@ export function SettingsPanel({
 
           {conflictNotice}
           <footer className="settings-footer">
-            <div className="settings-footer-status">
+            <div className="settings-footer-status" role="status">
               <span className={dirty ? "settings-status-dot settings-status-dot-dirty" : "settings-status-dot"} />
-              <span>{dirty ? t(lang, "unsavedChangesHint") : t(lang, "settingsSavedState")}</span>
+              <span>{saving ? t(lang, "savingEllipsis") : dirty ? t(lang, "unsavedChangesHint") : t(lang, "settingsSavedState")}</span>
             </div>
             <div className="settings-footer-actions">
               {dirty && (
@@ -734,15 +793,15 @@ export function SettingsPanel({
         <div className="settings-search" role="search">
           <Search size={13} aria-hidden="true" />
           <input
-            className="input settings-search-input"
+            ref={searchInput} className="input settings-search-input"
             value={settingsQuery}
             onChange={(event) => setSettingsQuery(event.currentTarget.value)}
-            placeholder={t(lang, "searchPlaceholder")}
+            placeholder={t(lang, "settingsSearchPlaceholder")}
             aria-label={t(lang, "search")}
             spellCheck={false}
           />
           {settingsQuery && (
-            <button type="button" className="settings-search-clear" onClick={() => setSettingsQuery("")} aria-label={t(lang, "close")} title={t(lang, "close")}>
+            <button type="button" className="settings-search-clear" onClick={endSearch} aria-label={t(lang, "settingsEndSearch")} title={t(lang, "settingsEndSearch")}>
               <X size={12} />
             </button>
           )}

@@ -1,6 +1,43 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, type RefObject } from 'react';
 import { readDocumentPosition, writeDocumentPosition, type DocumentScrollPosition } from '../../utils/documentReadingState';
 import type { SourceEditorHandle } from './SourceEditor';
+import { toClipboardText } from '../../utils/clipboard';
+
+// Ctrl+A can arrive before the second section is mounted. Grow that exact
+// selection on completion, or copy the full source if Ctrl+C arrives first.
+export function usePreviewSelection(root: RefObject<HTMLElement>, text: string, partial: boolean, active: boolean) {
+  const pending = useRef<Range | null>(null);
+  const selectAll = useCallback(() => {
+    const selection = window.getSelection();
+    if (!selection || !root.current) return;
+    const range = document.createRange();
+    range.selectNodeContents(root.current);
+    selection.removeAllRanges();
+    selection.addRange(range);
+    pending.current = partial ? range : null;
+  }, [root, partial]);
+
+  useLayoutEffect(() => {
+    const stillSelected = () => {
+      const selection = window.getSelection();
+      return pending.current && selection?.rangeCount === 1 && selection.getRangeAt(0) === pending.current
+        && pending.current.startContainer === root.current && pending.current.endContainer === root.current;
+    };
+    if (!active || !partial) {
+      if (active && stillSelected()) selectAll();
+      pending.current = null;
+      return;
+    }
+    const copy = (event: ClipboardEvent) => {
+      if (!event.clipboardData || !stillSelected() || event.defaultPrevented) return;
+      event.clipboardData.setData('text/plain', toClipboardText(text));
+      event.preventDefault();
+    };
+    document.addEventListener('copy', copy);
+    return () => document.removeEventListener('copy', copy);
+  }, [active, root, text, partial, selectAll]);
+  return selectAll;
+}
 
 interface ReadingPositionOptions {
   identity: string;
@@ -109,7 +146,9 @@ export function useReadingPosition(options: ReadingPositionOptions) {
   }, [options.identity]);
 
   useLayoutEffect(() => {
-    blocks.current = options.root.current ? Array.from(options.root.current.children).filter((node): node is HTMLElement => node instanceof HTMLElement) : [];
+    if (!options.ready && !options.visible) pending.current = true;
+    const root = options.root.current;
+    blocks.current = root ? Array.from(root.querySelectorAll<HTMLElement>(':scope > :not(.md-section), :scope > .md-section > *')) : [];
     restore();
   }, [options.ready, options.visible, options.sourceView, options.editing, options.revision, options.layout, options.identity, options.root, restore]);
 

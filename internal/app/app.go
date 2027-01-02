@@ -34,6 +34,7 @@ import (
 	runtime "gxShell/internal/desktop"
 
 	"github.com/wailsapp/wails/v3/pkg/application"
+	"github.com/wailsapp/wails/v3/pkg/events"
 )
 
 // appContext publishes the Wails context to goroutines that may start before
@@ -211,28 +212,27 @@ type App struct {
 	// CLI-triggered touchProfile and a UI profile edit can interleave and one
 	// silently overwrites the other.
 	profilesMu          sync.Mutex
+	cliSessionTrust     sync.Map // profile ID -> cliSessionGrant, written under profilesMu
 	commandsMu          sync.Mutex
 	settingsMu          sync.Mutex
 	backupMu            sync.Mutex
 	credentialContextMu sync.Mutex
 	backupPending       *backupPlan
 	onePasswordRunFn    func(ctx context.Context, stdin []byte, args ...string) ([]byte, error)
-	startupFilePath     string
+	startupFilePaths    []string
 	startedAt           time.Time
 	// allowedFiles tracks the local file paths the user has genuinely chosen to
 	// open. ReadLocalFile/WriteLocalFile only operate on paths in this set, so a
 	// compromised renderer cannot use them to read or overwrite arbitrary files
 	// on disk. See allowedFileSet.
 	allowedFiles *allowedFileSet
+	markdown     markdownState
 	// kiRequests holds pending keyboard-interactive prompts awaiting the user's
 	// answers from the frontend dialog. See app_auth.go.
-	kiRequests *kiRegistry
-	// pendingOpenFile holds a startup/second-instance document that has been
-	// authorized but may have been emitted before the frontend registered its
-	// file:open listener. The frontend pulls it once on mount via GetStartupFile
-	// so a first launch that lost the pushed event still opens the file.
-	pendingOpenMu   sync.Mutex
-	pendingOpenFile string
+	kiRequests      *kiRegistry
+	desktopReady    atomic.Bool
+	workbenchOnce   sync.Once
+	workbenchFiles  documentQueue
 	auditMu         sync.RWMutex
 	auditFileMu     sync.Mutex
 	auditEntries    []types.ChangeAuditEntry
@@ -318,6 +318,7 @@ func (a *App) startup(ctx context.Context) error {
 		a.log.ErrorFields("Document restore authorization unavailable", LogFields{"error": err.Error()})
 	}
 	a.secrets = secrets.NewStore(a.store.DataDir())
+	a.markdown.records = secrets.NewLocalData()
 
 	emit := func(event string, data any) {
 		if emitCtx := a.ctx.Get(); emitCtx != nil {
@@ -478,38 +479,50 @@ func (a *App) startup(ctx context.Context) error {
 	return nil
 }
 
-// prepareWindow installs native file drop and records the startup document before React mounts.
+// prepareWindow runs before the native event loop starts. A reader can own
+// the desktop context until the user first opens the workbench.
 func (a *App) prepareWindow(ctx context.Context) {
-	a.ctx.Set(ctx)
-	if win := runtime.MainWindow(ctx); win != nil {
+	win := runtime.MainWindow(ctx)
+	if win == nil {
+		return
+	}
+	queue := &a.workbenchFiles
+	if win.Name() == readerName {
 		win.SetZoom(a.windowZoom())
-		a.trackWindowLayout(win, 900, 620, nil)
-		a.watchFileDrops(win)
+		view := a.trackView(win, readerOptions(), true, false)
+		queue = &view.files
+	} else {
+		a.workbenchOnce.Do(func() { a.prepareWorkbench(ctx) })
 	}
+	for _, path := range a.startupFilePaths {
+		if isSupportedDocumentPath(path) {
+			if allowed := a.allowFile(path); allowed != "" {
+				queue.enqueue(allowed)
+			}
+		}
+	}
+	a.desktopReady.Store(true)
+}
 
-	if a.startupFilePath != "" {
-		if !isSupportedDocumentPath(a.startupFilePath) {
-			a.log.ErrorFields("Ignoring unsupported startup file", logger.LogFields{
-				"fileName": filepath.Base(a.startupFilePath),
-			})
-			return
+func (a *App) canLaunch() bool {
+	ctx := a.ctx.Get()
+	return a.desktopReady.Load() && !a.forceClose.Load() && ctx != nil && ctx.Err() == nil
+}
+
+func (a *App) prepareWorkbench(ctx context.Context) {
+	a.windowMu.Lock()
+	a.ctx.Set(ctx)
+	a.windowMu.Unlock()
+	win := runtime.MainWindow(ctx)
+	win.SetZoom(a.windowZoom())
+	a.trackWindowLayout(win, 900, 620, nil)
+	a.watchFileDrops(win)
+	win.RegisterHook(events.Common.WindowClosing, func(e *application.WindowEvent) {
+		if a.beforeClose(ctx) {
+			e.Cancel()
 		}
-		// The file was passed to us by the OS (e.g. "open with"), so it is a
-		// genuine user choice. Authorize it for ReadLocalFile/WriteLocalFile.
-		allowed := a.allowFile(a.startupFilePath)
-		if allowed == "" {
-			return
-		}
-		// Stash the file rather than emitting file:open here. On first launch this
-		// domReady runs before React registers its file:open listener, so a pushed
-		// event would be lost (the app opened but the document did not). The
-		// frontend pulls this via GetStartupFile once its listener is ready. Not
-		// emitting also avoids a double-open if the listener happened to be ready.
-		a.log.InfoFields("Stashing startup file for frontend pull", logger.LogFields{
-			"fileName": filepath.Base(allowed),
-		})
-		a.setPendingOpenFile(allowed)
-	}
+	})
+	a.setupSystemTray()
 }
 
 // beforeClose gates the native close paths (Alt+F4, taskbar close) on the same
@@ -531,28 +544,14 @@ func (a *App) beforeClose(_ context.Context) bool {
 	return true
 }
 
-// setPendingOpenFile stores an authorized document awaiting a frontend that may
-// not have registered its file:open listener yet.
-func (a *App) setPendingOpenFile(path string) {
-	a.pendingOpenMu.Lock()
-	a.pendingOpenFile = path
-	a.pendingOpenMu.Unlock()
-}
-
-// GetStartupFile returns and clears any pending startup document. The frontend
-// calls this once after it has registered its external file-open listener,
-// listener, which closes the race where the pushed file:open event fired before
-// the listener existed (first launch opened the app but not the document).
+// GetStartupFile drains only the workbench queue.
 func (a *App) GetStartupFile() string {
-	a.pendingOpenMu.Lock()
-	defer a.pendingOpenMu.Unlock()
-	path := a.pendingOpenFile
-	a.pendingOpenFile = ""
-	return path
+	return a.workbenchFiles.next()
 }
 
 // shutdown cleans up resources before application exit.
 func (a *App) shutdown(ctx context.Context) {
+	a.forceClose.Store(true)
 	a.flushWindowLayout()
 	a.closeAllViewWindows()
 	if a.inspections != nil {
@@ -595,35 +594,35 @@ func (a *App) shutdown(ctx context.Context) {
 	}
 }
 
-// handleSecondInstanceLaunch runs when the user starts gxShell again while an
-// instance is already running (for example by double-clicking a .md file). The
-// single-instance lock forwards the new process's arguments here instead of
-// opening a second window. We bring the existing window to the front and, if an
-// argument is a supported document, open it in a tab via the same trusted path used
-// for startup files.
+// Forward Markdown-only launches to the independent reader. Mixed launches
+// keep their original order together in the workbench.
 func (a *App) handleSecondInstanceLaunch(args []string) {
-	ctx := a.ctx.Get()
-	if ctx == nil {
+	if !a.canLaunch() {
 		return
 	}
-	runtime.WindowShow(ctx)
-	runtime.WindowUnminimise(ctx)
-
+	if readerLaunch(args) {
+		var readerPaths []string
+		for _, path := range args {
+			if a.workbenchHasFile(path) {
+				a.ShowWorkbench()
+				runtime.EmitToWindow(a.ctx.Get(), "file:open-external", filepath.Clean(path))
+			} else {
+				readerPaths = append(readerPaths, path)
+			}
+		}
+		if len(readerPaths) == 0 || a.openReader(readerPaths) {
+			return
+		}
+		args = readerPaths
+	}
+	a.ShowWorkbench()
 	for _, arg := range args {
 		if !isSupportedDocumentPath(arg) {
 			continue
 		}
-		// The path came from an OS "open with"/double-click, so it is a genuine
-		// user choice; authorize it for ReadLocalFile/WriteLocalFile.
-		allowed := a.allowFile(arg)
-		if allowed == "" {
-			continue
+		if allowed := a.allowFile(arg); allowed != "" && !a.workbenchFiles.enqueue(allowed) {
+			runtime.EmitToWindow(a.ctx.Get(), "file:open-external", allowed)
 		}
-		a.log.InfoFields("Second instance opened file", logger.LogFields{"fileName": filepath.Base(allowed)})
-		// Keep Explorer/Open With launches separate from drag-and-drop so the
-		// frontend can enter its document-focused layout without collapsing the
-		// sidebar for every in-app file open.
-		runtime.EmitToWindow(ctx, "file:open-external", allowed)
 	}
 }
 
@@ -637,7 +636,7 @@ func (a *App) openDroppedDocuments(ctx context.Context, paths []string) {
 	if len(documentPaths) == 0 {
 		return
 	}
-	if !a.confirmOpenDroppedTextFiles(documentPaths) {
+	if !a.confirmOpenDroppedTextFiles(ctx, documentPaths) {
 		a.log.Info("User cancelled dropped document open")
 		return
 	}
@@ -652,8 +651,7 @@ func (a *App) openDroppedDocuments(ctx context.Context, paths []string) {
 	}
 }
 
-func (a *App) confirmOpenDroppedTextFiles(paths []string) bool {
-	ctx := a.ctx.Get()
+func (a *App) confirmOpenDroppedTextFiles(ctx context.Context, paths []string) bool {
 	if ctx == nil {
 		return false
 	}

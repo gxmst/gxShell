@@ -67,7 +67,7 @@ export function MonitorDetailCard({ kind, sessionId, initialLeft, initialTop, lo
   const windows = metrics?.os === "windows";
 
   return (
-    <FloatingCard initialLeft={initialLeft} initialTop={initialTop} width={340} onClose={onClose}>
+    <FloatingCard locale={lang} initialLeft={initialLeft} initialTop={initialTop} width={340} onClose={onClose}>
       <div className="detail-card-header">
         <span className="detail-card-icon text-accent">{icon}</span>
         <span className="text-[12px] font-semibold">{title}</span>

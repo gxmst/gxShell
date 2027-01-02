@@ -1,4 +1,5 @@
 .markdown-viewer {
+  container: document-view / inline-size;
   --document-bg: var(--surface-canvas, var(--terminal, var(--bg)));
   position: relative;
   display: flex;
@@ -44,6 +45,33 @@
   background: var(--document-bg);
 }
 
+.md-modes {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 2px;
+  padding: 3px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--muted) 8%, transparent);
+}
+
+.md-modes button {
+  padding: 4px 12px;
+  font: 550 12px/1.45 var(--font-ui);
+  color: var(--muted);
+  border-radius: 5px;
+}
+
+.md-modes button:hover { color: var(--text); }
+.md-modes button[aria-pressed="true"] {
+  color: var(--accent);
+  background: var(--panel-raised);
+  box-shadow: var(--shadow-sm);
+}
+
+.markdown-viewer-compact .md-modes button { padding-inline: 7px; }
+.markdown-viewer-compact .markdown-viewer-toolbar { padding-inline: 8px; gap: 3px; }
+.markdown-viewer-compact .markdown-viewer-appearance { position: static; }
 .markdown-viewer-toolbar-name {
   min-width: 0;
   overflow: hidden;
@@ -58,6 +86,30 @@
   flex: 1 1 auto;
   min-width: 8px;
 }
+
+.markdown-file-notice {
+  flex: 0 0 auto;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 12px;
+  padding: 6px 14px;
+  color: var(--text);
+  background: color-mix(in srgb, var(--warn) 10%, var(--document-bg));
+  border-bottom: 1px solid var(--border);
+  font-size: var(--text-xs);
+}
+
+.markdown-file-notice span { flex: 1 1 auto; }
+
+.markdown-file-notice button {
+  color: var(--accent);
+  font-weight: 600;
+  padding: 3px 6px;
+  border-radius: 4px;
+}
+
+.markdown-file-notice button:hover { background: var(--bg-hover); }
 
 .markdown-viewer-zoom {
   width: 100%;
@@ -106,7 +158,7 @@
   top: calc(100% + 8px);
   right: 0;
   z-index: 25;
-  width: 236px;
+  width: min(270px, 88vw);
   max-width: calc(100vw - 32px);
   max-height: min(360px, calc(100vh - 150px));
   overflow-y: auto;
@@ -142,7 +194,10 @@
 }
 
 .markdown-viewer-compact .markdown-appearance-popover {
-  right: -68px;
+  top: 42px;
+  right: 5px;
+  max-width: calc(100% - 10px);
+  max-height: calc(100% - 52px);
 }
 
 .document-reading-status {
@@ -392,19 +447,11 @@
 
 .markdown-viewer-split-content {
   border-left: 1px solid var(--border);
-  background: color-mix(in srgb, var(--bg) 92%, var(--panel));
+  background: var(--document-bg);
 }
 
 /* The editor itself is CodeMirror 6; its box and colors live in
    styles/source-editor.css and SourceEditor's EditorView.theme. */
-
-.md-document {
-  max-width: 50rem;
-  margin: 0 auto;
-  font-size: 15px;
-  line-height: 1.85;
-  color: var(--text);
-}
 
 .markdown-viewer-split-content .md-document {
   max-width: none;
@@ -446,20 +493,6 @@
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
-
-.md-document h1,
-.md-document h2,
-.md-document h3,
-.md-document h4,
-.md-document h5,
-.md-document h6 {
-  scroll-margin-top: 72px;
-}
-
-.md-document h1 { font-size: 24px; }
-.md-document h2 { font-size: 20px; }
-.md-document h3 { font-size: 17px; }
-.md-document h4 { font-size: 15px; }
 
 .md-heading-anchor {
   display: inline-flex;
@@ -744,6 +777,8 @@
 /* Keep find controls in the layout, including when the toolbar wraps. */
 .markdown-search-bar {
   flex: 0 0 auto;
+  flex-wrap: wrap;
+  font-size: 12px;
   min-width: 0;
   display: flex;
   align-items: center;
@@ -753,9 +788,19 @@
   border-bottom: 1px solid var(--border);
 }
 
+.md-replace-row {
+  flex-basis: 100%;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.md-search-error { flex-basis: 100%; color: var(--bad); }
 .markdown-search-input {
   flex: 1;
-  min-width: 0;
+  min-width: min(110px, 100%);
   width: 160px;
   height: 26px;
   padding: 0 8px;
@@ -777,6 +822,33 @@
   font-size: 11px;
   color: var(--muted);
   font-variant-numeric: tabular-nums;
+}
+
+/* Use the available document pane, including workbench splits, instead of the
+   width of the entire desktop. The preview follows the source vertically. */
+@container document-view (max-width: 519px) {
+  .markdown-viewer-edit-split {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: repeat(2, minmax(0, 1fr));
+  }
+  .markdown-viewer-split-content {
+    border-left: none;
+    border-top: 1px solid var(--border);
+  }
+  .markdown-search-bar { gap: 2px; }
+  .md-replace-row { gap: 4px; }
+  .md-replace-row .btn-secondary { padding: 4px 7px; font-size: 12px; }
+  .markdown-search-input { min-width: min(98px, 100%); }
+  .markdown-appearance-label { gap: 6px; flex-wrap: wrap; }
+}
+
+@container document-view (max-width: 360px) {
+  .markdown-viewer-compact .markdown-viewer-toolbar { padding-inline: 5px; gap: 2px; }
+  .markdown-viewer-toolbar-spacer { min-width: 0; }
+  .markdown-viewer-compact .markdown-appearance-popover { padding: 8px 10px; }
+  .md-replace-row .markdown-search-input { min-width: min(82px, 100%); }
+  .markdown-search-bar .markdown-viewer-tbtn { width: 25px; }
+  .markdown-search-count { margin-inline-start: auto; }
 }
 
 /* CSS Custom Highlight API styling for preview-mode search matches. */
@@ -921,6 +993,8 @@
 
 .diff-footer-actions {
   display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
   align-items: center;
   gap: 8px;
   margin-left: auto;
@@ -989,6 +1063,79 @@
 .markdown-backup-row small {
   color: var(--muted);
   flex-shrink: 0;
+}
+
+.md-actions { position: relative; }
+.markdown-viewer-compact .md-actions { position: static; }
+.md-actions-popover { width: min(290px, 88vw); padding: 6px; }
+.md-actions-popover > button {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 10px;
+  border-radius: 6px;
+  font-size: 13px;
+  color: var(--text);
+}
+.md-actions-popover > button:hover { background: var(--bg-hover); }
+.md-actions-popover :is(svg, kbd) { color: var(--muted); }
+.md-actions-popover kbd { margin-inline-start: auto; font: 11px var(--font-ui); }
+.md-actions-popover hr { border: 0; height: 1px; margin: 4px; background: var(--border); }
+.md-actions-popover label { padding: 3px 10px; gap: 8px; flex-wrap: wrap; }
+.md-actions-popover label select { max-width: 100%; }
+.md-print-frame { position: fixed; inset: 0 auto auto -10000px; width: 900px; height: 1200px; border: 0; pointer-events: none; }
+
+.modal.md-library { display: flex; flex-direction: column; gap: 14px; width: min(470px, 92vw); }
+.modal.md-images { width: min(730px, 92vw); }
+.md-library .dialog-footer { display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; }
+.md-images .dialog-footer button:first-of-type { margin-inline-end: auto; }
+.md-library-list {
+  min-height: 0;
+  overflow: auto;
+  max-height: min(48vh, 460px);
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  padding: 4px;
+}
+.md-library-list button {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px;
+  width: 100%;
+  text-align: left;
+  color: var(--text);
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  border-radius: 5px;
+}
+.md-library-list button span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.md-library-list button:hover { background: var(--bg-hover); }
+.md-library-list button[aria-pressed="true"] { background: var(--accent-soft); color: var(--accent); }
+.md-library-list small { flex-shrink: 0; color: var(--muted); }
+.md-library :is(p, [role="alert"]) { padding: 18px; color: var(--muted); font-size: 13px; overflow-wrap: anywhere; }
+.md-library [role="alert"] { color: var(--bad); }
+.md-asset-grid { min-height: 120px; display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 14px; }
+.md-asset-grid .md-library-list:only-child { grid-column: 1 / -1; }
+.md-asset-preview {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-height: 0;
+  padding: 10px 12px;
+  background: var(--bg);
+  border-radius: 8px;
+  color: var(--muted);
+  font-size: 12px;
+}
+.md-asset-preview img { min-height: 0; flex: 1; max-width: 100%; height: min(32vh, 275px); object-fit: contain; }
+.md-asset-preview > div { display: flex; align-items: center; justify-content: space-between; margin-top: auto; }
+@media (max-width: 560px) {
+  .md-asset-grid { grid-template-columns: minmax(0, 1fr); }
+  .md-asset-grid .md-library-list { max-height: 22vh; }
+  .md-asset-preview img { height: 20vh; }
 }
 
 .diff-modal-shell {

@@ -12,6 +12,27 @@ import (
 	"github.com/wailsapp/wails/v3/pkg/application"
 )
 
+func TestReaderLaunchQueueAndWorkspaceAreIndependent(t *testing.T) {
+	a, file := markdownFixture(t)
+	win := &application.WebviewWindow{}
+	ctx := context.WithValue(context.Background(), application.WindowKey, win)
+	reader := &desktopView{window: win}
+	a.viewWindows = map[string]*desktopView{readerName: reader}
+	reader.files.enqueue(file)
+	a.workbenchFiles.enqueue("another.txt")
+	if a.GetReaderFile(context.Background()) != "" || a.GetStartupFile() != "another.txt" || a.GetReaderFile(ctx) != file {
+		t.Fatal("a launch crossed windows")
+	}
+	a.SetOpenMarkdownFiles(ctx, []string{file, file + ".other.md"})
+	if len(a.RestoreTextFiles([]string{file})) != 0 || len(reader.files.open) != 1 {
+		t.Fatal("workbench duplicated an open draft or reader claimed an unauthorized path")
+	}
+	delete(a.viewWindows, readerName)
+	if len(a.RestoreTextFiles([]string{file})) != 1 {
+		t.Fatal("closed reader blocked workspace restoration")
+	}
+}
+
 func TestRemoteDocumentSessionFollowsOnlyTheSameEndpointAndInstance(t *testing.T) {
 	const file = "/same.txt"
 	profile := types.Profile{ID: "prod", Host: "a.example.test", Username: "ops", Port: 22}
@@ -307,7 +328,13 @@ func TestOpenSettingsWindowReusableVisibilityAndQuickTarget(t *testing.T) {
 	if u, h, p, ok := parseQuickTarget("admin@[::1]:2200"); !ok || u != "admin" || h != "::1" || p != 2200 {
 		t.Fatalf("parseQuickTarget IPv6 = (%q, %q, %d, %v)", u, h, p, ok)
 	}
-	for _, bad := range []string{"", "justhost", "@host", "user@", "user@host:99999", "user@host:0", "user name@host", "root@2001:db8::1"} {
+	if u, h, p, ok := parseQuickTarget("root@2001:db8::1"); !ok || u != "root" || h != "2001:db8::1" || p != 22 {
+		t.Fatalf("unexpected IPv6 target %q %q %d", u, h, p)
+	}
+	if u, h, p, ok := parseQuickTarget("alice@corp.com@[fe80::1%eth0]:2222"); !ok || u != "alice@corp.com" || h != "fe80::1%eth0" || p != 2222 {
+		t.Fatalf("unexpected scoped target %q %q %d", u, h, p)
+	}
+	for _, bad := range []string{"", "justhost", "@host", "user@", "user@host:99999", "user@host:0", "user name@host", "root@2001::db8::1"} {
 		if _, _, _, ok := parseQuickTarget(bad); ok {
 			t.Fatalf("parseQuickTarget(%q) should have failed", bad)
 		}

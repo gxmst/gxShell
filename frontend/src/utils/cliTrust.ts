@@ -6,6 +6,7 @@ export function cliTrustDeadline(profile: types.Profile): number {
 }
 
 export function isCliTrustActive(profile: types.Profile, now: number): boolean {
+  if (profile.cliTrustMode === "full-session") return Boolean(profile.cliEnabled && cliTrustDeadline(profile) <= 0);
   const remaining = cliTrustDeadline(profile) - now;
   return Boolean(profile.cliEnabled && remaining > 0 &&
     (!profile.cliTrustMode || (profile.cliTrustMode === "full" && remaining <= 60 * 60 * 1000)));

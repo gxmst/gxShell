@@ -41,6 +41,15 @@ it("keeps cached rows visible during a stale refresh and handles failure", async
   expect(result.current.sftpBusy).toBe(false);
   expect(result.current.remoteFiles[0].name).toBe("home");
   expect(notify).toHaveBeenCalledWith("Error: offline", "error");
+  expect(result.current.remoteError).toContain("offline");
+  list.mockRejectedValueOnce(new Error("still offline"));
+  await act(async () => { await result.current.refreshSftp(); });
+  expect(result.current.remoteFiles[0].name).toBe("home");
+  expect(result.current.remoteError).toContain("still offline");
+  list.mockResolvedValueOnce([]);
+  await act(async () => { await result.current.refreshSftp(); });
+  expect(result.current.remoteError).toBeUndefined();
+  expect(result.current.remoteFiles).toEqual([]);
 });
 
 it("forces explicit refresh and invalidates other cached folders after mutations", async () => {

@@ -24,50 +24,45 @@ commands, metrics, and documents. No personal server data is used.*
 
 ## Download
 
-**[Download for Windows x64](https://github.com/gxmst/gxShell/releases/latest)** · [What's new in 1.9.0](CHANGELOG.md#190---2026-12-27)
+**[Download for Windows x64](https://github.com/gxmst/gxShell/releases/latest)** · [What's new in 1.9.1](CHANGELOG.md#191---2027-01-02)
 
 gxShell requires Windows 10/11 x64 and the Microsoft WebView2 Runtime.
 Download the Windows ZIP and `SHA256SUMS.txt` from the same release. In the
-download folder, run this command for 1.9.0 and compare the result with the checksum file.
+download folder, run this command for 1.9.1 and compare the result with the checksum file.
 
 ```powershell
-Get-FileHash .\gxShell-v1.9.0-windows-amd64.zip -Algorithm SHA256
+Get-FileHash .\gxShell-v1.9.1-windows-amd64.zip -Algorithm SHA256
 ```
 
 Once the hashes match, extract the ZIP and open `gxShell.exe` at its root.
 The build is unsigned, so Windows SmartScreen may prompt on first launch.
 The optional CLI and its guides are in `CLI/`. The portable skill is in `skills/gxshell/`.
 
-In **1.9.0**, you can filter tabs by server, switch the encoding of one SSH terminal
-and review named Markdown runbook steps before running them. Dual-pane SFTP can
-compare file contents, retry failed transfers and preview archive merge conflicts.
+**1.9.1** adds a lightweight Markdown window. Open a file directly from Explorer,
+click a paragraph to edit it and switch to the SSH workbench when you need a terminal.
 
 The [Android companion](mobile/README.md) has a separate [debug APK build](https://github.com/gxmst/gxShell/actions/workflows/android.yml).
 
+## Open and edit Markdown
+
+1. In Explorer, right-click a local `.md` or `.markdown` file and use **Open with** to choose `gxShell.exe`. Open more files to add tabs in the same reader.
+2. Click a paragraph to start writing. In a workbench tab, double-click instead. Press `Ctrl+/` to switch between **Write** and **Source**, or use the split preview to see both the source and the rendered page.
+3. Press `Ctrl+S` to save. Local files also support saving on idle or focus loss. If another app changes the file, compare it with your draft before choosing which version to keep.
+
+Use the sidebar to navigate headings and nearby files. You can export an offline
+HTML copy or press `Ctrl+P` to print to PDF with a system PDF printer.
+[Markdown editing, recovery and export](docs/development/markdown-reading.md)
+
 ## Connect AI clients
 
-Enable **CLI / MCP server** in Settings, restart gxShell, and enable access with
-an alias on each server you want to expose. Keep gxShell running while using it.
+1. Open **Settings → Security & hosts → AI access**, enable access, save and restart gxShell.
+2. Select **Allow external AI access** on each intended server and give it an alias.
+3. Keep gxShell running, choose **Copy AI connection prompt** and paste it into an AI client with local tools.
 
-Register the MCP service once in your AI client's global or project settings.
-New conversations in that scope can use its tools without repeating setup.
-For stdio, generate a configuration fragment from the extracted release folder:
-
-```powershell
-.\CLI\gxshell-cli.exe mcp config --client claude --transport stdio
-.\CLI\gxshell-cli.exe mcp config --client codex --transport stdio
-```
-
-Merge the appropriate fragment into the client settings; these commands print
-configuration and do not register it automatically. stdio reads the local token
-without putting it in the configuration. Streamable HTTP is also available at
-`http://127.0.0.1:56789/mcp` with token authentication. See [MCP setup](docs/mcp.md).
-The [CLI and agent guide](docs/agent-guide.md) remain available for clients that
-execute local commands; both entrances use the same approvals and SSH sessions.
-
-The [portable gxshell skill](skills/README.md) includes the agent guide and CLI reference.
-From the extracted ZIP or repository root, run `.\scripts\install-skill.ps1 -Client claude`
-or `.\scripts\install-skill.ps1 -Client codex`.
+The prompt tells the agent to use registered MCP tools first and try the local CLI
+only when those tools are absent. For ongoing access, copy the Codex or Claude Code
+configuration from **Advanced settings**. See the [connection guide](docs/mcp.md)
+for details. The [gxshell Skill](skills/README.md) is optional.
 
 ## Demo
 
@@ -109,9 +104,9 @@ Record the post-check alongside the original result in
 [runbook example and execution modes](docs/features.md#named-runbook-steps).
 
 Review requested operations and approve only the items you choose. Scoped trust
-can be granted for 1, 4, 8, or 24 hours; sensitive and high-risk operations still
-require confirmation. The separate **Full trust for 1 hour** option requires
-native confirmation and lets CLI/MCP commands skip execution approvals,
+lasts 1 or 12 hours. Sensitive and high-risk operations still require confirmation.
+Full trust lasts 1 hour or until gxShell exits. Native confirmation lets
+CLI/MCP commands skip execution approvals,
 including credential use. Output protection and recognized host-destruction
 guards stay active. Trust expires and can be revoked; copies and imports do not
 inherit it. These controls are not a sandbox for arbitrary scripts. See the
@@ -198,7 +193,7 @@ Read the full [security model](docs/security.md).
 - WebView2, tray behavior, keyring integration, and file associations may differ outside supported Windows versions.
 - Monitoring Windows hosts requires PowerShell over SSH. Docker management uses the remote host's Docker CLI over SSH.
 - ProxyJump supports one jump-host level; terminal split view supports up to four visible terminals.
-- Text editing supports UTF-8 files up to 5 MiB; PDFs are read-only and limited to 50 MiB.
+- Text editing supports UTF-8 files up to 20 MiB. Local Markdown also supports BOM-marked UTF-16LE and UTF-16BE. PDFs are read-only and limited to 50 MiB.
 
 ## License
 

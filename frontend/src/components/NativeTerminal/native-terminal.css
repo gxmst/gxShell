@@ -126,20 +126,12 @@
   min-height: 0;
 }
 
-.native-terminal-notice {
-  position: fixed;
-  bottom: 14px;
-  right: 14px;
-  z-index: 130;
-  max-width: min(420px, 85vw);
-  padding: 7px 11px;
-  overflow-wrap: anywhere;
-  color: var(--text);
-  background: var(--panel-raised);
-  border: 1px solid var(--border-strong);
-  border-radius: var(--radius-sm);
-  box-shadow: var(--shadow-md);
-  font-size: var(--text-sm);
+@media (max-width: 640px) {
+  .native-terminal-bar { padding-inline: 7px; gap: 6px; }
+  .native-terminal-actions { gap: 4px; }
+  .native-terminal-actions .native-terminal-btn { justify-content: center; width: 28px; padding: 0; }
+  .native-terminal-actions .native-terminal-btn span { display: none; }
+  .native-terminal-actions .native-terminal-btn svg { width: 14px; height: 14px; }
 }
 
 .app-shell.native-session-panel {
@@ -158,6 +150,21 @@
 .app-shell.native-session-panel .sftp-panel {
   flex: 1;
   min-height: 0;
+}
+
+.native-session-panel .sftp-panel,
+.native-session-panel .sftp-dual-workspace {
+  animation: ui-enter var(--dur-fast) var(--ease-out);
+}
+
+.sftp-window-count {
+  min-width: 16px;
+  padding-inline: 4px;
+  color: var(--accent-contrast);
+  background: var(--accent);
+  border-radius: 10px;
+  line-height: 16px;
+  font-variant-numeric: tabular-nums;
 }
 
 .sftp-window-bar {
@@ -197,6 +204,7 @@
 }
 
 .sftp-mode-switch {
+  position: relative;
   display: inline-flex;
   align-items: center;
   padding: 2px;
@@ -206,7 +214,17 @@
   background: var(--panel-soft);
 }
 
+.sftp-mode-indicator {
+  position: absolute;
+  inset: 0 auto auto 0;
+  pointer-events: none;
+  background: var(--panel-raised);
+  box-shadow: var(--shadow-sm);
+  border-radius: var(--radius-xs);
+}
+
 .sftp-mode-btn {
+  position: relative;
   display: inline-flex;
   align-items: center;
   gap: 5px;
@@ -225,10 +243,22 @@
   color: var(--text);
 }
 
-.sftp-mode-btn.is-active {
-  color: var(--text);
+.sftp-mode-btn.is-active { color: var(--text); }
+.sftp-mode-switch[data-indicator-ready="false"] .sftp-mode-btn.is-active {
   background: var(--panel-raised);
   box-shadow: var(--shadow-sm);
+}
+
+@media (max-width: 510px) {
+  .sftp-window-bar { gap: 6px; padding-inline: 8px; }
+  .sftp-window-controls { gap: 5px; }
+  .sftp-window-controls .native-terminal-btn span { display: none; }
+  .sftp-mode-btn { padding: 0 5px; }
+}
+@media (max-width: 435px) {
+  .sftp-mode-btn { min-width: 32px; justify-content: center; }
+  .sftp-mode-btn svg { width: 14px; height: 14px; }
+  .sftp-mode-btn:not(.is-active) span { display: none; }
 }
 
 .app-shell.native-workspace {

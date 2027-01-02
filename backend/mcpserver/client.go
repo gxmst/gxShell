@@ -29,7 +29,7 @@ func HTTPCaller(baseURL string, loadToken func() (string, error)) Caller {
 	return apiCaller(func(req *http.Request) (*http.Response, error) {
 		token, err := loadToken()
 		if err != nil {
-			return nil, fmt.Errorf("cannot load gxShell token; start the GUI and enable CLI / MCP access: %w", err)
+			return nil, fmt.Errorf("cannot load gxShell token; start the GUI and enable AI access: %w", err)
 		}
 		req.Header.Set("Authorization", "Bearer "+token)
 		return client.Do(req)

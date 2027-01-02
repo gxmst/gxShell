@@ -1,5 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { ListLocalDir, LocalHomeDir } from "../../../wailsjs/go/app/App";
 import type { types } from "../../../wailsjs/go/models";
+import { useRemoteListingCache } from "../../hooks/useSftp";
+import { sortEntries } from "../../utils/sftpEntries";
 import type { Toast } from "../../types";
 
 export type Entry = types.LocalFile | types.RemoteFile;
@@ -7,26 +10,34 @@ export type Notify = (text: string, tone?: Toast["tone"]) => void;
 type SortKey = "name" | "size";
 type SortState = { key: SortKey; asc: boolean };
 
-const byName = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
-
-function sortEntries<T extends Entry>(entries: T[], sort: SortState) {
-  const factor = sort.asc ? 1 : -1;
-  return entries.slice().sort((a, b) => {
-    if (a.isDir !== b.isDir) return a.isDir ? -1 : 1;
-    if (sort.key === "size" && !a.isDir && !b.isDir && a.size !== b.size) return (a.size - b.size) * factor;
-    return byName.compare(a.name, b.name) * factor;
-  });
-}
-
 type Listing<T> = { scope: string; path: string; files: T[] };
 
+const listLocal = (path: string) => ListLocalDir(path);
+
+export function useLocalDirectory(notify: Notify) {
+  return useDirectoryPane("local", LocalHomeDir, listLocal, notify);
+}
+
+// A file window owns one remote directory. The two layouts can keep their
+// own sorting and selections without ever targeting different folders.
+export function useRemoteDirectory(sessionId: string, notify: Notify, initialPath = "/") {
+  const { read } = useRemoteListingCache();
+  const list = useCallback(async (path: string, refresh: boolean) => {
+    const { files, request } = read(sessionId, path, !refresh);
+    return request ?? files ?? [];
+  }, [read, sessionId]);
+  return useDirectoryPane(sessionId, "/", list, notify, initialPath);
+}
+
 export function useDirectoryPane<T extends Entry>(
-  scope: string, home: string | (() => Promise<string>), list: (path: string) => Promise<T[]>, notify: Notify,
+  scope: string, home: string | (() => Promise<string>), list: (path: string, refresh: boolean) => Promise<T[]>, notify: Notify,
+  initialPath?: string,
 ) {
   const [listing, setListing] = useState<Listing<T>>();
   const [homePath, setHomePath] = useState("");
-  const [draft, setDraft] = useState("");
-  const [busy, setBusy] = useState(false);
+  const [draft, setDraft] = useState(initialPath || "");
+  const [busy, setBusy] = useState(!!scope);
+  const [error, setError] = useState("");
   const [filter, setFilterText] = useState("");
   const [sort, setSort] = useState<SortState>({ key: "name", asc: true });
   const [selected, setSelected] = useState<Set<string>>(() => new Set());
@@ -63,47 +74,72 @@ export function useDirectoryPane<T extends Entry>(
     if (!scope || !dir) return;
     const revision = ++request.current;
     setDraft(dir);
+    setError("");
     setBusy(true);
     try {
-      const entries = await list(dir);
+      const sameDirectory = dir === committed.current;
+      // A reconnected session may reuse its ID. Its first read, like F5,
+      // must bypass entries from a previous connection.
+      const entries = await list(dir, sameDirectory || !committed.current);
       if (revision !== request.current) return;
+      const files = entries || [];
+      if (!sameDirectory) setFilterText("");
       committed.current = dir;
-      setListing({ scope, path: dir, files: entries || [] });
-      setSelected(new Set());
-      anchor.current = undefined;
+      // Keep the first rendered result and its location together even when
+      // the list resolves in the same tick as the opening click.
+      setDraft(dir);
+      setListing({ scope, path: dir, files });
+      setSelected(previous => {
+        if (!sameDirectory || !previous.size) return new Set();
+        return new Set(files.filter(file => previous.has(file.path)).map(file => file.path));
+      });
+      if (!sameDirectory) anchor.current = undefined;
     } catch (error) {
       if (revision !== request.current) return;
       setDraft(committed.current || dir);
-      notifyRef.current(String(error), "error");
+      if (committed.current && dir !== committed.current) notifyRef.current(String(error), "error");
+      else setError(String(error));
     } finally {
       if (revision === request.current) setBusy(false);
     }
   }, [list, scope]);
 
-  useEffect(() => {
+  const loadHome = useCallback(async () => {
     const revision = ++request.current;
+    setError("");
+    setBusy(true);
+    try {
+      const dir = typeof home === "string" ? home : await home();
+      if (revision !== request.current) return;
+      setHomePath(dir);
+      if (dir) await load(initialPath || dir);
+      else setBusy(false);
+    } catch (error) {
+      if (revision !== request.current) return;
+      setBusy(false);
+      setError(String(error));
+    }
+  }, [home, initialPath, load]);
+
+  useEffect(() => {
     committed.current = "";
     setListing(undefined);
     setHomePath("");
-    setDraft("");
+    setFilterText("");
+    setDraft(initialPath || "");
+    setError("");
     setSelected(new Set());
     anchor.current = undefined;
-    setBusy(!!scope);
-    if (scope) {
-      const initial = typeof home === "string" ? Promise.resolve(home) : home();
-      void initial.then(dir => {
-        if (revision !== request.current) return;
-        setHomePath(dir);
-        if (dir) void load(dir);
-        else setBusy(false);
-      }).catch(error => {
-        if (revision !== request.current) return;
-        setBusy(false);
-        notifyRef.current(String(error), "error");
-      });
-    }
+    if (scope) void loadHome();
+    else setBusy(false);
     return invalidateRequests;
-  }, [home, invalidateRequests, load, scope]);
+  }, [initialPath, invalidateRequests, loadHome, scope]);
+
+  const retry = () => {
+    const target = draft || path;
+    if (target) void load(target);
+    else void loadHome();
+  };
 
   // A completed operation must never navigate back over a newer user request.
   const revision = request.current;
@@ -114,6 +150,7 @@ export function useDirectoryPane<T extends Entry>(
   const edit = (text: string) => {
     invalidateRequests();
     setBusy(false);
+    setError("");
     setDraft(text);
   };
   const toggleSort = (key: SortKey) => setSort(prev => ({ key, asc: prev.key !== key || !prev.asc }));
@@ -143,7 +180,7 @@ export function useDirectoryPane<T extends Entry>(
   };
 
   return {
-    homePath, path, draft, files, visible, busy, ready, load, edit, refresh, isCurrent,
+    homePath, path, draft, files, sorted, visible, busy, ready, load, edit, refresh, isCurrent, error, retry, notify,
     filter, setFilter, sort, toggleSort, selected, selectedEntries, select, toggleSelectAll, selectPaths,
   };
 }

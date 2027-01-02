@@ -1,6 +1,7 @@
-import { useRef, useState, useCallback, useEffect, useMemo } from "react";
+import { useRef, useState, useCallback, useEffect } from "react";
 import { createPortal } from "react-dom";
 import { X } from "lucide-react";
+import { t } from "../../i18n";
 import { isImeComposing } from "../../utils/ime";
 import { hasActiveOverlay } from "../../utils/overlayManager";
 import "../../styles/floating-card.css";
@@ -10,6 +11,7 @@ import "../../styles/floating-card.css";
 const openCards: object[] = [];
 
 interface FloatingCardProps {
+  locale?: string;
   initialLeft?: number;
   initialTop?: number;
   width?: number;
@@ -21,7 +23,7 @@ interface FloatingCardProps {
 
 function clampPos(left: number, top: number, width: number) {
   const maxLeft = Math.max(8, window.innerWidth - Math.min(width, window.innerWidth - 16) - 8);
-  const maxTop = Math.max(8, window.innerHeight - 48);
+  const maxTop = Math.max(8, window.innerHeight - 88);
   return {
     left: Math.min(Math.max(8, left), maxLeft),
     top: Math.min(Math.max(8, top), maxTop),
@@ -50,6 +52,7 @@ function resolveInitial(props: {
  * cannot clip it while theme variables still resolve.
  */
 export function FloatingCard({
+  locale = "en",
   initialLeft,
   initialTop,
   width = 340,
@@ -57,13 +60,10 @@ export function FloatingCard({
   onClose,
   children,
 }: FloatingCardProps) {
-  const safeWidth = useMemo(
-    () => Math.min(width, typeof window !== "undefined" ? window.innerWidth - 24 : width),
-    [width],
-  );
   const [pos, setPos] = useState(() =>
-    resolveInitial({ initialLeft, initialTop, width: safeWidth, center }),
+    resolveInitial({ initialLeft, initialTop, width, center }),
   );
+  const moved = useRef(false);
   const panelRef = useRef<HTMLDivElement>(null);
   const dragRef = useRef({ active: false, startX: 0, startY: 0, startLeft: 0, startTop: 0 });
   const livePosRef = useRef(pos);
@@ -72,14 +72,17 @@ export function FloatingCard({
   const cardTokenRef = useRef<object | null>(null);
   if (cardTokenRef.current === null) cardTokenRef.current = {};
 
-  // Re-clamp on resize so wide cards (dual-pane) stay fully visible.
+  // Center a wide transfer window as the workbench resizes. Once the user
+  // drags a card, preserve that position within the available space.
   useEffect(() => {
     const onResize = () => {
-      setPos((p) => clampPos(p.left, p.top, Math.min(width, window.innerWidth - 24)));
+      setPos(p => center && !moved.current
+        ? resolveInitial({ center, width })
+        : clampPos(p.left, p.top, Math.min(width, window.innerWidth - 24)));
     };
     window.addEventListener("resize", onResize);
     return () => window.removeEventListener("resize", onResize);
-  }, [width]);
+  }, [center, width]);
 
   const onHeaderPointerDown = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
     livePosRef.current = pos;
@@ -124,6 +127,7 @@ export function FloatingCard({
         panelRef.current.style.top = `${pos.top}px`;
       }
     } else {
+      moved.current = true;
       setPos(livePosRef.current);
     }
   }, [pos]);
@@ -163,6 +167,8 @@ export function FloatingCard({
       // Only the topmost card closes.
       if (openCards[openCards.length - 1] !== token) return;
       const target = e.target instanceof Element ? e.target : null;
+      // Menus and file fields consume Escape to dismiss, revert or clear.
+      if (target?.closest('[role="menu"], [data-file-location], [data-file-filter]')) return;
       const panel = panelRef.current;
       const ownsFocus = !!panel && !!target && panel.contains(target);
       // Escape belongs to whoever holds the focus: a terminal running vim, a
@@ -196,8 +202,9 @@ export function FloatingCard({
       style={{
         left: pos.left,
         top: pos.top,
-        width: safeWidth,
+        width,
         maxWidth: "calc(100vw - 24px)",
+        maxHeight: `max(80px, calc(100vh - ${pos.top + 8}px))`,
       }}
       role="dialog"
       aria-modal="false"
@@ -209,7 +216,7 @@ export function FloatingCard({
         onPointerUp={() => finishHeaderGesture()}
         onPointerCancel={() => finishHeaderGesture(true)}
       />
-      <button type="button" className="floating-card-close" onClick={onClose}>
+      <button type="button" className="floating-card-close" onClick={onClose} aria-label={t(locale, "close")}>
         <X size={14} />
       </button>
       <div className="floating-card-body">{children}</div>

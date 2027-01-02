@@ -16,6 +16,10 @@ const revealRange = vi.hoisted(() => vi.fn());
 const appMocks = vi.hoisted(() => ({ readLocalFile: vi.fn() }));
 
 vi.mock('../../../wailsjs/go/app/App', () => ({
+  ReadMarkdownDraft: async () => null,
+  CheckLocalFileVersion: async () => false,
+  SaveMarkdownDraft: async () => undefined,
+  DeleteMarkdownDraft: async () => undefined,
   // The viewer loads a document together with the version it has to send back
   // when saving; these tests are about the text.
   ReadLocalFile: async (path: string) => ({ content: await appMocks.readLocalFile(path), version: 'v1' }),
@@ -40,11 +44,14 @@ vi.mock('./SourceEditor', () => ({
     const handle = {
       focus: () => undefined,
       selectAll: () => undefined,
-      scrollRatio: () => 0,
-      setScrollRatio: () => undefined,
       scrollPosition: () => null,
       setScrollPosition: () => undefined,
       revealRange: (from: number, to: number) => revealRange(from, to),
+      replaceRanges: (changes: { from: number; to: number; insert: string }[]) => {
+        let next = value;
+        for (const { from, to, insert } of [...changes].reverse()) next = next.slice(0, from) + insert + next.slice(to);
+        onChange(next);
+      },
       toggleWrap: () => undefined,
       setHeading: () => undefined,
       insertLink: () => undefined,
@@ -102,6 +109,25 @@ describe('MarkdownViewer find bar while editing', () => {
     fireEvent.keyDown(input, { key: 'Enter' });
     await waitFor(() => expect(container.querySelector('.markdown-search-count')).toHaveTextContent('2/4'));
     expect(revealRange).toHaveBeenCalledTimes(1);
+  });
+
+  it('moves past matches introduced by a replacement and wraps at the end', async () => {
+    appMocks.readLocalFile.mockResolvedValue('a b a');
+    render(<MarkdownViewer active filePath={'C:\notes.txt'} onClose={vi.fn()} />);
+    fireEvent.click(await screen.findByTitle('Edit'));
+    const editor = await screen.findByLabelText('Source editor');
+    fireEvent.keyDown(editor, { key: 'h', ctrlKey: true });
+    fireEvent.change(screen.getByPlaceholderText('Find'), { target: { value: 'a' } });
+    const input = screen.getByPlaceholderText('Replace');
+    fireEvent.change(input, { target: { value: 'aa' } });
+    fireEvent.keyDown(input, { key: 'Enter' });
+    await screen.findByText('3/3');
+    expect(editor).toHaveValue('aa b a');
+    expect(revealRange).toHaveBeenLastCalledWith(5, 6);
+    fireEvent.keyDown(input, { key: 'Enter' });
+    await screen.findByText('1/4');
+    expect(editor).toHaveValue('aa b aa');
+    expect(revealRange).toHaveBeenLastCalledWith(0, 1);
   });
 
   it('re-reveals the first match when the query changes', async () => {

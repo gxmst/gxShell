@@ -21,6 +21,35 @@ export function headingDomId(slug: string): string {
   return `${HEADING_ID_PREFIX}${slug}`;
 }
 
+// A source outline and its rendered headings must address the same fragment,
+// including links to a later duplicate and explicit names like "Intro-2".
+export function markdownHeading(raw: string, seen: Map<string, number>) {
+  const text = raw
+    .replace(/!\[[^\]]*\]\([^)]+\)/g, '')
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+    .replace(/[*_\x60~#>]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const base = text.toLowerCase()
+    .replace(/[^\p{L}\p{N}\s-]/gu, '')
+    .replace(/\s+/g, '-')
+    .replace(/-+/g, '-')
+    .replace(/^-|-$/g, '') || 'section';
+  let count = seen.get(base) ?? 0;
+  let id = base;
+  while (seen.has(id)) id = base + '-' + (++count);
+  seen.set(base, Math.max(count, 1));
+  if (id !== base) seen.set(id, 1);
+  return { id, text: text || id };
+}
+
+export function headingFragment(href: string) {
+  const start = href.indexOf('#');
+  if (start < 0) return '';
+  const id = href.slice(start + 1);
+  try { return decodeURIComponent(id); } catch { return id; }
+}
+
 // CSS.escape produces identifier-safe escaping, which is also valid inside a
 // quoted attribute-selector string (both forms use backslash escapes).
 function cssEscape(value: string) {

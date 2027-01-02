@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { GetSettings } from "../../wailsjs/go/app/App";
 import type { types } from "../../wailsjs/go/models";
 import { EventsOn } from "../../wailsjs/runtime/runtime";
@@ -54,40 +54,38 @@ export function useSubWindowSettings(onError?: (message: string) => void) {
   const onErrorRef = useRef(onError);
   onErrorRef.current = onError;
 
+  // Ignore reads that finish after a push, a retry or the window closing.
+  const generation = useRef(0);
+  const refreshSettings = useCallback(() => {
+    const requestId = ++generation.current;
+    void GetSettings()
+      .then((value) => {
+        if (requestId === generation.current && value) setSettings(value);
+      })
+      .catch((error) => {
+        if (requestId === generation.current) onErrorRef.current?.(String(error));
+      });
+  }, []);
+
   useEffect(() => {
-    let live = true;
-    // Monotonic generation counter: invalidates any in-flight GetSettings()
-    // started before a newer settings:changed push or a newer refresh call.
-    let seq = 0;
-    const refresh = () => {
-      const requestId = ++seq;
-      void GetSettings()
-        .then((value) => {
-          if (live && requestId === seq && value) setSettings(value);
-        })
-        .catch((error) => {
-          if (live && requestId === seq) onErrorRef.current?.(String(error));
-        });
-    };
     const offChanged = EventsOn("settings:changed", (updated?: types.AppSettings) => {
-      if (!live) return;
       if (updated) {
-        seq += 1;
+        generation.current += 1;
         setSettings(updated);
       } else {
-        refresh();
+        refreshSettings();
       }
     });
-    const offReopen = EventsOn("window:reopen", refresh);
-    refresh();
-    window.addEventListener("focus", refresh);
+    const offReopen = EventsOn("window:reopen", refreshSettings);
+    refreshSettings();
+    window.addEventListener("focus", refreshSettings);
     return () => {
-      live = false;
+      generation.current += 1;
       offChanged();
       offReopen();
-      window.removeEventListener("focus", refresh);
+      window.removeEventListener("focus", refreshSettings);
     };
-  }, []);
+  }, [refreshSettings]);
 
   const themeName = normalizeAppTheme(settings?.themeName || fallbackTheme);
   const language = settings?.language || fallbackLang;
@@ -121,5 +119,6 @@ export function useSubWindowSettings(onError?: (message: string) => void) {
     settings,
     themeName,
     language,
+    refreshSettings,
   };
 }

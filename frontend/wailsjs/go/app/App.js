@@ -236,6 +236,10 @@ export function GetAppInfo() {
   return invoke("GetAppInfo");
 }
 
+export function GetMCPConnectionInfo() {
+  return invoke("GetMCPConnectionInfo");
+}
+
 export function GetFirewallStatus(arg1) {
   return invoke("GetFirewallStatus", arg1);
 }
@@ -258,6 +262,14 @@ export function GetSettings() {
 
 export function GetStartupFile() {
   return invoke("GetStartupFile");
+}
+
+export function GetReaderFile() {
+  return invoke("GetReaderFile");
+}
+
+export function SetOpenMarkdownFiles(paths) {
+  return invoke("SetOpenMarkdownFiles", paths);
 }
 
 export function GetVersion() {
@@ -391,6 +403,22 @@ export function PingHost(arg1, arg2) {
 export function ReadLocalFile(arg1) {
   return invoke("ReadLocalFile", arg1);
 }
+
+export function ListMarkdownHistory(path) { return invoke("ListMarkdownHistory", path); }
+export function ReadMarkdownHistory(path, id) { return invoke("ReadMarkdownHistory", path, id); }
+export function ReadRemoteMarkdownDraft() { return invoke("ReadRemoteMarkdownDraft"); }
+export function SaveRemoteMarkdownDraft(content, version) { return invoke("SaveRemoteMarkdownDraft", content, version); }
+export function DeleteRemoteMarkdownDraft() { return invoke("DeleteRemoteMarkdownDraft"); }
+export function ListMarkdownImages(path) { return invoke("ListMarkdownImages", path); }
+export function SearchMarkdownFolder(path, query) { return invoke("SearchMarkdownFolder", path, query); }
+export function ExportMarkdownHTML(fileName, page) { return invoke("ExportMarkdownHTML", fileName, page); }
+export function RecreateMarkdownFile(path, content, encoding) { return invoke("RecreateMarkdownFile", path, content, encoding); }
+export function CreateMarkdownFile(content, copyOf, encoding = "") { return invoke("CreateMarkdownFile", content, copyOf, encoding); }
+export function CheckLocalFileVersion(path, version) { return invoke("CheckLocalFileVersion", path, version); }
+export function SaveMarkdownImage(path, mime, base64) { return invoke("SaveMarkdownImage", path, mime, base64); }
+export function ReadMarkdownDraft(path) { return invoke("ReadMarkdownDraft", path); }
+export function SaveMarkdownDraft(path, content, version) { return invoke("SaveMarkdownDraft", path, content, version); }
+export function DeleteMarkdownDraft(path) { return invoke("DeleteMarkdownDraft", path); }
 
 export function ReadLocalMarkdownResourceDataURL(arg1, arg2) {
   return invoke("ReadLocalMarkdownResourceDataURL", arg1, arg2);

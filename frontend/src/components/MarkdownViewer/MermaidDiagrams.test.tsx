@@ -2,7 +2,6 @@ import { useRef } from 'react';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { MermaidDiagrams } from './MermaidDiagrams';
-import { buildMarkdown } from './markdownRenderer';
 import type { MermaidDrawing } from './mermaidRenderer';
 
 const mocks = vi.hoisted(() => ({ render: vi.fn(), copy: vi.fn().mockResolvedValue(undefined) }));
@@ -13,9 +12,9 @@ vi.mock('../../utils/clipboard', () => ({ writeClipboardText: mocks.copy }));
 
 function Harness({ text = 'flowchart TD\n A[中文] --> B[回答]', theme = 'Light', visible = true }: { text?: string; theme?: string; visible?: boolean }) {
   const root = useRef<HTMLDivElement>(null);
-  const html = buildMarkdown('```mermaid\n' + text + '\n```').html;
+  const html = `<div class="md-mermaid" data-mermaid-source="${encodeURIComponent(text)}"></div>`;
   return <div className="app-shell" data-theme={theme}>
-    <div ref={root} dangerouslySetInnerHTML={{ __html: html }} />
+    <div className="markdown-viewer" ref={root} dangerouslySetInnerHTML={{ __html: html }} />
     <MermaidDiagrams rootRef={root} html={html} visible={visible} previewKey="preview" locale="zh-CN" />
   </div>;
 }
@@ -67,6 +66,21 @@ describe('Mermaid reading controls', () => {
     rerender(<Harness visible />);
     await screen.findByText('cached label');
     expect(mocks.render).toHaveBeenCalledTimes(1);
+  });
+
+  it('switches between paper and the current workbench theme in an open document', async () => {
+    mocks.render.mockImplementation((_text, theme) => Promise.resolve(drawing(theme)));
+    const { container, rerender } = render(<Harness />);
+    await screen.findByText('default');
+    const page = container.querySelector<HTMLElement>('.markdown-viewer')!;
+    page.dataset.theme = 'Dark';
+    await screen.findByText('dark');
+    rerender(<Harness theme="Dark" />);
+    page.dataset.theme = 'Yuzu Study';
+    await screen.findByText('default');
+    delete page.dataset.theme;
+    await screen.findByText('dark');
+    expect(mocks.render).toHaveBeenCalledTimes(4);
   });
 
   it('restores the previous theme if a pending theme change is cancelled', async () => {

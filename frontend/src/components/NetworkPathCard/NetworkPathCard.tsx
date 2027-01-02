@@ -69,7 +69,7 @@ export function NetworkPathCard({ sessionId, initialLeft, initialTop, locale, on
   };
 
   return (
-    <FloatingCard initialLeft={initialLeft} initialTop={initialTop} width={340} onClose={onClose}>
+    <FloatingCard locale={lang} initialLeft={initialLeft} initialTop={initialTop} width={340} onClose={onClose}>
       <div className="npc-header">
         <div className="flex items-center gap-2">
           <Globe size={14} className="text-accent" />

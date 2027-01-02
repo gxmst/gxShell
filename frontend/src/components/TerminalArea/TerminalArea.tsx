@@ -13,12 +13,22 @@ import { t } from "../../i18n";
 import { clampSplitRatio, splitPaneIds } from "../../utils/splitPane";
 import type { DocumentOutline } from "../../utils/documentPresentation";
 import { isImeComposing } from "../../utils/ime";
+import { compareNames } from "../../utils/format";
 import { isAttachedExecSession, isHostTerminal, tabLabel } from "../../utils/sessionIdentity";
 
 // Lazy-loaded: MarkdownViewer pulls in marked, DOMPurify, highlight.js and
 // mermaid, which together dominate the bundle. Splitting them out keeps them
 // off the startup path so the app only fetches them when a text file is opened.
 const MarkdownViewer = lazy(() => import("../MarkdownViewer/MarkdownViewer"));
+
+// Workspace restore can bring back dozens of local documents. Mount only
+// when first shown, then retain the editor, undo stack and scroll position.
+function DocumentTab(props: React.ComponentProps<typeof MarkdownViewer>) {
+  const [opened, setOpened] = useState(!!props.visible);
+  useEffect(() => { if (props.visible) setOpened(true); }, [props.visible]);
+  if (!opened && !props.visible && props.source === "local") return null;
+  return <MarkdownViewer {...props} />;
+}
 
 const CastPlayer = lazy(() => import("../CastPlayer/CastPlayer").then(module => ({ default: module.CastPlayer })));
 
@@ -92,7 +102,9 @@ export const TerminalArea = memo(function TerminalArea(props: {
   onToggleSnippetBar?: () => void;
   executionSummary?: ExecutionSummary | null;
   onDismissExecutionSummary?: () => void;
-  onMarkdownDirtyChange?: (id: string, dirty: boolean, save: () => Promise<boolean>) => void;
+  onMarkdownDirtyChange?: (id: string, dirty: boolean, save: () => Promise<boolean>, discard?: () => Promise<void>) => void;
+  onToggleDocumentFocus?: () => void;
+  onSaveMarkdownCopy?: (content: string, copyOf: string, encoding: string) => Promise<void>;
   onMarkdownDraftChange?: (id: string, text: string | null, eol: string) => void;
   onDocumentOutlineChange?: (id: string, outline: DocumentOutline | null) => void;
   getDimensions?: (id: string) => { cols: number; rows: number } | null;
@@ -109,16 +121,18 @@ export const TerminalArea = memo(function TerminalArea(props: {
   const { onSplitChange, refitTerminal } = props;
   const floatingSet = useMemo(() => new Set(props.floatingTabIds || []), [props.floatingTabIds]);
   const visibleTabs = useMemo(() => props.tabs.filter((tab) => !floatingSet.has(tab.id)), [props.tabs, floatingSet]);
+  const showWelcome = !visibleTabs.length && !props.logViewer && !props.replay;
   const welcomeServers = useMemo(() => {
+    if (!showWelcome) return [];
     const parseTime = (value?: unknown) => {
       const ts = Date.parse(String(value || ""));
       return Number.isFinite(ts) && ts > Date.UTC(1970, 0, 1) ? ts : 0;
     };
     return props.profiles
       .slice()
-      .sort((a, b) => Number(b.favorite) - Number(a.favorite) || parseTime(b.lastConnectedAt) - parseTime(a.lastConnectedAt) || (a.name || a.host).localeCompare(b.name || b.host))
+      .sort((a, b) => Number(b.favorite) - Number(a.favorite) || parseTime(b.lastConnectedAt) - parseTime(a.lastConnectedAt) || compareNames(a.name || a.host, b.name || b.host))
       .slice(0, 6);
-  }, [props.profiles]);
+  }, [props.profiles, showWelcome]);
   const active = props.tabs.find((tab) => tab.id === props.activeTab);
   const watching = !!active && !!props.watchedTabIds?.includes(active.id);
   const watchLabel = props.shellCommand
@@ -408,8 +422,12 @@ export const TerminalArea = memo(function TerminalArea(props: {
             >
               {tab.type === 'markdown' && (tab.filePath || tab.remotePath) && (
                 <Suspense fallback={<div className="empty compact">{t(lang, "loading")}</div>}>
-                  <MarkdownViewer
+                  <DocumentTab
                     documentId={tab.id}
+                    editOnOpen={tab.editOnOpen}
+                    documentMatch={tab.documentMatch}
+                    onSaveCopy={props.onSaveMarkdownCopy}
+                    onToggleFocus={props.onToggleDocumentFocus}
                     readingIdentity={JSON.stringify([tab.remotePath ? 'remote' : 'local', tab.remotePath ? tab.profileId || tab.remoteSessionId : '', tab.remotePath || tab.filePath])}
                     onOutlineChange={props.onDocumentOutlineChange}
                     source={tab.markdownSource || (tab.remotePath ? 'remote' : 'local')}
@@ -422,7 +440,7 @@ export const TerminalArea = memo(function TerminalArea(props: {
                     onClose={() => props.onClose(tab.id)}
                     onNotify={props.onNotify}
                     onOpenMarkdownFile={props.onOpenMarkdownFile}
-                    onDirtyChange={(dirty, save) => props.onMarkdownDirtyChange?.(tab.id, dirty, save)}
+                    onDirtyChange={(dirty, save, discard) => props.onMarkdownDirtyChange?.(tab.id, dirty, save, discard)}
                     onDraftChange={(text, eol) => props.onMarkdownDraftChange?.(tab.id, text, eol)}
                   />
                 </Suspense>
@@ -524,15 +542,12 @@ export const TerminalArea = memo(function TerminalArea(props: {
             )}
           </div>
         )}
-        {!visibleTabs.length && !props.logViewer && !props.replay && (
+        {showWelcome && (
           <div className="terminal-empty">
             <div className="workbench-welcome">
               <div className="welcome-hero">
-                <span className="welcome-hero-icon"><TerminalSquare size={22} /></span>
-                <div className="welcome-hero-copy">
-                  <h2>{t(lang, "noActiveTerminal")}</h2>
-                  <p>{t(lang, "noActiveTerminalHint")}</p>
-                </div>
+                <TerminalSquare className="welcome-hero-icon" size={22} />
+                <h2>{t(lang, welcomeServers.length ? "welcomeQuickActions" : "welcomeTitle")}</h2>
                 {props.onOpenSearch && (
                   <button type="button" className="welcome-palette-btn" onClick={props.onOpenSearch}>
                     <Search size={13} />
@@ -542,48 +557,45 @@ export const TerminalArea = memo(function TerminalArea(props: {
                 )}
               </div>
 
-              <div className="welcome-section">
-                <div className="welcome-section-title">{t(lang, "welcomeQuickActions")}</div>
-                <div className="welcome-actions">
-                  <button type="button" className="welcome-action-card welcome-action-primary" onClick={props.onNewConnection}>
-                    <span className="welcome-action-icon"><Plus size={16} /></span>
+              <div className="welcome-actions">
+                <button type="button" className="welcome-action-card welcome-action-primary" onClick={props.onNewConnection}>
+                  <span className="welcome-action-icon"><Plus size={16} /></span>
+                  <span className="welcome-action-copy">
+                    <strong>{t(lang, "newConnection")}</strong>
+                    <small>{t(lang, "paletteNewConnection")}</small>
+                  </span>
+                </button>
+                {props.onQuickConnect && (
+                  <button type="button" className="welcome-action-card" onClick={props.onQuickConnect}>
+                    <span className="welcome-action-icon"><Zap size={15} /></span>
                     <span className="welcome-action-copy">
-                      <strong>{t(lang, "newConnection")}</strong>
-                      <small>{t(lang, "paletteNewConnection")}</small>
+                      <strong>{t(lang, "quickConnect")}</strong>
+                      <small>{t(lang, "quickConnectHint")}</small>
                     </span>
                   </button>
-                  {props.onQuickConnect && (
-                    <button type="button" className="welcome-action-card" onClick={props.onQuickConnect}>
-                      <span className="welcome-action-icon"><Zap size={15} /></span>
-                      <span className="welcome-action-copy">
-                        <strong>{t(lang, "quickConnect")}</strong>
-                        <small>{t(lang, "quickConnectHint")}</small>
-                      </span>
-                    </button>
-                  )}
-                  {props.onNewLocal && (
-                    <button type="button" className="welcome-action-card" onClick={props.onNewLocal}>
-                      <span className="welcome-action-icon"><Terminal size={15} /></span>
-                      <span className="welcome-action-copy">
-                        <strong>{t(lang, "localTerminal")}</strong>
-                        <small>{t(lang, "paletteLocalTerminal")}</small>
-                      </span>
-                    </button>
-                  )}
-                  {props.onOpenDocument && (
-                    <button type="button" className="welcome-action-card" onClick={props.onOpenDocument}>
-                      <span className="welcome-action-icon"><FileText size={15} /></span>
-                      <span className="welcome-action-copy">
-                        <strong>{t(lang, "openDocument")}</strong>
-                        <small>{t(lang, "paletteOpenDocument")}</small>
-                      </span>
-                    </button>
-                  )}
-                </div>
+                )}
+                {props.onNewLocal && (
+                  <button type="button" className="welcome-action-card" onClick={props.onNewLocal}>
+                    <span className="welcome-action-icon"><Terminal size={15} /></span>
+                    <span className="welcome-action-copy">
+                      <strong>{t(lang, "localTerminal")}</strong>
+                      <small>{t(lang, "paletteLocalTerminal")}</small>
+                    </span>
+                  </button>
+                )}
+                {props.onOpenDocument && (
+                  <button type="button" className="welcome-action-card" onClick={props.onOpenDocument}>
+                    <span className="welcome-action-icon"><FileText size={15} /></span>
+                    <span className="welcome-action-copy">
+                      <strong>{t(lang, "openDocument")}</strong>
+                      <small>{t(lang, "paletteOpenDocument")}</small>
+                    </span>
+                  </button>
+                )}
               </div>
 
               {welcomeServers.length > 0 && props.onConnectProfile ? (
-                <div className="welcome-section">
+                <section>
                   <div className="welcome-section-title">{t(lang, "welcomeServersTitle")}</div>
                   <div className="welcome-servers">
                     {welcomeServers.map((profile) => (
@@ -591,6 +603,7 @@ export const TerminalArea = memo(function TerminalArea(props: {
                         key={profile.id}
                         type="button"
                         className="welcome-server-card"
+                        title={[profile.name, `${profile.username}@${profile.host}:${profile.port}`, profile.group].filter(Boolean).join("\n")}
                         onClick={() => props.onConnectProfile?.(profile)}
                       >
                         <span className="welcome-server-icon">
@@ -607,21 +620,18 @@ export const TerminalArea = memo(function TerminalArea(props: {
                       </button>
                     ))}
                   </div>
-                </div>
-              ) : (
+                </section>
+              ) : !welcomeServers.length && props.onImportOpenSSH && (
                 <div className="welcome-onboarding">
                   <span>{t(lang, "welcomeNoServersHint")}</span>
-                  {props.onImportOpenSSH && (
-                    <button type="button" className="btn-secondary" onClick={props.onImportOpenSSH}>
-                      <FolderInput size={13} /> {t(lang, "importOpenSSH")}
-                    </button>
-                  )}
+                  <button type="button" className="btn-secondary" onClick={props.onImportOpenSSH}>
+                    <FolderInput size={13} /> {t(lang, "importOpenSSH")}
+                  </button>
                 </div>
               )}
 
               <div className="welcome-shortcuts">
                 <span className="welcome-shortcuts-label">{t(lang, "welcomeShortcutsTitle")}</span>
-                <span className="welcome-shortcut-item"><kbd className="kbd">Ctrl+K</kbd> {t(lang, "welcomeShortcutPalette")}</span>
                 <span className="welcome-shortcut-item"><kbd className="kbd">Ctrl+Shift+T</kbd> {t(lang, "welcomeShortcutReopen")}</span>
                 <span className="welcome-shortcut-item"><kbd className="kbd">Ctrl+Shift+F11</kbd> {t(lang, "welcomeShortcutZen")}</span>
               </div>

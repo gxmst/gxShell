@@ -70,6 +70,14 @@ try {
         AcknowledgeTerminalOutput: (id, offset) => window.__acknowledgements.push([id, offset]),
         SelectDownloadPath: name => '/downloads/' + name,
         ListProfiles: () => profiles,
+        TestProfileConnection: () => {
+          const request = new Promise(resolve => { window.__finishTest = resolve; });
+          request.cancelOn = (signal) => {
+            signal.addEventListener('abort', () => { window.__testAborted = true; });
+            return request;
+          };
+          return request;
+        },
         ListCommands: () => [],
         ListSessions: () => sessions,
         GetAppInfo: () => ({ dataDir: 'smoke' }),
@@ -82,10 +90,14 @@ try {
           networkRxPerSec: 65536, networkTxPerSec: 32768, latencyMs: 12,
           topProcesses: [{ pid: '101', user: 'root', command: 'nginx', cpu: 3.2, memory: 1.5 }],
         }),
-        ListRemoteDir: (_id, path) => Array.from({ length: cfg.files || 1 }, (_, index) => {
-          const name = cfg.archive || (cfg.files ? `report-${index + 1}.csv` : 'README.md');
-          return { name, path: `${path}/${name}`, isDir: false, size: 512, modTime: '2026-12-12T00:00:00Z' };
-        }),
+        OpenPanelDocument: path => { window.__openedDocument = path; },
+        ListRemoteDir: (_id, path) => {
+          window.__remoteReads = (window.__remoteReads || 0) + 1;
+          return Array.from({ length: cfg.files || 1 }, (_, index) => {
+            const name = cfg.archive || (cfg.files ? `report-${index + 1}.csv` : 'README.md');
+            return { name, path: `${path}/${name}`, isDir: false, size: 512, modTime: '2026-12-12T00:00:00Z' };
+          });
+        },
         GetTransferSnapshot: () => ({ revision: 1, events: cfg.history || [], speedLimit, speedLimitRevision: speedRevision }),
         PreviewRemoteArchiveMerge: () => ({ version: 'reviewed', total: 4, conflicts: [
           { path: 'etc/app.conf', canReplace: true }, { path: 'reports/summary.csv', canReplace: true },
@@ -182,6 +194,64 @@ try {
     await context.close();
   }
 
+  // A validation failure from another tab must reveal all fields and keep the footer reachable.
+  {
+    const { context, page } = await openRoute('?connection=new&theme=Light&lang=zh-CN', { theme: 'Light', lang: 'zh-CN' });
+    await page.setViewportSize({ width: 680, height: 684 });
+    await page.locator('.connection-window[data-window-entered="true"]').waitFor();
+    const host = page.getByLabel('主机', { exact: true });
+    await page.waitForFunction(() => document.activeElement === document.querySelector('.connection-fields input'));
+    assert(await page.locator('.connection-scroll').evaluate(el => el.scrollHeight <= el.clientHeight + 1));
+    assert.equal(await page.locator('.connection-fields input:required').count(), 3);
+    await page.getByLabel('端口').fill('');
+    await page.getByLabel('用户名', { exact: true }).fill('');
+    await page.getByRole('tab', { name: '隧道' }).click();
+    await page.keyboard.press('Control+s');
+    await page.locator('.connection-fields [aria-invalid="true"]').first().waitFor();
+    assert.equal(await page.locator('.connection-field-error').count(), 3);
+    assert(await host.evaluate(el => el === document.activeElement));
+    await host.fill('dev@server.test:2222');
+    await page.getByRole('button', { name: '测试连接' }).click();
+    await page.getByText('正在测试 SSH 连接…').waitFor();
+    assert.equal(await host.inputValue(), 'server.test');
+    assert.equal(await page.getByLabel('端口').inputValue(), '2222');
+    assert.equal(await page.getByLabel('用户名', { exact: true }).inputValue(), 'dev');
+    await page.getByRole('button', { name: '取消', exact: true }).click();
+    assert.equal(await page.evaluate(() => window.__testAborted), true);
+    await page.evaluate(() => window.__finishTest());
+    await page.setViewportSize({ width: 390, height: 278 });
+    await page.getByRole('tab', { name: '终端与日志' }).click();
+    assert(await page.locator('.profile-modal-footer button').evaluateAll(buttons => buttons.every(button => {
+      const box = button.getBoundingClientRect();
+      return box.bottom <= window.innerHeight && box.left >= 0 && box.right <= window.innerWidth;
+    })));
+    assert.equal(await page.locator('.profile-connection-test').innerText(), '');
+    await context.close();
+  }
+
+  // A filtered batch still includes previously checked servers outside the filter.
+  {
+    const { context, page } = await openRoute('?connection=bulk&theme=Light&lang=zh-CN', { theme: 'Light', lang: 'zh-CN', profileCount: 501 });
+    const rows = page.locator('.bulk-profile-row input');
+    await page.getByLabel('选择筛选结果').check();
+    await page.getByText('一次最多修改 500 台服务器').waitFor();
+    assert(await page.getByRole('button', { name: '保存修改' }).isDisabled());
+    await rows.first().uncheck();
+    await rows.first().press('End');
+    assert(await rows.last().evaluate(row => document.activeElement === row));
+    await rows.last().press('Tab');
+    assert(await page.getByLabel('修改分组').evaluate(row => document.activeElement === row));
+    const filter = page.getByLabel('筛选服务器');
+    await filter.fill('ops@prod-203.test:22');
+    await page.getByRole('button', { name: '其中 499 台在筛选外' }).waitFor();
+    assert.equal(await rows.count(), 1);
+    await filter.press('Escape');
+    assert.equal(await rows.count(), 501);
+    await page.getByRole('button', { name: '清空选择' }).click();
+    await page.getByText('已选 0 台').waitFor();
+    await context.close();
+  }
+
   // 3. Standalone Monitor renders dashboard + live trend boxes.
   {
     const { context, page } = await openRoute('?monitor=s1&title=prod-api&state=connected&theme=Dark&lang=zh-CN', { theme: 'Dark', lang: 'zh-CN' });
@@ -195,11 +265,43 @@ try {
   {
     const { context, page } = await openRoute('?sftp=s1&title=prod-api&state=connected&theme=Light&lang=zh-CN', { theme: 'Light', lang: 'zh-CN', files: 10000 });
     await page.locator('.sftp-window-bar').waitFor();
+    const single = page.getByRole('grid');
+    await page.locator('.sftp-file-body[aria-rowcount="10000"]').waitFor();
+    await single.press('End');
+    const finalRow = single.locator('[aria-rowindex="10000"][aria-selected="true"]');
+    await finalRow.waitFor();
+    assert.equal(await finalRow.getAttribute('id'), await single.getAttribute('aria-activedescendant'));
+    assert(await finalRow.evaluate(row => {
+      const list = row.closest('[role="grid"]').getBoundingClientRect();
+      const rect = row.getBoundingClientRect();
+      // offsetHeight is the virtualizer's unscaled size during the entrance transition.
+      return row.offsetHeight === 27 && rect.top >= list.top && rect.bottom <= list.bottom + 1;
+    }), 'Single-pane rows should fit their virtual offsets at End');
+    assert(await single.getByRole('row').count() < 100);
+    await single.press('Shift+F10');
+    await page.getByRole('menu').waitFor();
+    await page.keyboard.press('Escape');
+    await page.getByRole('menu').waitFor({ state: 'hidden' });
+    assert(await single.evaluate(el => el === document.activeElement));
+    const filter = page.getByLabel('筛选文件…');
+    await filter.fill('report-2.csv');
+    await single.locator('[aria-rowindex="1"]').waitFor();
+    assert.equal(await single.getByRole('row').count(), 1);
+    await filter.press('Escape');
+    assert.equal(await single.locator('[aria-selected="true"]').count(), 0);
+    const singlePath = page.getByLabel('目录路径', { exact: true });
+    await singlePath.fill('/var/www');
+    await singlePath.press('Enter');
+    await page.locator('.sftp-panel[data-directory="/var/www"] [role="grid"][aria-busy="false"]').waitFor();
+    const reads = await page.evaluate(() => window.__remoteReads);
     await page.getByRole('tab', { name: '本地 / 远程双栏' }).click();
     await page.locator('.sftp-dual-standalone').waitFor();
     const remote = page.locator('.sftp-dual-standalone [role="listbox"]').last();
     const rows = remote.getByRole('option');
     await remote.locator('[aria-setsize="10000"]').first().waitFor();
+    const remotePath = page.getByLabel('远程 目录路径');
+    assert.equal(await remotePath.inputValue(), '/var/www');
+    assert.equal(await page.evaluate(() => window.__remoteReads), reads, 'Switching layout must reuse the current listing');
     assert(await rows.count() < 100, 'The file list should render a bounded range');
     await remote.press('End');
     const last = remote.locator('[aria-posinset="10000"][aria-selected="true"]');
@@ -210,9 +312,29 @@ try {
       const rect = row.getBoundingClientRect();
       return rect.top >= list.top - 1 && rect.bottom <= list.bottom + 1;
     }), 'End should scroll the selected file fully into view');
+    const endOffset = await remote.evaluate(list => list.scrollTop);
+    await page.getByRole('button', { name: '远程 刷新', exact: true }).click();
+    await page.waitForFunction(() => document.querySelectorAll('.sftp-dual-standalone [role="listbox"]')[1]?.getAttribute('aria-busy') === 'false');
+    await last.waitFor();
+    assert.equal(await remote.evaluate(list => list.scrollTop), endOffset, 'Refresh must keep the viewport and selection');
     const mounted = await rows.count();
     assert(mounted < 100, 'Jumping to End should keep the mounted range bounded');
     console.log(`Dual pane: ${mounted} rows mounted at End out of 10000`);
+    await remote.press('F2');
+    const rename = page.getByRole('dialog', { name: '重命名文件' });
+    const field = rename.getByRole('textbox');
+    assert.equal(await field.evaluate(el => el.value.slice(el.selectionStart, el.selectionEnd)), 'report-10000');
+    await field.press('Escape');
+    await rename.waitFor({ state: 'hidden' });
+    await page.waitForFunction(() => document.activeElement?.getAttribute('role') === 'listbox');
+    await page.keyboard.press('Shift+F10');
+    await page.getByRole('menuitem', { name: '打开文档' }).click();
+    assert.equal(await page.evaluate(() => window.__openedDocument), '/var/www/report-10000.csv');
+    await remotePath.fill('/other');
+    await remotePath.press('Enter');
+    await remote.locator('[aria-posinset="1"]').waitFor();
+    await page.getByRole('tab', { name: '单栏远程' }).click();
+    assert.equal(await singlePath.inputValue(), '/other');
     await context.close();
   }
 
@@ -399,6 +521,10 @@ try {
 
   for (const [theme, lang] of [['Dark', 'zh-CN'], ['Light', 'en']]) {
     const { context, page } = await openRoute('?sftp=s1&theme=' + theme + '&lang=' + lang, { theme, lang, files: 3, batch: true });
+    const initialPath = page.locator('.sftp-path-input');
+    await initialPath.fill('/reports');
+    await initialPath.press('Enter');
+    await page.locator('.sftp-panel[data-directory="/reports"] [role="grid"][aria-busy="false"]').waitFor();
     await page.locator('.sftp-mode-switch [role="tab"]').last().click();
     const remote = page.locator('.sftp-dual-standalone [role="listbox"]').last();
     await remote.getByRole('option').last().waitFor();
@@ -421,7 +547,7 @@ try {
     await batch.locator('.sftp-batch-retry').click();
     await page.waitForFunction(() => window.__downloads.length === 4);
     assert.deepEqual(await page.evaluate(() => window.__downloads[3]), ['s1', {
-      direction: 'download', localDir: '/home/smoke', remoteDir: '/', name: 'report-2.csv',
+      direction: 'download', localDir: '/home/smoke', remoteDir: '/reports', name: 'report-2.csv',
       source: { size: 512, modTime: '2026-12-12T00:00:00Z' },
     }]);
     await context.close();
@@ -429,7 +555,7 @@ try {
 
   assert.equal(errors.length, 0, 'Unexpected page errors\n' + errors.join('\n'));
   console.log(JSON.stringify({ status: 'passed', mode: production ? 'production' : 'development', screenshots: out,
-    checks: ['dark boot', 'quick connect', 'monitor trends', '10,000-file virtual list', 'standalone transfer card', 'terminal restore acknowledgement and queued output', 'focus after terminal search',
+    checks: ['dark boot', 'quick connect', 'first-page validation and test cancellation', 'batch selection across filters', 'monitor trends', '10,000-file single/dual virtual lists', 'shared folder, file shortcuts and document opening', 'standalone transfer card', 'terminal restore acknowledgement and queued output', 'focus after terminal search',
       'shared speed limit revisions', 'scoped bulk controls and cancel confirmation', 'batch failure continuation and retry',
       'route-bound retry and overwrite confirmation', 'previewed archive conflicts', '360px transfer layouts in both themes and languages'] }));
 } finally {

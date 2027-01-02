@@ -115,6 +115,29 @@ describe('Sidebar document workspace', () => {
     expect(onOpen).not.toHaveBeenCalled();
   });
 
+  it('uses one Tab stop per list and arrow keys without opening a document or jumping in the outline', () => {
+    const navigate = vi.fn();
+    const onOpen = vi.fn();
+    const items = ['Intro', 'Setup', 'Done'].map(id => ({ id, text: id, depth: 1 }));
+    const { container } = render(<Sidebar {...sidebarProps({
+      onOpenMarkdownFile: onOpen,
+      markdownSiblings: ['note-10.txt', 'c:/docs/manual.pdf', 'note-2.txt'],
+      documentOutline: { items, activeId: 'Setup', navigate },
+    })} />);
+    const file = screen.getByRole('button', { name: 'manual.pdf' });
+    expect(file).toHaveAttribute('tabindex', '0');
+    fireEvent.keyDown(file, { key: 'ArrowDown' });
+    expect(screen.getByRole('button', { name: 'note-2.txt' })).toHaveFocus();
+    expect(container.querySelectorAll('.text-file-row[tabindex="0"]')).toHaveLength(1);
+    const setup = screen.getByRole('button', { name: 'Setup' });
+    expect(setup).toHaveAttribute('tabindex', '0');
+    fireEvent.keyDown(setup, { key: 'End' });
+    expect(screen.getByRole('button', { name: 'Done' })).toHaveFocus();
+    expect(container.querySelectorAll('.document-panel-heading[tabindex="0"]')).toHaveLength(1);
+    expect(onOpen).not.toHaveBeenCalled();
+    expect(navigate).not.toHaveBeenCalled();
+  });
+
   it('exposes directory failures and a refresh action', () => {
     const refresh = vi.fn();
     render(<Sidebar {...sidebarProps({ markdownSiblings: [], markdownSiblingsError: 'Connection closed', onRefreshMarkdownSiblings: refresh })} />);

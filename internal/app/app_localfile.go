@@ -5,6 +5,7 @@ package app
 // cannot touch arbitrary files on disk.
 
 import (
+	"context"
 	"encoding/base64"
 	"fmt"
 	"mime"
@@ -103,10 +104,7 @@ func (a *App) ReadLocalFile(filePath string) (types.DocumentContent, error) {
 	if err != nil {
 		return types.DocumentContent{}, fmt.Errorf("failed to read file: %w", err)
 	}
-	if err := validateTextDocument(data); err != nil {
-		return types.DocumentContent{}, err
-	}
-	return types.DocumentContent{Content: string(data), Version: documentVersion(data)}, nil
+	return localDocumentContent(absPath, data)
 }
 
 // ReadLocalPDFBase64 returns an explicitly opened local PDF for a read-only
@@ -140,11 +138,9 @@ func documentVersion(data []byte) string { return document.Version(data) }
 
 // documentSaveConflict reports whether a save must stop and ask.
 //
-// An empty expectedVersion is "write regardless": that is what a brand new
-// document sends, and what the overwrite branch of the conflict dialog sends
-// after the user has seen the newer content. A current version of "" means the
-// file is gone or is no longer a text document, which is exactly the case where
-// recreating it silently would be the wrong call.
+// Existing callers can opt into an unconditional write with an empty
+// expectedVersion. A missing file has no current version, so an editor
+// that previously loaded the file must confirm recreation explicitly.
 func documentSaveConflict(expectedVersion, currentVersion string) bool {
 	return expectedVersion != "" && expectedVersion != currentVersion
 }
@@ -155,8 +151,8 @@ func documentSaveConflict(expectedVersion, currentVersion string) bool {
 // expectedVersion is the version ReadLocalFile returned. When the file on disk
 // no longer matches it, nothing is written and the result reports a conflict:
 // silently overwriting is what discarded an external edit made while a tab sat
-// open. An empty expectedVersion writes unconditionally, which is what the
-// overwrite branch of the conflict dialog sends.
+// open. An empty expectedVersion writes unconditionally. A confirmed overwrite
+// sends the version shown in the comparison.
 func (a *App) WriteLocalFile(filePath string, content string, expectedVersion string) (types.DocumentSaveResult, error) {
 	absPath, err := filepath.Abs(filePath)
 	if err != nil {
@@ -172,6 +168,9 @@ func (a *App) WriteLocalFile(filePath string, content string, expectedVersion st
 	if err := validateTextDocument([]byte(content)); err != nil {
 		return types.DocumentSaveResult{}, err
 	}
+	// Serialize the version check with the atomic replace across local tabs.
+	a.markdown.saveMu.Lock()
+	defer a.markdown.saveMu.Unlock()
 	root, err := a.allowedFiles.openRoot(absPath)
 	if err != nil {
 		return types.DocumentSaveResult{}, err
@@ -182,22 +181,38 @@ func (a *App) WriteLocalFile(filePath string, content string, expectedVersion st
 	// Recheck the existing bytes as another program may have replaced the file
 	// since preview. Never overwrite a binary/unsupported encoding with text.
 	mode := os.FileMode(0644)
-	var currentVersion string
+	var currentVersion, encoding string
 	original, info, readErr := readRegularDocument(root, name, maxTextFileSize)
 	if readErr != nil && !os.IsNotExist(readErr) {
 		return types.DocumentSaveResult{}, readErr
 	}
 	if readErr == nil {
-		if err := validateTextDocument(original); err != nil {
+		current, err := localDocumentContent(absPath, original)
+		if err != nil {
 			return types.DocumentSaveResult{}, err
 		}
 		mode = info.Mode().Perm()
-		currentVersion = documentVersion(original)
+		currentVersion, encoding = current.Version, current.Encoding
 	}
 	if documentSaveConflict(expectedVersion, currentVersion) {
 		return types.DocumentSaveResult{Conflict: true, Version: currentVersion}, nil
 	}
 
+	data, err := encodeMarkdown(content, encoding)
+	if err != nil {
+		return types.DocumentSaveResult{}, err
+	}
+	if info == nil {
+		// Create exclusively: an intervening writer must win the race.
+		if err := writeNewMarkdownFile(root, name, data); err != nil {
+			if os.IsExist(err) {
+				disk, readErr := a.ReadLocalFile(absPath)
+				return types.DocumentSaveResult{Conflict: true, Version: disk.Version}, readErr
+			}
+			return types.DocumentSaveResult{}, err
+		}
+		return types.DocumentSaveResult{Saved: true, Version: documentVersion(data)}, nil
+	}
 	// This is the local editor's save path: write a sibling temp file and
 	// rename it over the original, mirroring the SFTP editor save. An in-place
 	// truncating write would destroy the document if the app or machine died
@@ -217,7 +232,7 @@ func (a *App) WriteLocalFile(filePath string, content string, expectedVersion st
 	if err := tmp.Chmod(mode); err != nil {
 		return types.DocumentSaveResult{}, fmt.Errorf("failed to set temporary file mode: %w", err)
 	}
-	if _, err := tmp.WriteString(content); err != nil {
+	if _, err := tmp.Write(data); err != nil {
 		return types.DocumentSaveResult{}, fmt.Errorf("failed to write file: %w", err)
 	}
 	if err := tmp.Sync(); err != nil {
@@ -226,17 +241,24 @@ func (a *App) WriteLocalFile(filePath string, content string, expectedVersion st
 	if err := tmp.Close(); err != nil {
 		return types.DocumentSaveResult{}, fmt.Errorf("failed to close temporary file: %w", err)
 	}
-	if info != nil {
-		current, err := root.Lstat(name)
-		if err != nil || !current.Mode().IsRegular() || !os.SameFile(info, current) || current.Size() != info.Size() || !current.ModTime().Equal(info.ModTime()) {
-			return types.DocumentSaveResult{}, fmt.Errorf("document changed while saving; reload before retrying")
-		}
+	current, err := root.Lstat(name)
+	if err != nil || !current.Mode().IsRegular() || !os.SameFile(info, current) || current.Size() != info.Size() || !current.ModTime().Equal(info.ModTime()) {
+		return types.DocumentSaveResult{}, fmt.Errorf("document changed while saving; reload before retrying")
 	}
 	if err := replaceDocumentFile(root, tmpName, name); err != nil {
 		return types.DocumentSaveResult{}, fmt.Errorf("failed to write file: %w", err)
 	}
 	removeTemp = false
-	return types.DocumentSaveResult{Saved: true, Version: documentVersion([]byte(content))}, nil
+	result := types.DocumentSaveResult{Saved: true, Version: documentVersion(data)}
+	if a.store != nil && isMarkdownPath(absPath) && currentVersion != result.Version {
+		if err := a.rememberMarkdownVersion(absPath, currentVersion, original); err != nil {
+			result.HistoryFailed = true
+			if a.log != nil {
+				a.log.ErrorFields("Markdown history write failed", LogFields{"error": err.Error()})
+			}
+		}
+	}
+	return result, nil
 }
 
 // replaceLocalFile promotes a fully written sibling temp file over target.
@@ -270,7 +292,7 @@ func replaceLocalFile(tmpPath, target string) error {
 // OpenRecentTextFile re-authorizes a previously seen document path after a native
 // confirmation. Recent paths are stored renderer-side, so this keeps the same
 // user-consent boundary as a fresh file-open.
-func (a *App) OpenRecentTextFile(filePath string) (string, error) {
+func (a *App) OpenRecentTextFile(caller context.Context, filePath string) (string, error) {
 	absPath, err := filepath.Abs(filePath)
 	if err != nil {
 		return "", fmt.Errorf("invalid file path: %w", err)
@@ -286,7 +308,7 @@ func (a *App) OpenRecentTextFile(filePath string) (string, error) {
 	if info.IsDir() {
 		return "", fmt.Errorf("path is a directory, not a file")
 	}
-	if ctx := a.ctx.Get(); ctx != nil {
+	if ctx := runtime.CallerContext(caller, a.ctx.Get()); ctx != nil {
 		a.nativeDialogMu.Lock()
 		defer a.nativeDialogMu.Unlock()
 		res, err := runtime.MessageDialog(ctx, runtime.MessageDialogOptions{
@@ -323,7 +345,7 @@ func (a *App) RestoreTextFiles(paths []string) []string {
 		}
 		absPath = filepath.Clean(absPath)
 		key := allowedFileKey(absPath)
-		if seen[key] || !isSupportedDocumentPath(absPath) {
+		if seen[key] || !isSupportedDocumentPath(absPath) || a.readerHasFile(key) {
 			continue
 		}
 		info, err := os.Stat(absPath)
@@ -341,11 +363,11 @@ func (a *App) RestoreTextFiles(paths []string) []string {
 
 // OpenRecentMarkdownFile is kept for older frontend builds and preserves the
 // original Markdown-only contract.
-func (a *App) OpenRecentMarkdownFile(filePath string) (string, error) {
+func (a *App) OpenRecentMarkdownFile(ctx context.Context, filePath string) (string, error) {
 	if !isMarkdownPath(filePath) {
 		return "", fmt.Errorf("file is not a Markdown file")
 	}
-	return a.OpenRecentTextFile(filePath)
+	return a.OpenRecentTextFile(ctx, filePath)
 }
 
 // ResolveLocalMarkdownLink resolves and authorizes a relative .md link from an
@@ -389,8 +411,10 @@ func (a *App) ReadLocalMarkdownResourceDataURL(markdownPath string, href string)
 }
 
 // SelectTextFile opens a file dialog to select a supported text document or PDF.
-func (a *App) SelectTextFile() (string, error) {
-	path, err := runtime.OpenFileDialog(a.ctx.Get(), runtime.OpenDialogOptions{
+func (a *App) SelectTextFile(ctx context.Context) (string, error) {
+	a.nativeDialogMu.Lock()
+	defer a.nativeDialogMu.Unlock()
+	path, err := runtime.OpenFileDialog(runtime.CallerContext(ctx, a.ctx.Get()), runtime.OpenDialogOptions{
 		Title: "Select document",
 		Filters: []runtime.FileFilter{
 			{DisplayName: "Documents", Pattern: supportedDocumentFileDialogPattern()},
@@ -413,6 +437,8 @@ func (a *App) SelectTextFile() (string, error) {
 // SelectMarkdownFile is kept for older frontend builds and preserves the
 // original Markdown-only contract.
 func (a *App) SelectMarkdownFile() (string, error) {
+	a.nativeDialogMu.Lock()
+	defer a.nativeDialogMu.Unlock()
 	path, err := runtime.OpenFileDialog(a.ctx.Get(), runtime.OpenDialogOptions{
 		Title: "Select Markdown file",
 		Filters: []runtime.FileFilter{

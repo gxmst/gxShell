@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -72,13 +73,33 @@ func (a *App) startCliServer() {
 		WriteTimeout:      cliMaxTimeout + time.Minute,
 		IdleTimeout:       60 * time.Second,
 	}
-	a.cliServer.Store(server)
-
-	a.log.Info("CLI / MCP server listening on " + cliAddress)
-	if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+	if err := a.serveCliServer(server); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		a.log.ErrorFields("CLI server failed", logger.LogFields{"error": err.Error()})
 		a.emitCliServerError(err.Error())
 	}
+}
+
+func (a *App) serveCliServer(server *http.Server) error {
+	listener, err := net.Listen("tcp", server.Addr)
+	if err != nil {
+		return err
+	}
+	// Publish only a successfully bound listener, including for the settings UI.
+	a.cliServer.Store(server)
+	defer a.cliServer.CompareAndSwap(server, nil)
+	// Shutdown sets forceClose before loading cliServer. If it raced this
+	// publication, either Shutdown sees the server or we close the listener.
+	if a.forceClose.Load() {
+		listener.Close()
+		return http.ErrServerClosed
+	}
+	if a.log != nil {
+		a.log.Info("CLI / MCP server listening on " + listener.Addr().String())
+	}
+	if ctx := a.ctx.Get(); ctx != nil {
+		runtime.EventsEmit(ctx, "cli:server-ready")
+	}
+	return server.Serve(listener)
 }
 
 func (a *App) newCliHandler(token string) http.Handler {
@@ -1036,7 +1057,7 @@ func (a *App) cliProfilesTrustStateNow(profileIDs []string, now time.Time) (bool
 		return false, false
 	}
 	a.profilesMu.Lock()
-	profiles, err := a.store.ListProfiles()
+	profiles, err := a.ListProfiles()
 	a.profilesMu.Unlock()
 	if err != nil {
 		if a.log != nil {

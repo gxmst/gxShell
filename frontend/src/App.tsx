@@ -1,4 +1,3 @@
-import clsx from "clsx";
 import "./workbench-styles.css";
 import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { RunbookLaunch } from "./types";
@@ -45,7 +44,6 @@ import { KeyboardInteractiveDialog, type KiRequest } from "./components/modals/K
 import { GlobalSearchModal, TerminalSearchModal } from "./components/modals/SearchModals";
 import { UpdateDialog } from "./components/modals/UpdateDialog";
 import { ConfirmDialog } from "./components/modals/ConfirmDialog";
-import { ProgressBar } from "./components/ProgressBar/ProgressBar";
 import { ToastStack } from "./components/ToastStack";
 import { TransfersProvider } from "./hooks/TransfersProvider";
 import { BrowserOpenURL, EventsOn } from "../wailsjs/runtime/runtime";
@@ -74,7 +72,7 @@ import { BatchCommandDialog, type BatchCommandRequest } from "./components/modal
 import { sameBatchTarget, sameBatchTargets, sendBatchCommandDetailed, type BatchCommandOptions, type ExecutionSummary } from "./utils/batchCommand";
 import { commandTarget, sendCheckedCommand } from "./utils/terminalCommand";
 import { ShortcutHelpDialog } from "./components/modals/ShortcutHelpDialog";
-import { useAnimatedPresence } from "./hooks/useAnimatedPresence";
+import { ContextMenu } from "./components/ContextMenu";
 import { hasActiveOverlay, subscribeOverlays } from "./utils/overlayManager";
 
 const RunbookDialog = lazy(() => import("./components/Runbooks/RunbookDialog"));
@@ -87,11 +85,12 @@ function App() {
     notify,
     recordActivity,
     dismissToast,
+    setToastsPaused,
     markActivityRead,
     markAllActivitiesRead,
     removeActivity,
     clearActivities,
-  } = useToasts();
+  } = useToasts({ attentionDurationMs: 7500 });
   const profileState = useProfiles(notify);
   const { settings: profileSettings, reload: profileReload, saveSettings: profileSaveSettings } = profileState;
   // Confirm dialogs and notifications all follow the settings language. `lang`
@@ -150,18 +149,8 @@ function App() {
   // must search that terminal, not whichever tab is active in the main area.
   const [terminalSearchTab, setTerminalSearchTab] = useState("");
   const [terminalSearchResult, setTerminalSearchResult] = useState<{ id: string; index: number; count: number } | null>(null);
-  const [sidebarCollapsed, setSidebarCollapsed] = usePersistedState("gx:sidebarCollapsed", false);
   const [zenMode, setZenMode] = useState(false);
-  // Explicit navigation should reveal the requested panel. Automatic tab
-  // changes still use requestDrawer and respect the user's collapsed layout.
-  const showDrawer = useCallback((next: Drawer) => {
-    setZenMode(false);
-    setSidebarCollapsed(false);
-    requestDrawer(next);
-  }, [requestDrawer, setSidebarCollapsed]);
-  const openSettingsWindow = useCallback(() => {
-    void OpenSettingsWindow(tr("settings")).catch(() => showDrawer("settings"));
-  }, [showDrawer, tr]);
+  const toggleZenMode = useCallback(() => setZenMode(value => !value), []);
   const [replay, setReplay] = useState<string | null>(null);
   const [logViewer, setLogViewer] = useState<{ name: string; content: string } | null>(null);
   const logRequest = useRef(0);
@@ -176,8 +165,6 @@ function App() {
   const [zoomedPane, setZoomedPane] = useState("");
   const layoutTabsRef = useRef<Tab[]>([]);
   const [ctxMenu, setCtxMenu] = useState<AppContextMenu | null>(null);
-  const ctxMenuPresence = useAnimatedPresence(ctxMenu);
-  const visibleCtxMenu = ctxMenuPresence.rendered;
   const [pasteRequest, setPasteRequest] = useState<TerminalPasteRequest | null>(null);
   const [batchCommandRequest, setBatchCommandRequest] = useState<BatchCommandRequest | null>(null);
   const [runbook, setRunbook] = useState<RunbookLaunch | null>(null);
@@ -226,7 +213,7 @@ function App() {
   const [cliApprovals, setCliApprovals] = useState<CliApprovalEvent[]>([]);
   const automationRunningRef = useRef<Record<string, Map<string, AutomationIndicator["source"]>>>({});
   const automationClearTimers = useRef<Record<string, number>>({});
-  const dirtyDocumentsRef = useRef<Record<string, { save: () => Promise<boolean> }>>({});
+  const dirtyDocumentsRef = useRef<Record<string, { save: () => Promise<boolean>; discard?: () => Promise<void> }>>({});
   const [dirtyTabIds, setDirtyTabIds] = useState<string[]>([]);
   const [documentOutline, setDocumentOutline] = useState<{ tabId: string; outline: DocumentOutline } | null>(null);
   const handleDocumentOutlineChange = useCallback((tabId: string, outline: DocumentOutline | null) => {
@@ -249,8 +236,8 @@ function App() {
     return true;
   }, [profileSettings?.confirmOnDisconnect]);
 
-  const handleMarkdownDirtyChange = useCallback((id: string, dirty: boolean, save: () => Promise<boolean>) => {
-    if (dirty) dirtyDocumentsRef.current[id] = { save };
+  const handleMarkdownDirtyChange = useCallback((id: string, dirty: boolean, save: () => Promise<boolean>, discard?: () => Promise<void>) => {
+    if (dirty) dirtyDocumentsRef.current[id] = { save, discard };
     else delete dirtyDocumentsRef.current[id];
     setDirtyTabIds((prev) => {
       const has = prev.includes(id);
@@ -262,12 +249,6 @@ function App() {
   const handleMarkdownDraftChange = useCallback((id: string, text: string | null, eol: string) => {
     if (text === null) delete markdownDraftsRef.current[id];
     else markdownDraftsRef.current[id] = { text, eol };
-  }, []);
-
-  useEffect(() => {
-    const hide = () => setCtxMenu(null);
-    window.addEventListener("click", hide);
-    return () => window.removeEventListener("click", hide);
   }, []);
 
   const terminalBridge = useRef<{ disposeTerminal: (id: string) => void; activateTab: (id: string, markerId?: number) => void }>({
@@ -458,7 +439,9 @@ function App() {
 
   const activeRecording = !!sessionActiveTab && recordingIds.includes(sessionActiveTab);
 
-  const sftp = useSftp(sessionActive, drawer, notify);
+  const sftp = useSftp(sessionActive, drawer, text => {
+    recordActivity({ text, tone: "error", category: "transfer", scope: sessionActive?.id, dedupeKey: text });
+  });
   const { refreshSftp: sftpRefreshSftp } = sftp;
 
   // Clickable terminal links. Kept in a ref so useTerminal's per-terminal link
@@ -501,7 +484,7 @@ function App() {
     getSessionProdInfo, onShellCommand,
   });
   const { adjustFontSize: terminalAdjustFontSize, resetFontSize: terminalResetFontSize, getCurrentDirectory: terminalGetCurrentDirectory } = activeTerminal;
-  const { writeOutput, disposeTerminal, findNext, findPrev, focusTerminal, refitTerminal } = activeTerminal;
+  const { writeOutput, commandToken, disposeTerminal, findNext, findPrev, focusTerminal, refitTerminal } = activeTerminal;
   // Transfer input in the same commit as the active pane. Even a short timer
   // can send the next key to the previously focused, still-mounted xterm.
   const tabFocusRequest = useRef<{ id: string; keepFocus?: boolean }>();
@@ -579,8 +562,25 @@ function App() {
   }, [activePane, actionTab, zoomed]);
   const {
     effectiveSidebarWidth, sidebarResizing, beginSidebarResize, resetSidebarResize,
-    adjustSidebarWidth, sidebarPanelMin, sidebarPanelMax,
+    adjustSidebarWidth, sidebarPanelMin, sidebarPanelMax, needsDocumentDrawer,
   } = useSidebarResize({ settings: profileSettings, tabsRef, refitTerminal });
+  // A temporary drawer must not overwrite the regular workbench preference.
+  const [preferredCollapsed, setPreferredCollapsed] = usePersistedState("gx:sidebarCollapsed", false);
+  const [drawerCollapsed, setDrawerCollapsed] = useState(true);
+  const documentDrawer = needsDocumentDrawer && sessionActive?.type === "markdown";
+  const sidebarCollapsed = documentDrawer ? drawerCollapsed : preferredCollapsed;
+  const setSidebarCollapsed = documentDrawer ? setDrawerCollapsed : setPreferredCollapsed;
+  useEffect(() => { setDrawerCollapsed(true); }, [documentDrawer, sessionActiveTab]);
+  // Explicit navigation should reveal the requested panel. Automatic tab
+  // changes still use requestDrawer and respect the user's collapsed layout.
+  const showDrawer = useCallback((next: Drawer) => {
+    setZenMode(false);
+    setSidebarCollapsed(false);
+    requestDrawer(next);
+  }, [requestDrawer, setSidebarCollapsed]);
+  const openSettingsWindow = useCallback(() => {
+    void OpenSettingsWindow(tr("settings")).catch(() => showDrawer("settings"));
+  }, [showDrawer, tr]);
 
   const {
     markdownSiblings,
@@ -591,6 +591,7 @@ function App() {
     openMarkdownFile,
     rememberRemote,
     openMarkdownTarget,
+    createMarkdown,
     handleOpenMarkdown,
     handleOpenRecentMarkdown,
     handleRemoveRecentMarkdown,
@@ -813,7 +814,7 @@ function App() {
       if (duplicate) return;
       if (summary) publishResult(summary);
       if (!current) return;
-      writeOutput(payload.sessionId, formatAutomationTerminalEvent(payload));
+      writeOutput(payload.sessionId, formatAutomationTerminalEvent(payload, commandToken(payload.sessionId)));
       setActivityHistory((previous) => [{
         ...payload,
         command: payload.command?.slice(0, 400),
@@ -864,7 +865,7 @@ function App() {
       }
     });
     return () => offAutomation();
-  }, [activateTab, automationResults, recordActivity, sessionIsCurrentRuntimeEvent, showExecutionSummary, writeOutput]);
+  }, [activateTab, automationResults, recordActivity, sessionIsCurrentRuntimeEvent, showExecutionSummary, writeOutput, commandToken]);
 
   useEffect(() => {
     const offApproval = EventsOn("cli:approval", (payload: CliApprovalEvent) => {
@@ -1134,9 +1135,9 @@ function App() {
         scope: "workspace",
         defaultShortcuts: ["F2"],
         shortcuts: [{ key: "F2" }],
-        // Terminal function keys belong to the remote TUI while xterm owns
-        // focus. F2 remains available from the tab strip and command palette.
-        availability: (context) => !!context.activeTab && !context.isTerminalInput,
+        // xterm forwards F2 to the host. The SFTP grid uses it to rename the selected file.
+        availability: (context) => !!context.activeTab && !context.isTerminalInput
+          && !context.target?.closest(".sftp-panel, .sftp-dual-panel"),
         run: renameActiveTab,
       },
       {
@@ -1149,7 +1150,7 @@ function App() {
         defaultShortcuts: ["Ctrl+Shift+F11"],
         shortcuts: [{ key: "F11", mod: true, shift: true }],
         allowInEditable: true,
-        run: () => setZenMode((value) => !value),
+        run: toggleZenMode,
       },
       {
         id: "workspace.toggle-activity-center",
@@ -1184,7 +1185,7 @@ function App() {
       },
     ]);
     return registry;
-  }, [activityCenterOpen, activateTab, activateTabByIndex, activateTabByOffset, activePane, adjustTerminalFontSize, mostRecentTab, sessionActiveTab, sessionCloseTab, lang, tr, openSettingsWindow, renameActiveTab, reopenClosedTab, resetTerminalFontSize, setActivityCenterOpen, togglePaneZoom, visibleTabs, zenMode, zoomed]);
+  }, [activityCenterOpen, activateTab, activateTabByIndex, activateTabByOffset, activePane, adjustTerminalFontSize, mostRecentTab, sessionActiveTab, sessionCloseTab, lang, tr, openSettingsWindow, renameActiveTab, reopenClosedTab, resetTerminalFontSize, setActivityCenterOpen, togglePaneZoom, toggleZenMode, visibleTabs, zenMode, zoomed]);
 
   useHotkeys({
     activeTab: actionTab?.id || "",
@@ -1798,6 +1799,7 @@ function App() {
       data-theme={themeName}
       data-document-active={sessionActive?.type === 'markdown' ? 'true' : 'false'}
       data-collapsed={sidebarCollapsed ? "true" : "false"}
+      data-document-drawer={documentDrawer && !zenMode || undefined}
       data-zen={zenMode ? "true" : "false"}
       data-maximized={windowMaximized ? "true" : "false"}
       data-resizing={sidebarResizing ? "true" : "false"}
@@ -1879,7 +1881,12 @@ function App() {
           /></>}
         />}
       />
-      <main className="workspace">
+      <main className="workspace" onClick={documentDrawer && !sidebarCollapsed ? event => {
+        const target = event.target;
+        if (target instanceof Element && target.closest('.markdown-viewer, .document-panel-heading, .text-file-row, .document-recent-main, .md-folder-hit')) {
+          setDrawerCollapsed(true);
+        }
+      } : undefined}>
         <Sidebar
           collapsed={sidebarCollapsed}
           setCollapsed={setSidebarCollapsed}
@@ -1900,6 +1907,7 @@ function App() {
           active={sessionActive}
           remotePath={sftp.remotePath}
           remoteFiles={sftp.remoteFiles}
+          remoteError={sftp.remoteError}
           sftpBusy={sftp.sftpBusy}
           markdownSiblings={markdownSiblings}
           markdownSiblingsBusy={markdownSiblingsBusy}
@@ -1910,6 +1918,7 @@ function App() {
           onOpenMarkdownFile={handleOpenMarkdownSibling}
           onOpenRemoteMarkdownFile={(id, path) => void OpenRemoteDocumentWindow(id, path).catch(err => notify(String(err), "error"))}
           onPickTextFile={handleOpenMarkdown}
+          onNewMarkdown={() => void createMarkdown()}
           onOpenRecentMarkdown={handleOpenRecentMarkdown}
           onRemoveRecentMarkdown={handleRemoveRecentMarkdown}
           onNewProfile={handleNewConnection}
@@ -2010,6 +2019,8 @@ function App() {
           onOpenSearch={handleOpenGlobalSearch}
           onImportOpenSSH={importOpenSSHProfiles}
           onOpenMarkdownFile={openMarkdownTarget}
+          onSaveMarkdownCopy={createMarkdown}
+          onToggleDocumentFocus={toggleZenMode}
           onNotify={notify}
           language={profileSettings?.language || "en"}
           replay={replay}
@@ -2179,7 +2190,10 @@ function App() {
         body={tr(quitWithEditors ? "quitWithEditors" : "quitConfirmBody")}
         confirmText={tr("quitAction")}
         onClose={() => { quitConfirmOpenRef.current = false; setQuitConfirmOpen(false); }}
-        onConfirm={() => CloseWindow()}
+        onConfirm={async () => {
+          await Promise.all(Object.values(dirtyDocumentsRef.current).map(handle => handle.discard?.()));
+          await CloseWindow();
+        }}
       />}
       {commandVars && <CommandVarsDialog {...commandVars} locale={profileSettings?.language || "en"} onClose={() => setCommandVars(null)} onSubmit={(resolved) => { setCommandVars(null); commandVars.send(resolved); }} />}
       {prodCommandConfirm && <ConfirmDialog
@@ -2250,7 +2264,14 @@ function App() {
         title={unsavedPrompt.tab.title}
         locale={profileSettings?.language || "en"}
         onCancel={() => { unsavedPrompt.resolve(false); setUnsavedPrompt(null); }}
-        onDiscard={() => { delete dirtyDocumentsRef.current[unsavedPrompt.tab.id]; setDirtyTabIds((prev) => prev.filter((id) => id !== unsavedPrompt.tab.id)); unsavedPrompt.resolve(true); setUnsavedPrompt(null); }}
+        onDiscard={async () => {
+          const id = unsavedPrompt.tab.id;
+          await dirtyDocumentsRef.current[id]?.discard?.();
+          delete dirtyDocumentsRef.current[id];
+          setDirtyTabIds((prev) => prev.filter(item => item !== id));
+          unsavedPrompt.resolve(true);
+          setUnsavedPrompt(null);
+        }}
         onSave={async () => {
           const handle = dirtyDocumentsRef.current[unsavedPrompt.tab.id];
           const ok = !!handle && await handle.save();
@@ -2277,22 +2298,8 @@ function App() {
         onSkip={updateCheck.skipVersion}
         onClose={updateCheck.dismissPrompt}
       />}
-      <ProgressBar />
-      <ToastStack toasts={toasts} onDismiss={dismissToast} locale={profileSettings?.language || "en"} />
-      {ctxMenuPresence.present && visibleCtxMenu && (
-        <div
-          className="ctx-menu"
-          {...ctxMenuPresence.exitProps}
-          style={{ left: visibleCtxMenu.x, top: visibleCtxMenu.y }}
-          onClick={(e) => e.stopPropagation()}
-        >
-          {visibleCtxMenu.items.map((item, i) => (
-            <button key={i} className={clsx(item.danger && "danger")} onClick={() => { item.action(); setCtxMenu(null); }}>
-              {item.label}
-            </button>
-          ))}
-        </div>
-      )}
+      <ToastStack toasts={toasts} onDismiss={dismissToast} onPauseChange={setToastsPaused} locale={lang} />
+      <ContextMenu menu={ctxMenu} setMenu={setCtxMenu} />
     </div>
     </TransfersProvider>
   );

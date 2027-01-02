@@ -1,36 +1,27 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import type { AppContextMenu } from "../../hooks/useTerminal";
 import clsx from "clsx";
 import {
   Archive,
-  ArrowDown,
   ArrowLeft,
   ArrowRight,
-  ArrowUp,
-  CheckSquare,
-  CornerLeftUp,
   FileCheck2,
   FolderPlus,
   GitCompareArrows,
-  Home,
   LoaderCircle,
   PackageOpen,
-  RefreshCw,
-  Search,
   Trash2,
-  X,
 } from "lucide-react";
 import { types } from "../../../wailsjs/go/models";
 import {
   CompareSftpTextFiles,
   CreateRemoteDir,
   DeleteRemoteFile,
-  ListLocalDir,
-  ListRemoteDir,
-  LocalHomeDir,
   type SftpTextDigests,
 } from "../../../wailsjs/go/app/App";
 import type { Tab, Toast } from "../../types";
 import { formatFileSize } from "../../utils/format";
+import { handleFilePaneKey } from "../../utils/sftpEntries";
 import { computeSftpDiff } from "../../utils/sftpDiff";
 import { t } from "../../i18n";
 import { CompressRemoteDialog } from "../modals/CompressRemoteDialog";
@@ -39,34 +30,10 @@ import { ConfirmDialog } from "../modals/ConfirmDialog";
 import { TextInputDialog } from "../modals/TextInputDialog";
 import { DialogHeader, ModalShell } from "../modals/ModalShell";
 import { TransferBatchPanel } from "./TransferBatchPanel";
-import { isImeComposing } from "../../utils/ime";
-import { useDirectoryPane } from "./useDirectoryPane";
+import { useLocalDirectory, type useRemoteDirectory } from "./useDirectoryPane";
 import { DirectoryList } from "./DirectoryList";
 import { joinRemotePath, useTransferQueue } from "./useTransferQueue";
 import "../../styles/sftp-dual.css";
-
-function parentLocalPath(dir: string): string {
-  const trimmed = dir.trim();
-  if (!trimmed) return "";
-  // Windows drive root, e.g. C:\ or C:/
-  if (/^[A-Za-z]:[\\/]?$/.test(trimmed)) return trimmed.slice(0, 2) + "\\";
-  if (trimmed === "/") return "/";
-  const sep = trimmed.includes("\\") ? "\\" : "/";
-  const withoutTrailing = trimmed.replace(/[\\/]+$/, "");
-  const lastSep = Math.max(withoutTrailing.lastIndexOf("\\"), withoutTrailing.lastIndexOf("/"));
-  if (lastSep < 0) return trimmed;
-  const parent = withoutTrailing.slice(0, lastSep);
-  if (/^[A-Za-z]:$/.test(parent)) return parent + "\\";
-  return parent || sep;
-}
-
-function parentRemotePath(dir: string): string {
-  const normalized = dir.trim().replace(/\/+$/, "");
-  if (!normalized || normalized === "/") return "/";
-  const idx = normalized.lastIndexOf("/");
-  if (idx <= 0) return "/";
-  return normalized.slice(0, idx);
-}
 
 function conflictBody(
   direction: "upload" | "download",
@@ -89,20 +56,24 @@ const VERIFY_BATCH_SIZE = 3;
 
 export function SftpDualPanel({
   active,
+  remote,
+  onOpenDocument,
+  setMenu,
   locale,
   standalone = false,
   onNotify,
 }: {
   active?: Tab;
+  remote: ReturnType<typeof useRemoteDirectory>;
+  onOpenDocument?: (path: string) => void;
+  setMenu?: (menu: AppContextMenu | null) => void;
   locale?: string;
   standalone?: boolean;
   onNotify: (text: string, tone?: Toast["tone"]) => void;
 }) {
   const lang = locale || "en";
   const activeSessionId = active?.id || "";
-  const listRemote = useCallback((dir: string) => ListRemoteDir(activeSessionId, dir), [activeSessionId]);
-  const local = useDirectoryPane("local", LocalHomeDir, ListLocalDir, onNotify);
-  const remote = useDirectoryPane(activeSessionId, "/", listRemote, onNotify);
+  const local = useLocalDirectory(onNotify);
   const [contentChecks, setContentChecks] = useState<ReadonlyMap<string, SftpTextDigests>>(new Map());
   const [checkingContents, setCheckingContents] = useState(false);
   const { run, conflict, resolveConflict, canTransfer: queueReady, batch, togglePause, stopPending,
@@ -182,14 +153,11 @@ export function SftpDualPanel({
 
   const handleCreateRemoteDir = async (name: string) => {
     if (!active || !remote.ready) return;
+    await CreateRemoteDir(active.id, joinRemotePath(remote.path, name));
+    if (!remote.isCurrent()) return;
     setNewDirOpen(false);
-    try {
-      await CreateRemoteDir(active.id, joinRemotePath(remote.path, name));
-      onNotify(t(lang, "sftpFolderCreated"), "success");
-      remote.refresh();
-    } catch (err) {
-      onNotify(String(err), "error");
-    }
+    onNotify(t(lang, "sftpFolderCreated"), "success");
+    remote.refresh();
   };
 
   const handleDeleteRemote = async (targets: types.RemoteFile[]) => {
@@ -270,110 +238,15 @@ export function SftpDualPanel({
       {/* Local pane */}
       <div
         className={clsx("sftp-dual-panel", dropTarget === "local" && "sftp-dual-panel-drop")}
+        onKeyDown={handleFilePaneKey}
         onDragOver={(e) => handleDragOverPane("local", e)}
         onDragLeave={(e) => {
           if (!e.currentTarget.contains(e.relatedTarget as Node | null) && dropTarget === "local") setDropTarget(null);
         }}
         onDrop={(e) => handleDropOnPane("local", e)}
       >
-        <div className="sftp-dual-header">
-          <div className="sftp-dual-head-top">
-            <span className="text-[10px] font-semibold text-accent">{t(lang, "local")}</span>
-            <div className="sftp-dual-head-actions">
-              {selectedLocalFiles.length > 0 && (
-                <span className="sftp-dual-pane-badge">{t(lang, "sftpSelectedCount", { count: String(selectedLocalFiles.length) })}</span>
-              )}
-              {localChanges.length > 0 && (
-                <button
-                  type="button"
-                  className="sftp-diff-select-btn"
-                  onClick={() => local.selectPaths(localChanges)}
-                  title={t(lang, "sftpSelectChanged")}
-                >
-                  {t(lang, "sftpSelectChanged")}
-                </button>
-              )}
-              <button
-                type="button"
-                className="sftp-dual-icon-btn"
-                onClick={() => local.toggleSelectAll()}
-                title={t(lang, "selectAll")}
-                aria-label={t(lang, "selectAll")}
-              >
-                <CheckSquare size={11} />
-              </button>
-            </div>
-          </div>
-          <div className="sftp-dual-path-row">
-            <button
-              type="button"
-              className="sftp-dual-icon-btn"
-              onClick={() => void local.load(parentLocalPath(local.path))}
-              title={t(lang, "sftpParentDir")}
-              aria-label={t(lang, "sftpParentDir")}
-            >
-              <CornerLeftUp size={11} />
-            </button>
-            <button
-              type="button"
-              className="sftp-dual-icon-btn"
-              onClick={() => { if (local.homePath) void local.load(local.homePath); }}
-              title={t(lang, "sftpHomeDir")}
-              aria-label={t(lang, "sftpHomeDir")}
-            >
-              <Home size={11} />
-            </button>
-            <input
-              className="sftp-dual-input"
-              value={local.draft}
-              onChange={(e) => local.edit(e.target.value)}
-              onKeyDown={(e) => {
-                // Enter commits an IME candidate while composing, so a Chinese
-                // directory name would be navigated to half-typed.
-                if (isImeComposing(e)) return;
-                if (e.key === "Enter") void local.load(local.draft);
-              }}
-            />
-            <button type="button" className="sftp-dual-icon-btn" onClick={() => void local.load(local.draft)} title={t(lang, "refresh")} aria-label={t(lang, "refresh")}>
-              <RefreshCw size={11} />
-            </button>
-          </div>
-          <div className="sftp-dual-filter-row">
-            <div className="sftp-dual-filter-wrap">
-              <Search size={11} aria-hidden="true" />
-              <input
-                className="sftp-dual-filter-input"
-                value={local.filter}
-                onChange={(e) => local.setFilter(e.target.value)}
-                placeholder={t(lang, "sftpFilterFiles")}
-                aria-label={`${t(lang, "local")} ${t(lang, "sftpFilterFiles")}`}
-                spellCheck={false}
-              />
-              {local.filter && (
-                <button type="button" className="sftp-dual-icon-btn" onClick={() => local.setFilter("")} aria-label={t(lang, "close")}>
-                  <X size={10} />
-                </button>
-              )}
-            </div>
-            <button
-              type="button"
-              className={clsx("sftp-dual-sort-btn", local.sort.key === "name" && "sftp-dual-sort-active")}
-              onClick={() => local.toggleSort("name")}
-            >
-              {t(lang, "sftpSortName")}{local.sort.key === "name" ? (local.sort.asc ? " ↑" : " ↓") : ""}
-            </button>
-            <button
-              type="button"
-              className={clsx("sftp-dual-sort-btn", local.sort.key === "size" && "sftp-dual-sort-active")}
-              onClick={() => local.toggleSort("size")}
-            >
-              {t(lang, "sftpSortSize")}{local.sort.key === "size" ? (local.sort.asc ? " ↑" : " ↓") : ""}
-            </button>
-          </div>
-        </div>
-
-        <DirectoryList side="local" pane={local} standalone={standalone} lang={lang}
-          dropping={dropTarget === "local"} diffMap={diffResult?.local ?? null} onDrag={startDrag} />
+        <DirectoryList side="local" pane={local} standalone={standalone} lang={lang} changes={localChanges}
+          setMenu={setMenu} dropping={dropTarget === "local"} diffMap={diffResult?.local} onDrag={startDrag} />
       </div>
 
       {/* Center transfer controls */}
@@ -402,7 +275,7 @@ export function SftpDualPanel({
           title={t(lang, "upload")}
           aria-label={t(lang, "upload")}
         >
-          {standalone ? <ArrowRight size={14} /> : <ArrowUp size={12} />}
+          <ArrowRight size={15} />
           {selectedLocalFiles.length > 1 && <span className="sftp-dual-transfer-badge">{selectedLocalFiles.length}</span>}
         </button>
         <button
@@ -413,7 +286,7 @@ export function SftpDualPanel({
           title={t(lang, "download")}
           aria-label={t(lang, "download")}
         >
-          {standalone ? <ArrowLeft size={14} /> : <ArrowDown size={12} />}
+          <ArrowLeft size={15} />
           {selectedRemoteFiles.length > 1 && <span className="sftp-dual-transfer-badge">{selectedRemoteFiles.length}</span>}
         </button>
       </div>
@@ -421,150 +294,57 @@ export function SftpDualPanel({
       {/* Remote pane */}
       <div
         className={clsx("sftp-dual-panel", dropTarget === "remote" && "sftp-dual-panel-drop")}
+        onKeyDown={handleFilePaneKey}
         onDragOver={(e) => handleDragOverPane("remote", e)}
         onDragLeave={(e) => {
           if (!e.currentTarget.contains(e.relatedTarget as Node | null) && dropTarget === "remote") setDropTarget(null);
         }}
         onDrop={(e) => handleDropOnPane("remote", e)}
       >
-        <div className="sftp-dual-header">
-          <div className="sftp-dual-head-top">
-            <span className="text-[10px] font-semibold text-accent">{t(lang, "remote")}</span>
-            <div className="sftp-dual-head-actions">
-              {remote.selectedEntries.length > 0 && (
-                <span className="sftp-dual-pane-badge">{t(lang, "sftpSelectedCount", { count: String(remote.selectedEntries.length) })}</span>
-              )}
-              {remoteChanges.length > 0 && (
-                <button
-                  type="button"
-                  className="sftp-diff-select-btn"
-                  onClick={() => remote.selectPaths(remoteChanges)}
-                  title={t(lang, "sftpSelectChanged")}
-                >
-                  {t(lang, "sftpSelectChanged")}
-                </button>
-              )}
-              <button
-                type="button"
-                className="sftp-dual-icon-btn"
-                onClick={() => remote.toggleSelectAll()}
-                title={t(lang, "selectAll")}
-                aria-label={t(lang, "selectAll")}
-              >
-                <CheckSquare size={11} />
-              </button>
-              <button
-                type="button"
-                className="sftp-dual-icon-btn"
-                disabled={!remote.ready || remote.selectedEntries.length === 0}
-                onClick={() => setCompressOpen(true)}
-                title={t(lang, "sftpCompressAction")}
-                aria-label={t(lang, "sftpCompressAction")}
-              >
-                <Archive size={11} />
-              </button>
-              <button
-                type="button"
-                className="sftp-dual-icon-btn"
-                disabled={!remote.ready || !selectedArchive}
-                onClick={() => { if (selectedArchive) setExtractTarget(selectedArchive); }}
-                title={t(lang, "sftpExtractAction")}
-                aria-label={t(lang, "sftpExtractAction")}
-              >
-                <PackageOpen size={11} />
-              </button>
-              <button
-                type="button"
-                className="sftp-dual-icon-btn"
-                disabled={!remote.ready}
-                onClick={() => setNewDirOpen(true)}
-                title={t(lang, "newFolder")}
-                aria-label={t(lang, "newFolder")}
-              >
-                <FolderPlus size={11} />
-              </button>
-              <button
-                type="button"
-                className="sftp-dual-icon-btn text-bad"
-                disabled={!remote.ready || remote.selectedEntries.length === 0}
-                onClick={() => setDeleteTargets(remote.selectedEntries)}
-                title={t(lang, "delete")}
-                aria-label={t(lang, "delete")}
-              >
-                <Trash2 size={11} />
-              </button>
-            </div>
-          </div>
-          <div className="sftp-dual-path-row">
-            <button
-              type="button"
-              className="sftp-dual-icon-btn"
-              onClick={() => void remote.load(parentRemotePath(remote.path))}
-              title={t(lang, "sftpParentDir")}
-              aria-label={`${t(lang, "remote")} ${t(lang, "sftpParentDir")}`}
-            >
-              <CornerLeftUp size={11} />
-            </button>
-            <button
-              type="button"
-              className="sftp-dual-icon-btn"
-              onClick={() => void remote.load("/")}
-              title={t(lang, "sftpHomeDir")}
-              aria-label={`${t(lang, "remote")} ${t(lang, "sftpHomeDir")}`}
-            >
-              <Home size={11} />
-            </button>
-            <input
-              className="sftp-dual-input"
-              value={remote.draft}
-              onChange={(e) => remote.edit(e.target.value)}
-              onKeyDown={(e) => {
-                // See the local path field: Enter may be committing an IME
-                // candidate rather than confirming the path.
-                if (isImeComposing(e)) return;
-                if (e.key === "Enter") void remote.load(remote.draft);
-              }}
-            />
-            <button type="button" className="sftp-dual-icon-btn" onClick={() => void remote.load(remote.draft)} title={t(lang, "refresh")} aria-label={`${t(lang, "remote")} ${t(lang, "refresh")}`}>
-              <RefreshCw size={11} />
-            </button>
-          </div>
-          <div className="sftp-dual-filter-row">
-            <div className="sftp-dual-filter-wrap">
-              <Search size={11} aria-hidden="true" />
-              <input
-                className="sftp-dual-filter-input"
-                value={remote.filter}
-                onChange={(e) => remote.setFilter(e.target.value)}
-                placeholder={t(lang, "sftpFilterFiles")}
-                aria-label={`${t(lang, "remote")} ${t(lang, "sftpFilterFiles")}`}
-                spellCheck={false}
-              />
-              {remote.filter && (
-                <button type="button" className="sftp-dual-icon-btn" onClick={() => remote.setFilter("")} aria-label={t(lang, "close")}>
-                  <X size={10} />
-                </button>
-              )}
-            </div>
-            <button
-              type="button"
-              className={clsx("sftp-dual-sort-btn", remote.sort.key === "name" && "sftp-dual-sort-active")}
-              onClick={() => remote.toggleSort("name")}
-            >
-              {t(lang, "sftpSortName")}{remote.sort.key === "name" ? (remote.sort.asc ? " ↑" : " ↓") : ""}
-            </button>
-            <button
-              type="button"
-              className={clsx("sftp-dual-sort-btn", remote.sort.key === "size" && "sftp-dual-sort-active")}
-              onClick={() => remote.toggleSort("size")}
-            >
-              {t(lang, "sftpSortSize")}{remote.sort.key === "size" ? (remote.sort.asc ? " ↑" : " ↓") : ""}
-            </button>
-          </div>
-        </div>
-
-        <DirectoryList side="remote" pane={remote} standalone={standalone} lang={lang}
-          dropping={dropTarget === "remote"} diffMap={diffResult?.remote ?? null} onDrag={startDrag} />
+        <DirectoryList side="remote" pane={remote} standalone={standalone} lang={lang} changes={remoteChanges}
+          sessionId={activeSessionId} setMenu={setMenu} onOpenDocument={onOpenDocument}
+          dropping={dropTarget === "remote"} diffMap={diffResult?.remote} onDrag={startDrag}>
+          <button
+            type="button"
+            className="sftp-dual-icon-btn"
+            disabled={!remote.ready || remote.selectedEntries.length === 0}
+            onClick={() => setCompressOpen(true)}
+            title={t(lang, "sftpCompressAction")}
+            aria-label={t(lang, "sftpCompressAction")}
+          >
+            <Archive size={11} />
+          </button>
+          <button
+            type="button"
+            className="sftp-dual-icon-btn"
+            disabled={!remote.ready || !selectedArchive}
+            onClick={() => { if (selectedArchive) setExtractTarget(selectedArchive); }}
+            title={t(lang, "sftpExtractAction")}
+            aria-label={t(lang, "sftpExtractAction")}
+          >
+            <PackageOpen size={11} />
+          </button>
+          <button
+            type="button"
+            className="sftp-dual-icon-btn"
+            disabled={!remote.ready}
+            onClick={() => setNewDirOpen(true)}
+            title={t(lang, "newFolder")}
+            aria-label={t(lang, "newFolder")}
+          >
+            <FolderPlus size={11} />
+          </button>
+          <button
+            type="button"
+            className="sftp-dual-icon-btn text-bad"
+            disabled={!remote.ready || remote.selectedEntries.length === 0}
+            onClick={() => setDeleteTargets(remote.selectedEntries)}
+            title={t(lang, "delete")}
+            aria-label={t(lang, "delete")}
+          >
+            <Trash2 size={11} />
+          </button>
+        </DirectoryList>
       </div>
 
       {conflict && (
@@ -585,7 +365,7 @@ export function SftpDualPanel({
           label={t(lang, "folderName")}
           confirmText={t(lang, "sftpCreate")}
           locale={lang}
-          onSubmit={(name) => void handleCreateRemoteDir(name)}
+          onSubmit={handleCreateRemoteDir}
           onClose={() => setNewDirOpen(false)}
         />
       )}

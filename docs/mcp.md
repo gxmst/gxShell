@@ -6,8 +6,8 @@ can use them. The implementation uses the official MCP Go SDK.
 
 ## Enable access
 
-1. In gxShell settings, enable **CLI / MCP server** and restart the GUI.
-2. Enable **Allow CLI / MCP access** on each server you want to expose and give
+1. In gxShell settings, enable **Enable AI access** and restart the GUI.
+2. Enable **Allow external AI access** on each server you want to expose and give
    it an alias. The tools list only opted-in aliases, never SSH credentials,
    host addresses or usernames.
 3. Keep the GUI running. It owns SSH connections, native approvals, expiring
@@ -17,6 +17,30 @@ Both transports share the existing CLI access setting, which is off by default.
 The HTTP endpoint is `http://127.0.0.1:56789/mcp`; no extra port is opened.
 It is reachable only on the computer running gxShell. A cloud-hosted client
 or a client on another machine cannot reach this loopback address.
+
+## Quick setup
+
+Open **Settings → Security & hosts → AI access**. Check the local service status
+and authorized server count. Choose **Copy AI connection prompt** and paste it
+into a client with local command access or gxShell MCP configured. The prompt
+includes the local MCP URL and any detected CLI and guide paths. Absolute paths
+may include your local username. Copying does not read credentials, contact
+remote servers or change client settings.
+
+The prompt asks the AI to list authorized server aliases and wait. It prefers
+`gxshell_list_servers`. Only if gxShell MCP tools are absent and the client
+can run local commands should it use the CLI. The agent should follow the
+installed gxshell Skill or read the bundled `agent-guide.md` first. After a
+denial, timeout, failure or ambiguous outcome, stop and report it without
+retrying through another transport. These instructions guide the agent.
+gxShell does not automatically resubmit requests.
+
+## Advanced settings
+
+For persistent access, merge the Codex or Claude Code snippet from **Advanced
+settings** into your client configuration. If the CLI is available the snippet
+uses stdio. Otherwise it uses HTTP with an environment variable reference.
+The following sections explain manual setup.
 
 ## stdio
 

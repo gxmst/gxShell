@@ -42,8 +42,8 @@ type Profile struct {
 	// deadline intentionally expires while the machine is asleep. A zero or
 	// past value means normal approval rules apply.
 	CliTrustUntil time.Time `json:"cliTrustUntil,omitempty"`
-	// Empty is the existing scoped trust. Full trust permits T1-T3 commands
-	// except host self-destruction, and may be granted for at most one hour.
+	// Empty is scoped trust. "full" has a one-hour limit. "full-session"
+	// is a renderer choice backed only by a live grant in the desktop process.
 	CliTrustMode string `json:"cliTrustMode,omitempty"`
 	// CliMode selects the remote CLI protocol used for automated commands:
 	// "" or "posix" uses standard POSIX SSH exec (default, zero overhead);
@@ -429,7 +429,8 @@ type LocalFile struct {
 // hours is the normal case: certbot, ansible, or a colleague's SSH session
 // changes the file underneath it, and saving then silently discards that work.
 type DocumentContent struct {
-	Content string `json:"content"`
+	Content  string `json:"content"`
+	Encoding string `json:"encoding,omitempty"`
 	// Conflict is true when a restore was refused because the target changed
 	// after the preview. Content is omitted in that response and Version is the
 	// current target fingerprint.
@@ -444,7 +445,8 @@ type DocumentContent struct {
 // user has to choose between reloading it and overwriting it. Returning an
 // error would leave the caller with nothing to offer but "try again".
 type DocumentSaveResult struct {
-	Saved bool `json:"saved"`
+	Saved         bool `json:"saved"`
+	HistoryFailed bool `json:"historyFailed,omitempty"`
 	// Conflict is true when the file on disk no longer matches the version the
 	// editor loaded, so expectedVersion was not honoured and nothing was
 	// written.

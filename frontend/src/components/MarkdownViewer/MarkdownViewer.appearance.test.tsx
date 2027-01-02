@@ -7,6 +7,10 @@ import { resetDocumentAppearance } from '../../utils/documentReadingState';
 const appMocks = vi.hoisted(() => ({ readLocalFile: vi.fn() }));
 
 vi.mock('../../../wailsjs/go/app/App', () => ({
+  ReadMarkdownDraft: async () => null,
+  CheckLocalFileVersion: async () => false,
+  SaveMarkdownDraft: async () => undefined,
+  DeleteMarkdownDraft: async () => undefined,
   ReadLocalFile: async (path: string) => ({ content: await appMocks.readLocalFile(path), version: 'v1' }),
   ReadLocalMarkdownResourceDataURL: vi.fn(),
   ReadRemoteTextFile: vi.fn(),

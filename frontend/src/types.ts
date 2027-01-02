@@ -23,8 +23,8 @@ export type SplitPane = {
 export type MarkdownSource = "local" | "remote";
 
 export type MarkdownOpenTarget =
-  | { source: "local"; path: string }
-  | { source: "remote"; sessionId: string; path: string };
+  | { source: "local"; path: string; heading?: string }
+  | { source: "remote"; sessionId: string; path: string; heading?: string };
 
 export type RecentMarkdownItem = {
   id: string;
@@ -67,6 +67,8 @@ export type Tab = {
   type?: 'ssh' | 'local' | 'markdown';
   filePath?: string;
   markdownSource?: MarkdownSource;
+  editOnOpen?: boolean;
+  documentMatch?: { line: number; text: string } | { heading: string };
   remotePath?: string;
   remoteSessionId?: string;
 };

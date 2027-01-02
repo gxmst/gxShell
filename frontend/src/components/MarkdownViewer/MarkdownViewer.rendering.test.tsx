@@ -13,6 +13,10 @@ const rendererMocks = vi.hoisted(() => ({
 }));
 
 vi.mock('../../../wailsjs/go/app/App', () => ({
+  ReadMarkdownDraft: async () => null,
+  CheckLocalFileVersion: async () => false,
+  SaveMarkdownDraft: async () => undefined,
+  DeleteMarkdownDraft: async () => undefined,
   // The viewer loads a document together with the version it has to send back
   // when saving; these tests are about the text.
   ReadLocalFile: async (path: string) => ({ content: await appMocks.readLocalFile(path), version: 'v1' }),
@@ -68,6 +72,29 @@ describe('MarkdownViewer deferred rendering', () => {
     expect(rendererMocks.buildMarkdown).not.toHaveBeenCalled();
   });
 
+  it('copies a complete progressive document and extends select-all as the rest mounts', async () => {
+    const source = 'begin\n\n' + 'long document '.repeat(6000) + '\n\nend';
+    appMocks.readLocalFile.mockResolvedValue(source);
+    const done = deferred<void>();
+    const first = '<p>begin</p>';
+    const last = '<p>end</p>';
+    rendererMocks.buildMarkdown.mockImplementation(async (_text, _lang, progress) => {
+      progress.first({ html: first, sections: [first], toc: [], partial: true });
+      await done.promise;
+      return { html: first + last, sections: [first, last], toc: [] };
+    });
+    render(<MarkdownViewer active filePath="/long.md" onClose={vi.fn()} />);
+    const paragraph = await screen.findByText('begin');
+    fireEvent.keyDown(window, { key: 'a', ctrlKey: true });
+    expect(window.getSelection()?.toString()).toBe('begin');
+    const setData = vi.fn();
+    fireEvent.copy(paragraph, { clipboardData: { setData } });
+    expect(setData).toHaveBeenCalledWith('text/plain', expect.stringContaining('end'));
+    await act(async () => done.resolve());
+    expect(screen.getByText('begin')).toBe(paragraph);
+    expect(window.getSelection()?.toString()).toBe('beginend');
+  });
+
   it('does not parse a hidden Markdown tab until it becomes active', async () => {
     appMocks.readLocalFile.mockResolvedValue('hidden document');
     const props = { filePath: 'C:\\hidden.md', onClose: vi.fn() };
@@ -79,6 +106,13 @@ describe('MarkdownViewer deferred rendering', () => {
 
     rerender(<MarkdownViewer active {...props} />);
     await waitFor(() => expect(rendererMocks.buildMarkdown).toHaveBeenCalledWith('hidden document', 'en'));
+    await screen.findByText('hidden document');
+    rerender(<MarkdownViewer active={false} {...props} />);
+    rerender(<MarkdownViewer active {...props} />);
+    await act(async () => Promise.resolve());
+    expect(rendererMocks.buildMarkdown).toHaveBeenCalledTimes(1);
+    rerender(<MarkdownViewer active {...props} locale="zh-CN" />);
+    await waitFor(() => expect(rendererMocks.buildMarkdown).toHaveBeenLastCalledWith('hidden document', 'zh-CN'));
   });
 
   it('renders a visible split Markdown pane without enabling its global shortcuts', async () => {
@@ -120,7 +154,9 @@ describe('MarkdownViewer deferred rendering', () => {
   it('updates active search results when a diagram finishes rendering', async () => {
     const highlights = new Map();
     vi.stubGlobal('CSS', { highlights });
-    vi.stubGlobal('Highlight', class { constructor(..._ranges: Range[]) {} });
+    vi.stubGlobal('Highlight', class extends Set<Range> {
+      constructor(...ranges: Range[]) { super(ranges); }
+    });
     const scrollIntoView = Element.prototype.scrollIntoView;
     Element.prototype.scrollIntoView = vi.fn();
     try {
@@ -136,6 +172,14 @@ describe('MarkdownViewer deferred rendering', () => {
       });
       await screen.findByText('1/1');
       expect(highlights.has('md-search-active')).toBe(true);
+      const target = container.querySelector('#diagram-target')!;
+      target.innerHTML += '<p>证据记录</p>';
+      await screen.findByText('1/2');
+      fireEvent.keyDown(screen.getByPlaceholderText('Find'), { key: 'Enter' });
+      await screen.findByText('2/2');
+      target.innerHTML += '<p>其他证据</p>';
+      await screen.findByText('2/3');
+      expect([...highlights.get('md-search-active')][0].startContainer.textContent).toBe('证据记录');
     } finally {
       Element.prototype.scrollIntoView = scrollIntoView;
     }

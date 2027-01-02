@@ -214,6 +214,34 @@ describe("Sidebar shell", () => {
     expect(screen.getByText("scratch")).toBeInTheDocument();
   });
 
+  it("navigates matching servers without connecting during search or IME composition", () => {
+    const { container, props } = renderSidebar({ profiles: [
+      profile("db-10", { host: "db10.test", tags: ["warehouse"] }),
+      profile("db-2", { host: "db2.test", tags: ["warehouse"] }),
+      profile("other"),
+    ] });
+    const filter = screen.getByLabelText("Filter servers");
+    filter.focus();
+    fireEvent.change(filter, { target: { value: "root@db2.test:22" } });
+    expect(container.querySelectorAll(".server-row")).toHaveLength(1);
+    fireEvent.change(filter, { target: { value: "warehouse" } });
+    const rows = container.querySelectorAll(".server-row-main");
+    expect(rows).toHaveLength(2);
+    expect(rows[0]).toHaveTextContent("db-2");
+    fireEvent.keyDown(filter, { key: "Enter", isComposing: true });
+    expect(filter).toHaveFocus();
+    fireEvent.keyDown(filter, { key: "Enter" });
+    expect(rows[0]).toHaveFocus();
+    fireEvent.keyDown(rows[0], { key: "ArrowDown" });
+    expect(rows[1]).toHaveFocus();
+    fireEvent.contextMenu(rows[1]);
+    expect(props.setCtxMenu).toHaveBeenCalledTimes(1);
+    expect(props.onConnectProfile).not.toHaveBeenCalled();
+    fireEvent.keyDown(rows[1], { key: "Escape" });
+    expect(filter).toHaveValue("");
+    expect(filter).toHaveFocus();
+  });
+
   it("filters main tabs independently of connecting and excludes detached or stale endpoints", () => {
     const saved = profile("db", { endpointId: "current" });
     const live = { id: "live", profileId: saved.id, endpointId: saved.endpointId, title: saved.name, state: "connected" };
@@ -303,17 +331,35 @@ describe("Sidebar shell", () => {
     const child = { ...host, id: "exec-child", title: "container-1" };
     appMocks.getLatestMetrics.mockClear();
     const { props, rerender } = renderSidebar({ active: child, activeTabId: child.id, tabs: [host, child] });
-    fireEvent.click(screen.getByRole("button", { name: "Expand monitor" }));
+    expect(screen.queryByRole("button", { name: "Expand monitor" })).toBeNull();
     expect(screen.queryByRole("tab", { name: /Fleet/ })).toBeNull();
     expect(screen.queryByRole("button", { name: "Start monitor" })).toBeNull();
     expect(appMocks.getLatestMetrics).not.toHaveBeenCalled();
     rerender(<Sidebar {...props} tabs={[host, child, other]} />);
+    fireEvent.click(screen.getByRole("button", { name: "Expand monitor" }));
     fireEvent.click(screen.getByRole("tab", { name: "Fleet (2)" }));
     const fleet = screen.getByRole("list", { name: "Fleet" });
     expect(within(fleet).getAllByRole("listitem")).toHaveLength(2);
     expect(appMocks.getLatestMetrics.mock.calls).toEqual([[host.id], [other.id]]);
     rerender(<Sidebar {...props} drawer="sftp" />);
     expect(screen.getByText("Connect first to browse SFTP.")).toBeInTheDocument();
+  });
+
+  it("offers only live SSH sessions in this window when choosing a server for Files", () => {
+    const host = { id: "ssh-1", profileId: "web-1", title: "web-1", state: "connected", type: "ssh" as const };
+    const mainTabs = [host, { ...host, id: "ssh-2", state: "disconnected" },
+      { ...host, id: "exec-child" }, { ...host, id: "local-1", local: true }];
+    const { props, rerender } = renderSidebar({
+      drawer: "sftp", onSelectTab: vi.fn(), mainTabs, tabs: [...mainTabs, { ...host, id: "floating" }],
+    });
+    fireEvent.click(screen.getByRole("button", { name: "web-1" }));
+    expect(props.onSelectTab).toHaveBeenCalledWith(host.id);
+    rerender(<Sidebar {...props} mainTabs={[]} />);
+    fireEvent.click(screen.getByRole("button", { name: "Choose a server" }));
+    expect(props.setDrawer).toHaveBeenCalledWith("monitor");
+    rerender(<Sidebar {...props} mainTabs={[]} profiles={[]} />);
+    fireEvent.click(screen.getByRole("button", { name: "Quick connect" }));
+    expect(props.onQuickConnect).toHaveBeenCalledOnce();
   });
 
   it("keeps the monitor summary inside the current-server block when folded", () => {
@@ -349,6 +395,8 @@ describe("Sidebar shell", () => {
 
     expect(container.querySelectorAll(".srv-group")).toHaveLength(0);
     expect(container.querySelector(".empty-state")).not.toBeNull();
+    expect(container.querySelector(".current-server-block")).toBeNull();
+    expect(container.querySelector(".split-handle")).toBeNull();
   });
 
   it("uses the 44% default split once 1–4 profiles load asynchronously and respects saved splits", () => {

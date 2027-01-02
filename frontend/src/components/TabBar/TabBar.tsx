@@ -230,7 +230,8 @@ export function TabBar({
   useEffect(() => {
     if (!newMenuOpen && !tabsMenuOpen && !toolsMenuOpen && !contextTabId) return;
     const close = (e: MouseEvent) => {
-      if (actionsRef.current && !actionsRef.current.contains(e.target as Node)) {
+      const target = e.target;
+      if (target instanceof Element && (!actionsRef.current?.contains(target) || target.closest(".activity-center"))) {
         setNewMenuOpen(false);
         setTabsMenuOpen(false);
         setToolsMenuOpen(false);

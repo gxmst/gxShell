@@ -7,7 +7,6 @@ import {
   RegisterConnectionWindow,
   UpdatePreferences,
 } from "../../../wailsjs/go/app/App";
-import { types } from "../../../wailsjs/go/models";
 import { EventsOn } from "../../../wailsjs/runtime/runtime";
 import { useSubWindowSettings } from "../../hooks/useSubWindowSettings";
 import { useWindowReveal } from "../../hooks/useWindowReveal";
@@ -17,12 +16,13 @@ import { SettingsPanel } from "./SettingsPanel";
 import { BackupModal } from "../modals/BackupModal";
 import { UnsavedChangesDialog } from "../modals/UnsavedChangesDialog";
 import { ToastStack } from "../ToastStack";
+import { isImeComposing } from "../../utils/ime";
 import { hasActiveOverlay } from "../../utils/overlayManager";
 import { applyBackupWorkspaces } from "../../utils/backupWorkspaces";
 import "../../styles/settings.css";
 
 export function SettingsWindow() {
-  const { toasts, notify, dismissToast } = useToasts();
+  const { toasts, notify, dismissToast, setToastsPaused } = useToasts({ attentionDurationMs: 9000 });
   const [dataDir, setDataDir] = useState("");
   const [reopenNonce, setReopenNonce] = useState(0);
   const [loadError, setLoadError] = useState("");
@@ -34,11 +34,10 @@ export function SettingsWindow() {
     save: async () => true,
   });
 
-  const onSettingsError = useCallback((message: string) => {
-    setLoadError(message);
-    notify(message, "error");
-  }, [notify]);
-  const { settings, themeName, language: lang } = useSubWindowSettings(onSettingsError);
+  const { settings, themeName, language: lang, refreshSettings } = useSubWindowSettings((message) => {
+    if (settings) notify(message, "error");
+    else setLoadError(message);
+  });
   const entered = useWindowReveal(Boolean(settings || loadError));
 
   const loadAppInfo = useCallback(() => {
@@ -96,7 +95,7 @@ export function SettingsWindow() {
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== "Escape") return;
+      if (event.key !== "Escape" || event.defaultPrevented || isImeComposing(event)) return;
       if (closePromptOpen || backupMode || hasActiveOverlay()) return;
       event.preventDefault();
       requestCloseRef.current();
@@ -109,22 +108,23 @@ export function SettingsWindow() {
     dirtyRef.current = { dirty, save };
   }, []);
 
-  const handleSave = useCallback(async (next: types.AppSettings) => {
-    const saved = await UpdatePreferences(next);
-    notify(t(next.language || lang, "settingsSaved"), "success");
-    return saved;
-  }, [lang, notify]);
-
   return (
     <div className="app-shell settings-window" data-theme={themeName} data-window-entered={entered ? "true" : "false"}>
       <div className="window-stage">
+        {!settings && loadError && (
+          <div className="settings-load-error" role="alert">
+            <strong>{t(lang, "settingsLoadFailed")}</strong>
+            <span>{loadError}</span>
+            <button className="btn-secondary" type="button" onClick={refreshSettings}>{t(lang, "retry")}</button>
+          </div>
+        )}
         {settings && (
           <SettingsPanel
             key={reopenNonce}
             standalone
             settings={settings}
             language={lang}
-            onSave={handleSave}
+            onSave={UpdatePreferences}
             onOpenData={() => void OpenDataDir().catch((err) => notify(String(err), "error"))}
             dataDir={dataDir}
             onNotify={notify}
@@ -159,12 +159,13 @@ export function SettingsWindow() {
           onSave={async () => {
             const ok = await dirtyRef.current.save();
             if (ok) closeWindow();
+            else setClosePromptOpen(false);
             return ok;
           }}
         />
       )}
 
-      <ToastStack toasts={toasts} onDismiss={dismissToast} locale={lang} />
+      <ToastStack toasts={toasts} onDismiss={dismissToast} onPauseChange={setToastsPaused} locale={lang} />
     </div>
   );
 }

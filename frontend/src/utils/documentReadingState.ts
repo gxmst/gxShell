@@ -10,6 +10,14 @@ export interface DocumentAppearance {
   zoom: number;
   leading: number;
   width: 'comfortable' | 'wide' | 'full';
+  paper?: 'auto' | 'Light' | 'Dark' | 'Yuzu Study';
+  font?: 'sans' | 'serif' | 'mono';
+  bodySize?: number;
+  wrapCode?: boolean;
+  wrapSource?: boolean;
+  focusParagraph?: boolean;
+  typewriter?: boolean;
+  autoSave?: 'manual' | 'idle' | 'blur';
 }
 
 const POSITIONS_KEY = 'gx:documentReadingPositions';
@@ -46,6 +54,14 @@ function parseDocumentAppearance(raw: string | null): DocumentAppearance {
       zoom: Number.isFinite(value.zoom) ? Math.min(2.2, Math.max(0.7, value.zoom)) : DEFAULT_APPEARANCE.zoom,
       leading: Number.isFinite(value.leading) ? Math.min(2.2, Math.max(1.4, value.leading)) : DEFAULT_APPEARANCE.leading,
       width: ['comfortable', 'wide', 'full'].includes(value.width) ? value.width : DEFAULT_APPEARANCE.width,
+      ...(['auto', 'Light', 'Dark', 'Yuzu Study'].includes(value.paper) && { paper: value.paper }),
+      ...(['sans', 'serif', 'mono'].includes(value.font) && { font: value.font }),
+      ...(Number.isInteger(value.bodySize) && { bodySize: Math.min(26, Math.max(13, value.bodySize)) }),
+      ...(typeof value.wrapCode === 'boolean' && { wrapCode: value.wrapCode }),
+      ...(typeof value.wrapSource === 'boolean' && { wrapSource: value.wrapSource }),
+      ...(typeof value.focusParagraph === 'boolean' && { focusParagraph: value.focusParagraph }),
+      ...(typeof value.typewriter === 'boolean' && { typewriter: value.typewriter }),
+      ...(['manual', 'idle', 'blur'].includes(value.autoSave) && { autoSave: value.autoSave }),
     };
   } catch { return DEFAULT_APPEARANCE; }
 }
@@ -97,8 +113,9 @@ export function getDocumentAppearance(): DocumentAppearance {
 /** Applies only the named fields, leaving the others as they are. */
 export function updateDocumentAppearance(patch: Partial<DocumentAppearance>) {
   const current = getDocumentAppearance();
+  const keys = Object.keys(patch) as (keyof DocumentAppearance)[];
+  if (keys.every(key => patch[key] === current[key])) return;
   const next: DocumentAppearance = { ...current, ...patch };
-  if (next.zoom === current.zoom && next.leading === current.leading && next.width === current.width) return;
   appearance = next;
   appearanceRaw = writeDocumentAppearance(next);
   for (const listener of appearanceListeners) listener();

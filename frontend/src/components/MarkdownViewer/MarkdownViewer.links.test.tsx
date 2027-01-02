@@ -17,6 +17,10 @@ const runtimeMocks = vi.hoisted(() => ({ browserOpenURL: vi.fn() }));
 const rendererMocks = vi.hoisted(() => ({ buildMarkdown: vi.fn() }));
 
 vi.mock('../../../wailsjs/go/app/App', () => ({
+  ReadMarkdownDraft: async () => null,
+  CheckLocalFileVersion: async () => false,
+  SaveMarkdownDraft: async () => undefined,
+  DeleteMarkdownDraft: async () => undefined,
   // The viewer loads a document together with the version it has to send back
   // when saving; these tests are about the text.
   ReadLocalFile: async (path: string) => ({ content: await appMocks.readLocalFile(path), version: 'v1' }),

@@ -21,6 +21,7 @@ import { createWebglBudget, notifyWebglOnce } from "../utils/terminalWebgl";
 import { isImeComposing } from "../utils/ime";
 import { createTerminalResizeScheduler } from "../utils/terminalResize";
 import { TerminalOutputBuffer } from "../utils/terminalOutputBuffer";
+import { AutomationBands, newCommandToken, type CommandBand } from "../utils/automationBands";
 import { unseenTerminalOutput } from "../utils/terminalOutput";
 import { observeShellCommands, revealShellOutput, type ShellCommand } from "../utils/shellIntegration";
 
@@ -93,7 +94,7 @@ const SEARCH_DECORATIONS = {
 export type TerminalViewSettings = Pick<types.AppSettings,
   "themeName" | "terminal" | "language" | "highlightLevel" | "highlightRules" | "smartHighlight">;
 
-export interface TerminalSnapshot { cols: number; rows: number; screen: string; seq?: number; outputOffset?: number }
+export interface TerminalSnapshot { cols: number; rows: number; screen: string; seq?: number; outputOffset?: number; commandToken?: string; commands?: CommandBand[] }
 const noDetachedTerminals: string[] = [];
 
 interface TerminalViewOptions {
@@ -156,6 +157,18 @@ export function useTerminal(
   const throughputRef = useRef<Record<string, number>>({});
   const linkProviders = useRef<Record<string, { dispose: () => void }>>({});
   const highlightDecorations = useRef<Record<string, IDecoration[]>>({});
+  // Only locally formatted automation output and the detached terminal's
+  // snapshot share this token. It never travels to the PTY.
+  const commandTokens = useRef(new Map<string, string>());
+  const commandToken = useCallback((id: string) => {
+    let token = commandTokens.current.get(id);
+    if (!token) {
+      token = newCommandToken();
+      commandTokens.current.set(id, token);
+    }
+    return token;
+  }, []);
+  const automationBands = useRef<Record<string, AutomationBands>>({});
   const pendingHighlightFrames = useRef<Record<string, number>>({});
   const searchResultsRef = useRef(onSearchResults);
   searchResultsRef.current = onSearchResults;
@@ -252,6 +265,7 @@ export function useTerminal(
 
   const refreshDisplayHighlights = useCallback((sessionId: string, term: Terminal) => {
     if (!runtime.current) return;
+    automationBands.current[sessionId]?.paint();
     const level = highlightLevelRef.current;
     const buffer = term.buffer.active;
     if (level === "off" && !settingsRef.current?.highlightRules?.some((r) => r.enabled)) {
@@ -523,6 +537,8 @@ export function useTerminal(
           });
         } catch { }
         term.open(host);
+        automationBands.current[activeTab] = new AutomationBands(term, () => scheduleDisplayHighlights(activeTab, term), commandToken(activeTab));
+        term.onResize?.(() => scheduleDisplayHighlights(activeTab, term));
         term.onScroll(() => scheduleDisplayHighlights(activeTab, term));
 
         const pasteIntoTerminal = (text: string, clipboardEvent?: ClipboardEvent) => {
@@ -765,7 +781,7 @@ export function useTerminal(
     const cleanups = [...new Set([...visible, ...detachedIds])].map(attach);
     return () => cleanups.forEach((cleanup) => cleanup?.());
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeTab, activeIsTerminal, detachedIds, enqueueTerminalInput, settingsReady, runtimeReady, scheduleDisplayHighlights, splitPane, attachWebgl, observeTerminalHost, refitTerminal]);
+  }, [activeTab, activeIsTerminal, detachedIds, enqueueTerminalInput, settingsReady, runtimeReady, commandToken, scheduleDisplayHighlights, splitPane, attachWebgl, observeTerminalHost, refitTerminal]);
 
   const flushPendingOutput = useCallback((sessionId: string) => {
     window.cancelAnimationFrame(pendingWriteFrames.current[sessionId]);
@@ -866,14 +882,18 @@ export function useTerminal(
       if (mirrors.current.get(id) !== receive) return;
       const serializer = new SerializeAddon();
       term.loadAddon(serializer);
-      try { start({ cols: term.cols, rows: term.rows, screen: serializer.serialize(), seq: boundarySeq, outputOffset: boundaryOffset }); }
+      try {
+        const commands = automationBands.current[id]?.snapshot();
+        start({ cols: term.cols, rows: term.rows, screen: serializer.serialize(), commandToken: commandToken(id), seq: boundarySeq, outputOffset: boundaryOffset,
+          ...(commands?.length ? { commands } : {}) });
+      }
       finally { serializer.dispose(); }
       ready = true;
       for (const chunk of pending) append(chunk.data, chunk.seq, chunk.outputOffset);
       pending.length = 0;
     });
     return () => { if (mirrors.current.get(id) === receive) mirrors.current.delete(id); };
-  }, [flushPendingOutput]);
+  }, [commandToken, flushPendingOutput]);
 
   const resizeMirror = useCallback((id: string, cols: number, rows: number) => {
     // The next dock must send a PTY resize even when its grid matches the
@@ -887,9 +907,15 @@ export function useTerminal(
     if (!term) return;
     term.resize(state.cols, state.rows);
     term.reset();
+    if (state.commandToken) {
+      commandTokens.current.set(id, state.commandToken);
+      const bands = automationBands.current[id];
+      if (bands) bands.token = state.commandToken;
+    }
     if (state.outputOffset !== undefined) receivedOutputOffsets.current[id] = state.outputOffset;
     term.write(state.screen, () => {
       if (terminals.current[id] !== term) return;
+      if (state.commands) automationBands.current[id]?.restore(state.commands);
       if (state.outputOffset !== undefined) {
         parsedOutputOffsets.current[id] = state.outputOffset;
         outputConsumed.current?.(id, state.outputOffset);
@@ -915,6 +941,8 @@ export function useTerminal(
     window.clearTimeout(pendingWriteTimers.current[id]);
     window.clearTimeout(pendingInput.current[id]?.timer);
     delete terminals.current[id];
+    delete automationBands.current[id];
+    commandTokens.current.delete(id);
     delete fits.current[id];
     delete lastWrittenSeq.current[id];
     delete receivedOutputOffsets.current[id];
@@ -1006,7 +1034,7 @@ export function useTerminal(
         term.options.cursorBlink = terminal.cursorBlink;
       }
       if (previous?.metrics !== metrics) refitTerminal(id);
-      if (previous?.highlights !== highlights || previous?.metrics !== metrics) {
+      if (previous?.highlights !== highlights || previous?.appearance !== appearance) {
         clearHighlightDecorations(id);
         scheduleDisplayHighlights(id, term);
       }
@@ -1060,7 +1088,7 @@ export function useTerminal(
   const stable = useMemo(() => ({
     terminalHosts, runtimeReady, mirrorTerminal, resizeMirror, restoreScreen,
     revealOutput: (id: string, markerId: number) => revealShellOutput(terminals.current[id], markerId),
-    writeOutput,
+    writeOutput, commandToken,
     disposeTerminal,
     findNext,
     findPrev,
@@ -1071,7 +1099,7 @@ export function useTerminal(
     getCurrentDirectory,
     adjustFontSize,
     resetFontSize,
-  }), [runtimeReady, mirrorTerminal, resizeMirror, restoreScreen, writeOutput, disposeTerminal, findNext, findPrev, focusTerminal, refitTerminal, getTerminalLines, getDimensions, getCurrentDirectory, adjustFontSize, resetFontSize]);
+  }), [runtimeReady, mirrorTerminal, resizeMirror, restoreScreen, writeOutput, commandToken, disposeTerminal, findNext, findPrev, focusTerminal, refitTerminal, getTerminalLines, getDimensions, getCurrentDirectory, adjustFontSize, resetFontSize]);
 
   return stable;
 }

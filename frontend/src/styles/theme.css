@@ -1,5 +1,6 @@
 :root,
-.app-shell {
+.app-shell,
+.markdown-viewer[data-theme="Dark"] {
   /* Default dark — Linear/Raycast-grade obsidian carbon workbench with whisper
      neutral hairlines, top specular highlights, and rich contrast for accents. */
   --bg: #090a0d;
@@ -212,7 +213,8 @@
 
 /* Yuzu Study — warm cream latte light theme */
 :root[data-theme="Yuzu Study"],
-.app-shell[data-theme="Yuzu Study"] {
+.app-shell[data-theme="Yuzu Study"],
+.markdown-viewer[data-theme="Yuzu Study"] {
   --bg: #f4ecdc;
   --rail-bg: #e8dcc6;
   --panel: #f7f0e2;
@@ -357,7 +359,8 @@
 /* Light — layered cool-slate workbench with crisp white cards, distinct rail
    and sharp borders so surfaces never wash out into flat pale gray. */
 :root[data-theme="Light"],
-.app-shell[data-theme="Light"] {
+.app-shell[data-theme="Light"],
+.markdown-viewer[data-theme="Light"] {
   --bg: #e6ebf2;
   --rail-bg: #dde4ee;
   --panel: #eff3f8;

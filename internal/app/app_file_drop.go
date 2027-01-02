@@ -43,8 +43,8 @@ func (a *App) watchFileDrops(win *application.WebviewWindow) {
 			}
 			return
 		}
-		if win.Name() == "main" {
-			a.openDroppedDocuments(a.ctx.Get(), paths)
+		if parent := a.ctx.Get(); parent != nil && (win.Name() == "main" || win.Name() == readerName) {
+			a.openDroppedDocuments(desktop.WithWindow(parent, win), paths)
 		}
 	})
 }

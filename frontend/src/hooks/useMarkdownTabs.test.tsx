@@ -5,6 +5,7 @@ import type { Drawer, Tab } from '../types';
 import { useMarkdownTabs } from './useMarkdownTabs';
 
 const appMocks = vi.hoisted(() => ({
+  create: vi.fn(),
   listLocal: vi.fn(),
   listRemote: vi.fn(),
   restoreLocal: vi.fn(),
@@ -12,12 +13,14 @@ const appMocks = vi.hoisted(() => ({
 }));
 
 vi.mock('../../wailsjs/go/app/App', () => ({
+  CreateMarkdownFile: appMocks.create,
   ListRemoteTextFilesInDir: appMocks.listRemote,
   ListTextFilesInDir: appMocks.listLocal,
   OpenRecentTextFile: vi.fn(),
   OpenRemoteDocumentWindow: appMocks.openRemote,
   RestoreTextFiles: appMocks.restoreLocal,
   SelectTextFile: vi.fn(),
+  SetOpenMarkdownFiles: vi.fn(),
 }));
 
 function useHarness() {
@@ -74,6 +77,43 @@ describe('useMarkdownTabs sibling loading', () => {
     act(() => result.current.setTabs([other, { ...original, id: 'on-a-again' }]));
     await result.current.documents.handleOpenRecentMarkdown(recent);
     expect(appMocks.openRemote).toHaveBeenLastCalledWith('on-a-again', '/same.txt');
+  });
+
+  it('opens an empty new file for editing and a copy for reading, leaving the original open', async () => {
+    const { result } = renderHook(() => useHarness());
+    appMocks.create.mockResolvedValueOnce('').mockResolvedValueOnce('/docs/new.md').mockResolvedValueOnce('/docs/copy.md');
+    await act(async () => result.current.documents.createMarkdown());
+    expect(result.current.tabs).toHaveLength(0);
+    await act(async () => result.current.documents.createMarkdown());
+    expect(result.current.tabs[0]).toMatchObject({ filePath: '/docs/new.md', editOnOpen: true });
+    await act(async () => result.current.documents.createMarkdown('changed', '/docs/new.md', 'UTF-16LE'));
+    expect(appMocks.create).toHaveBeenLastCalledWith('changed', '/docs/new.md', 'UTF-16LE');
+    expect(result.current.tabs).toHaveLength(2);
+    expect(result.current.tabs[1]).toMatchObject({ filePath: '/docs/copy.md', editOnOpen: false, id: result.current.activeTab });
+    expect(appMocks.listLocal).toHaveBeenLastCalledWith('/docs/copy.md');
+  });
+
+  it('delivers a new heading request on every relative link click without duplicating tabs', async () => {
+    const { result } = renderHook(() => useHarness());
+    const target = { source: 'local' as const, path: '/docs/other.md', heading: '第二节' };
+    act(() => result.current.documents.openMarkdownTarget(target));
+    const first = result.current.tabs[0].documentMatch;
+    expect(first).toEqual({ heading: '第二节' });
+    act(() => result.current.documents.openMarkdownTarget(target));
+    expect(result.current.tabs).toHaveLength(1);
+    expect(result.current.tabs[0].documentMatch).toEqual(first);
+    expect(result.current.tabs[0].documentMatch).not.toBe(first);
+  });
+
+  it('opens a repeated native launch only once even in a single render batch', async () => {
+    const { result } = renderHook(() => useHarness());
+    await act(async () => {
+      void result.current.documents.openMarkdownFile('/docs/one.md');
+      void result.current.documents.openMarkdownFile('/docs/two.md');
+      void result.current.documents.openMarkdownFile('/docs/one.md');
+    });
+    expect(result.current.tabs.map(tab => tab.filePath)).toEqual(['/docs/one.md', '/docs/two.md']);
+    expect(result.current.activeTab).toBe(result.current.tabs[0].id);
   });
 
   it('lists a local directory once when opening a new document', async () => {

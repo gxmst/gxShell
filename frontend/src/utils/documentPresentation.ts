@@ -1,3 +1,4 @@
+import { markdownHeading } from './markdownHeadings';
 import { extensionOf, isMarkdownPath, isPdfPath } from './textFiles';
 
 export type DocumentPresentation = 'markdown' | 'prose' | 'plain' | 'log' | 'code' | 'config' | 'data' | 'table' | 'pdf';
@@ -86,6 +87,7 @@ export function needsLightweightMarkdown(text: string) {
 
 export function textDocumentHeadings(text: string, markdown = false): DocumentHeading[] {
   const headings: DocumentHeading[] = [];
+  const seen = new Map<string, number>();
   let from = 0;
   let fence = '';
   while (from < text.length && headings.length < MAX_DOCUMENT_HEADINGS) {
@@ -99,8 +101,10 @@ export function textDocumentHeadings(text: string, markdown = false): DocumentHe
         else if (marker[0] === fence[0] && marker.length >= fence.length) fence = '';
       } else if (!fence) {
         const heading = markdown ? /^(#{1,6})\s+(.+?)(?:\s+#+)?$/.exec(line) : null;
-        if (heading || (!markdown && isProseHeading(line))) {
-          headings.push({ id: 'text-heading-' + from, text: heading ? heading[2] : line, depth: heading ? heading[1].length : 1, from });
+        if (heading) {
+          headings.push({ ...markdownHeading(heading[2], seen), depth: heading[1].length, from });
+        } else if (!markdown && isProseHeading(line)) {
+          headings.push({ id: 'text-heading-' + from, text: line, depth: 1, from });
         }
       }
     }

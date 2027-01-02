@@ -12,17 +12,18 @@ export function CliTrustIndicator({ profile, locale, revoking, onRevoke }: {
 }) {
   const [now, setNow] = useState(Date.now);
   const active = isCliTrustActive(profile, now);
+  const session = profile.cliTrustMode === "full-session";
 
   useEffect(() => {
-    if (!active) return;
+    if (!active || session) return;
     const timer = window.setInterval(() => setNow(Date.now()), 1000);
     return () => window.clearInterval(timer);
-  }, [active]);
+  }, [active, session]);
 
   if (!active) return null;
   const remaining = formatCliTrustRemaining(cliTrustDeadline(profile) - now);
   const title = [
-    t(locale, profile.cliTrustMode === "full" ? "cliFullTrustIndicator" : "cliTrustIndicator", { remaining }),
+    session ? t(locale, "cliFullTrustSession") : t(locale, profile.cliTrustMode === "full" ? "cliFullTrustIndicator" : "cliTrustIndicator", { remaining }),
     t(locale, "cliTrustIndicatorAction"),
     t(locale, "cliTrustRunningJobsHint"),
   ].join("\n");

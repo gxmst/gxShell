@@ -32,6 +32,7 @@ export function ModalDismissButton(props: Omit<React.ButtonHTMLAttributes<HTMLBu
 export function ModalShell({
   children,
   onClose,
+  onSaveShortcut,
   compact,
   palette,
   ariaLabel,
@@ -44,6 +45,7 @@ export function ModalShell({
 }: {
   children: React.ReactNode;
   onClose: () => void;
+  onSaveShortcut?: () => void;
   compact?: boolean;
   /** Command-palette layout: top-centered, no default modal padding. */
   palette?: boolean;
@@ -58,11 +60,11 @@ export function ModalShell({
   className?: string;
 }) {
   const dialogRef = useRef<HTMLDivElement>(null);
-  // Keep the focus origin for the lifetime of this shell. A nested overlay
-  // temporarily revokes ownership; when ownership returns, capturing the
-  // then-active element would overwrite the original terminal/button and make
-  // closing the outer dialog restore focus to a detached inner dialog.
-  const restoreFocusRef = useRef<HTMLElement | null>(null);
+  // React moves focus to autoFocus fields during the commit, before effects
+  // can record the control that opened the dialog. Keep that origin through
+  // nested confirmations and changes of overlay ownership.
+  const [restoreTarget] = useState(() => typeof document !== "undefined" && document.activeElement instanceof HTMLElement
+    ? document.activeElement : null);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
   const [closing, setClosing] = useState(false);
@@ -106,6 +108,10 @@ export function ModalShell({
   useSyncExternalStore(subscribeOverlays, getOverlayRevision, getOverlayRevision);
   const activeOverlayId = getActiveOverlayId();
   const ownsFocus = !activeOverlayId || activeOverlayId === overlayId;
+  // A child window may render its first dialog in the same commit as the app
+  // shell. Rebind focus and keyboard listeners when the portal moves into it.
+  const host = typeof document === "undefined" ? null :
+    document.querySelector(".app-shell") || document.getElementById("root") || document.body;
 
   useEffect(() => {
     if (!standalone) return;
@@ -118,24 +124,40 @@ export function ModalShell({
 
   useEffect(() => registerOverlay(overlayId, priority), [overlayId, priority]);
 
+  // Consume Ctrl+S for the life of the form, including while a confirmation
+  // covers it. Only the topmost dialog can actually submit.
+  const saveRef = useRef(onSaveShortcut);
+  saveRef.current = onSaveShortcut;
+  const handlesSave = !!onSaveShortcut;
+  useEffect(() => {
+    if (!handlesSave) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (!(event.ctrlKey || event.metaKey) || event.altKey || event.shiftKey || event.key.toLowerCase() !== "s") return;
+      event.preventDefault();
+      event.stopPropagation();
+      if (isImeComposing(event) || closingRef.current || getActiveOverlayId() !== overlayId) return;
+      saveRef.current?.();
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, [handlesSave, overlayId]);
+
   useEffect(() => {
     if (!ownsFocus) return;
-    const previouslyFocused = document.activeElement instanceof HTMLElement
-      ? document.activeElement
-      : null;
-    if (restoreFocusRef.current === null) restoreFocusRef.current = previouslyFocused;
     const dialog = dialogRef.current;
     if (!dialog) return;
 
     const focusable = () => Array.from(dialog.querySelectorAll<HTMLElement>(
       'input:not([disabled]), textarea:not([disabled]), select:not([disabled]), button:not([disabled]), [href], [tabindex]:not([tabindex="-1"])',
-    )).filter((element) => !element.hidden && element.getAttribute("aria-hidden") !== "true");
+    )).filter(element => element.tabIndex >= 0 && !element.matches(":disabled")
+      && !element.closest('[hidden], [aria-hidden="true"]'));
 
     // `autoFocus` remains the explicit override. Otherwise fields are preferred
     // over footer buttons so every dialog opens ready for its primary task.
-    const initial = dialog.querySelector<HTMLElement>("[autofocus]")
-      || dialog.querySelector<HTMLElement>('input:not([disabled]), textarea:not([disabled]), select:not([disabled])')
-      || focusable()[0]
+    const fields = focusable();
+    const initial = fields.find(element => element.hasAttribute("autofocus"))
+      || fields.find(element => element.matches("input, textarea, select"))
+      || fields[0]
       || dialog;
     const focusFrame = window.requestAnimationFrame(() => {
       if (!closingRef.current && !dialog.contains(document.activeElement)) initial.focus();
@@ -175,24 +197,18 @@ export function ModalShell({
       window.cancelAnimationFrame(focusFrame);
       dialog.removeEventListener("keydown", onKeyDown);
       window.requestAnimationFrame(() => {
-        const restoreTarget = restoreFocusRef.current;
         // A palette command may already have focused a different terminal.
-        if (!hasActiveOverlay() && document.activeElement === document.body && restoreTarget?.isConnected) restoreTarget.focus();
+        if (document.activeElement !== document.body || !restoreTarget?.isConnected) return;
+        if (!hasActiveOverlay() || restoreTarget.closest('.modal-backdrop[data-overlay-owner="true"]')) restoreTarget.focus();
       });
     };
-  }, [dismissOnEscape, ownsFocus, requestClose]);
+  }, [dismissOnEscape, host, ownsFocus, requestClose, restoreTarget]);
 
   useEffect(() => {
     if (dialogRef.current) dialogRef.current.inert = !ownsFocus;
-  }, [ownsFocus]);
+  }, [host, ownsFocus]);
 
-  if (typeof document === "undefined") return null;
-
-  // Prefer .app-shell so --panel / --border / theme tokens resolve correctly.
-  const host =
-    document.querySelector(".app-shell") ||
-    document.getElementById("root") ||
-    document.body;
+  if (!host) return null;
 
   return createPortal(
     <div

@@ -23,6 +23,7 @@ vi.mock("../../../wailsjs/go/app/App", () => ({
 
 describe("TransferModal conflict context", () => {
   beforeEach(() => {
+    vi.clearAllMocks();
     appMocks.localHomeDir.mockResolvedValue("C:/local");
     appMocks.listLocalDir.mockResolvedValue([
       { name: "same.txt", path: "C:/local/same.txt", size: 5, isDir: false },
@@ -34,15 +35,38 @@ describe("TransferModal conflict context", () => {
     appMocks.downloadFile.mockReset();
   });
 
+  it("uses the current folder, rejects draft destinations and checks conflicts outside the filter", async () => {
+    const changed = vi.fn();
+    render(<TransferModal active={{ id: "s1" }} locale="en" initialRemotePath="/srv/site" onRemoteChange={changed} onClose={vi.fn()} />);
+    const remote = screen.getByRole("listbox", { name: "Remote" });
+    const local = screen.getByRole("listbox", { name: "Local" });
+    await within(remote).findByRole("option", { name: "same.txt" });
+    expect(appMocks.listRemoteDir).toHaveBeenCalledExactlyOnceWith("s1", "/srv/site");
+    fireEvent.click(await within(local).findByRole("option", { name: "same.txt" }));
+    const upload = screen.getByRole("button", { name: "Upload" });
+    const path = screen.getByDisplayValue("/srv/site");
+    fireEvent.change(path, { target: { value: "/other" } });
+    expect(upload).toBeDisabled();
+    fireEvent.keyDown(path, { key: "Escape" });
+    expect(path).toHaveValue("/srv/site");
+    fireEvent.change(screen.getByLabelText("Remote Filter files…"), { target: { value: "hidden" } });
+    expect(within(remote).queryByRole("option")).toBeNull();
+    fireEvent.click(upload);
+    expect(appMocks.uploadFile).not.toHaveBeenCalled();
+    fireEvent.click(await screen.findByRole("button", { name: "Overwrite all" }));
+    await waitFor(() => expect(changed).toHaveBeenCalledOnce());
+    expect(appMocks.uploadFile).toHaveBeenCalledExactlyOnceWith("s1", "C:/local/same.txt", "/srv/site/same.txt", true);
+  });
+
   it("cannot apply session A's overwrite confirmation after switching to session B", async () => {
     const { rerender } = render(
       <TransferModal active={{ id: "session-a" }} locale="en" onClose={vi.fn()} />,
     );
 
-    const panels = document.querySelectorAll<HTMLElement>(".transfer-panel");
-    expect(panels).toHaveLength(2);
-    const localName = await within(panels[0]).findByText("same.txt");
-    fireEvent.click(localName.closest(".transfer-file-item")!);
+    const local = screen.getByRole("listbox", { name: "Local" });
+    const remote = screen.getByRole("listbox", { name: "Remote" });
+    await within(remote).findByRole("option", { name: "same.txt" });
+    fireEvent.click(await within(local).findByRole("option", { name: "same.txt" }));
     fireEvent.click(screen.getByTitle("Upload"));
 
     const staleOverwrite = await screen.findByRole("button", { name: "Overwrite all" });

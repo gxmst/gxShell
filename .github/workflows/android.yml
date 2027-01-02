@@ -3,10 +3,12 @@ name: android
 on:
   workflow_dispatch:
   push:
+    # GitHub skips path filters for tags. Only branch updates can trigger an APK.
+    branches:
+      - '**'
     paths:
       - 'mobile/**'
       - 'backend/backup/**'
-      - '.github/workflows/android.yml'
 
 jobs:
   build-apk:

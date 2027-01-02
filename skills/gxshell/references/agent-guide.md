@@ -112,7 +112,7 @@ current state export) so the change can be rolled back cleanly, and run a
 separate verification check afterwards rather than treating exit code 0 alone as
 proof of success.
 
-The user may explicitly enable **Full trust for 1 hour** in the profile editor.
+The user may explicitly enable full trust for 1 hour or until gxShell exits in the profile editor.
 During that window CLI / MCP commands in T1, T2 and T3 skip execution approvals
 and report `approval: "full-trust"`. Known host self-destruction is blocked,
 including critical-directory removal, disk destruction and fork bombs. A block

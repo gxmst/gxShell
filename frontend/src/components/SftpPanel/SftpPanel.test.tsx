@@ -4,8 +4,9 @@ import { types } from "../../../wailsjs/go/models";
 import type { AppContextMenu } from "../../hooks/useTerminal";
 import { SftpPanel } from "./SftpPanel";
 
-const mocks = vi.hoisted(() => ({ extract: vi.fn(), preview: vi.fn(), apply: vi.fn() }));
+const mocks = vi.hoisted(() => ({ extract: vi.fn(), preview: vi.fn(), apply: vi.fn(), rename: vi.fn() }));
 vi.mock("../../../wailsjs/go/app/App", () => ({
+  RenameRemoteFile: mocks.rename,
   ExtractRemoteArchive: mocks.extract,
   PreviewRemoteArchiveMerge: mocks.preview,
   ApplyRemoteArchiveMerge: mocks.apply,
@@ -31,6 +32,67 @@ function extractAction() {
 }
 
 beforeEach(() => { vi.clearAllMocks(); });
+
+it("shows the actual directory when Tab leaves an unsubmitted location", () => {
+  render(panel("s1"));
+  const address = screen.getByLabelText("Folder path");
+  const go = screen.getByRole("button", { name: "Refresh" });
+  fireEvent.change(address, { target: { value: "releases/other" } });
+  expect(go).toHaveAccessibleName("Go to folder");
+  fireEvent.blur(address, { relatedTarget: go });
+  expect(address).toHaveValue("releases/other");
+  fireEvent.blur(go, { relatedTarget: screen.getByLabelText("Filter files…") });
+  expect(address).toHaveValue("releases");
+  expect(go).toHaveAccessibleName("Refresh");
+  expect(refresh).not.toHaveBeenCalled();
+});
+
+it("does not send a late edit refresh to the active server after leaving the file drawer", async () => {
+  let finish!: () => void;
+  mocks.rename.mockReturnValueOnce(new Promise<void>(resolve => { finish = resolve; }));
+  const { unmount } = render(panel("s1"));
+  const list = screen.getByRole("grid");
+  fireEvent.keyDown(list, { key: "Home" });
+  fireEvent.keyDown(list, { key: "F2" });
+  const name = within(screen.getByRole("dialog")).getByRole("textbox");
+  fireEvent.change(name, { target: { value: "update.zip" } });
+  fireEvent.keyDown(name, { key: "Enter" });
+  expect(mocks.rename).toHaveBeenCalledOnce();
+  unmount();
+  render(panel("s2"));
+  await act(async () => finish());
+  expect(refresh).not.toHaveBeenCalled();
+});
+
+it("keeps the edited name in place on failure and submits just once per attempt", async () => {
+  let reject!: (reason: Error) => void;
+  mocks.rename.mockReturnValueOnce(new Promise((_, fail) => { reject = fail; })).mockResolvedValueOnce(undefined);
+  render(panel("s1"));
+  const list = screen.getByRole("grid");
+  fireEvent.keyDown(list, { key: "End" });
+  expect(screen.getByRole("row")).toHaveAttribute("aria-selected", "true");
+  fireEvent.keyDown(list, { key: "F2" });
+  const dialog = within(screen.getByRole("dialog"));
+  const name = dialog.getByRole("textbox");
+  expect(name).toHaveValue("release.zip");
+  fireEvent.change(name, { target: { value: "updated.zip" } });
+  fireEvent.keyDown(name, { key: "Enter", isComposing: true });
+  expect(mocks.rename).not.toHaveBeenCalled();
+  fireEvent.keyDown(name, { key: "Enter" });
+  fireEvent.keyDown(name, { key: "Enter" });
+  expect(mocks.rename).toHaveBeenCalledExactlyOnceWith("s1", "releases/release.zip", "releases/updated.zip");
+  expect(dialog.getByRole("button", { name: "Cancel" })).toBeDisabled();
+  await act(async () => reject(new Error("Already exists")));
+  expect(name).toHaveValue("updated.zip");
+  expect(name).toHaveAccessibleDescription("Already exists");
+  expect(name).toHaveFocus();
+  expect(refresh).not.toHaveBeenCalled();
+  fireEvent.change(name, { target: { value: "retry.zip" } });
+  expect(dialog.queryByRole("alert")).toBeNull();
+  await act(async () => fireEvent.click(dialog.getByRole("button", { name: "Rename file" })));
+  expect(refresh).toHaveBeenCalledExactlyOnceWith("releases");
+  expect(screen.queryByRole("dialog")).toBeNull();
+});
 
 it("keeps the extraction error visible and refreshes only after the new folder is published", async () => {
   mocks.extract.mockRejectedValueOnce(new Error("archive could not be read")).mockResolvedValueOnce(undefined);

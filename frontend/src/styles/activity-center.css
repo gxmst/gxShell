@@ -58,7 +58,8 @@
   width: min(420px, calc(100vw - 24px));
   max-height: min(680px, calc(100vh - 68px));
   flex-direction: column;
-  overflow: hidden;
+  overflow-y: auto;
+  overscroll-behavior: contain;
   border: 1px solid var(--border-strong);
   border-radius: var(--radius-md);
   background: color-mix(in srgb, var(--panel-raised) 96%, var(--bg));
@@ -138,6 +139,7 @@
 
 .activity-center-filters {
   position: relative;
+  flex: none;
   display: flex;
   gap: 4px;
   padding: 7px 10px 6px;
@@ -188,6 +190,7 @@
 .activity-center-list {
   min-height: 70px;
   overflow: auto;
+  overscroll-behavior: contain;
   animation: ui-enter var(--dur-panel) var(--ease-out);
 }
 
@@ -329,11 +332,10 @@
 
 @media (max-width: 620px) {
   .activity-center-panel {
-    top: 8px;
+    top: calc(var(--topbar-height) + 6px);
     right: 8px;
-    left: 8px;
-    width: auto;
-    max-height: calc(100vh - 16px);
+    width: min(420px, calc(100vw - 16px));
+    max-height: calc(100vh - var(--topbar-height) - 14px);
   }
 }
 

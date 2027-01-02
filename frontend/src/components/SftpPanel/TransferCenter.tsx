@@ -168,5 +168,5 @@ export function TransferCenter(props: {
       </div>
   );
   if (props.standalone) return content;
-  return <FloatingCard center initialLeft={props.initialLeft} initialTop={props.initialTop} width={420} onClose={props.onClose}>{content}</FloatingCard>;
+  return <FloatingCard locale={lang} center initialLeft={props.initialLeft} initialTop={props.initialTop} width={420} onClose={props.onClose}>{content}</FloatingCard>;
 }

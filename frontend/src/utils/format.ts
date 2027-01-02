@@ -1,6 +1,8 @@
 import { types } from "../../wailsjs/go/models";
 import { appThemes, terminalThemes } from "../constants";
 
+export const compareNames = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" }).compare;
+
 export function stateClass(state: string) {
   if (state === "connected") return "bg-ok";
   // Every in-flight state shares the pulsing amber dot. reconnecting and

@@ -28,7 +28,7 @@ export function MemoryCard({ sessionId, initialLeft, initialTop, locale, onClose
   const tone = (pct: number) => pct >= 85 ? "bad" : pct >= 60 ? "warn" : "ok";
 
   return (
-    <FloatingCard initialLeft={initialLeft} initialTop={initialTop} width={320} onClose={onClose}>
+    <FloatingCard locale={lang} initialLeft={initialLeft} initialTop={initialTop} width={320} onClose={onClose}>
       <div className="memcard-header">
         <MemoryStick size={14} className="text-accent" />
         <span className="text-[12px] font-semibold">{t(lang, "memoryDetail")}</span>

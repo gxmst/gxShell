@@ -1,9 +1,12 @@
-import { fireEvent, render } from '@testing-library/react';
+import { fireEvent, render, screen } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { TerminalArea } from './TerminalArea';
 import type { Tab } from '../../types';
 
 vi.mock('./TerminalStatusBar', () => ({ TerminalStatusBar: () => null }));
+vi.mock('../MarkdownViewer/MarkdownViewer', () => ({
+  default: ({ filePath }: { filePath: string }) => <textarea aria-label={filePath} />,
+}));
 
 describe('TerminalArea split dragging', () => {
   beforeEach(() => {
@@ -11,6 +14,23 @@ describe('TerminalArea split dragging', () => {
       configurable: true,
       value: vi.fn(),
     });
+  });
+
+  it('does not mount background local documents until first shown, then keeps their drafts', async () => {
+    const tabs = ['one.md', 'two.md', 'three.md'].map(filePath => ({
+      id: filePath, profileId: '', title: filePath, filePath, type: 'markdown' as const, state: 'connected',
+    }));
+    const props = { tabs, profiles: [], terminalHosts: { current: {} }, onActive: vi.fn(), onClose: vi.fn(),
+      onReconnect: vi.fn(), onNewConnection: vi.fn(), language: 'en' };
+    const view = render(<TerminalArea {...props} activeTab="one.md" />);
+    const editor = await screen.findByLabelText('one.md');
+    expect(screen.queryByLabelText('two.md')).toBeNull();
+    fireEvent.change(editor, { target: { value: 'unsaved' } });
+    view.rerender(<TerminalArea {...props} activeTab="two.md" />);
+    await screen.findByLabelText('two.md');
+    view.rerender(<TerminalArea {...props} activeTab="one.md" />);
+    expect(screen.getByLabelText('one.md')).toHaveValue('unsaved');
+    expect(screen.queryByLabelText('three.md')).toBeNull();
   });
 
   it('updates the grid live and commits split state only on pointer release', () => {

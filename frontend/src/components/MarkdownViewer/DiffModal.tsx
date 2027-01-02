@@ -1,4 +1,4 @@
-import { useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react";
+import { useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import clsx from "clsx";
 import { GitCompareArrows, History, Save } from "lucide-react";
 import { computeLineDiff, type DiffRows } from "../../utils/lineDiff";
@@ -87,6 +87,8 @@ export function DiffModal({
   allowBackupOption = false,
   defaultCreateBackup = true,
   confirmBusy = false,
+  confirmText,
+  actions,
   onConfirm,
   onClose,
 }: {
@@ -102,6 +104,8 @@ export function DiffModal({
   allowBackupOption?: boolean;
   defaultCreateBackup?: boolean;
   confirmBusy?: boolean;
+  confirmText?: string;
+  actions?: ReactNode;
   onConfirm?: (createBackup: boolean) => void;
   onClose: () => void;
 }) {
@@ -115,7 +119,7 @@ export function DiffModal({
   const identical = diff.added === 0 && diff.removed === 0 && !eolChanged;
 
   return (
-    <ModalShell className="diff-modal-shell" onClose={onClose} ariaLabel={title}>
+    <ModalShell className="diff-modal-shell" onClose={onClose} animateClose={!confirmBusy} ariaLabel={title}>
       <div className="diff-modal">
         <DialogHeader
           icon={mode === "restore" ? <History size={15} /> : <GitCompareArrows size={15} />}
@@ -148,9 +152,9 @@ export function DiffModal({
             </label>
           )}
           <div className="diff-footer-actions">
-            <button type="button" className="btn-secondary" disabled={confirmBusy} onClick={onClose}>
+            {actions ?? <button type="button" className="btn-secondary" disabled={confirmBusy} onClick={onClose}>
               {mode === "compare" ? t(locale, "close") : t(locale, "cancel")}
-            </button>
+            </button>}
             {mode !== "compare" && onConfirm && (
               <button
                 type="button"
@@ -159,7 +163,7 @@ export function DiffModal({
                 onClick={() => onConfirm(createBackup)}
               >
                 {mode === "restore" ? <History size={13} /> : <Save size={13} />}
-                <span>{mode === "restore" ? t(locale, "diffRestoreBackup") : t(locale, "diffConfirmSave")}</span>
+                <span>{confirmText || t(locale, mode === "restore" ? "diffRestoreBackup" : "diffConfirmSave")}</span>
               </button>
             )}
           </div>

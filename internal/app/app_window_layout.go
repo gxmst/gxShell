@@ -215,7 +215,9 @@ func (a *App) trackWindowLayout(win *application.WebviewWindow, minW, minH int, 
 		})
 	}
 	win.OnWindowEvent(events.Common.WindowRuntimeReady, initialize)
-	if key != "main" {
+	// The first window may be a reader. Before Run, InvokeSync would
+	// wait for the native event loop on the very thread starting it.
+	if a.desktopReady.Load() && win.Bounds().Width > 0 {
 		initialize(nil)
 	}
 	save := func(*application.WindowEvent) { application.InvokeSync(capture) }

@@ -67,6 +67,7 @@ bootstrapper. The script checks the installer version and copies the verified
 Windows x64 is the supported downloadable target. Branch pushes and pull
 requests run Windows verification, including mobile web and Go tests. Changes to
 the mobile app or shared backup package also trigger a separate Android debug APK
-build on push. For optional Linux and macOS checks,
+build on branch pushes. The Android workflow accepts manual runs. Release tags
+run only the Windows release workflow. For optional Linux and macOS checks,
 manually run `verify` with `cross_platform` enabled; those desktop builds remain
 compile-only CI artifacts until they receive runtime testing.

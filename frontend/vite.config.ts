@@ -19,6 +19,9 @@ const packageName = (id: string) => /^.*\/node_modules\/((?:@[^/]+\/)?[^/]+)\//.
 // https://vitejs.dev/config/
 export default defineConfig({
   plugins: [react()],
+  // A dependency discovered only by a lazy worker would reload the dev
+  // WebView on first use, dropping the active editor and its selection.
+  optimizeDeps: { include: ['@lezer/markdown'] },
   build: {
     // The only runtime is the WebView2 Chromium the app ships against, so the
     // default 'baseline-widely-available' target would downlevel syntax that

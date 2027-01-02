@@ -138,6 +138,18 @@ export function GetAiUsage():Promise<types.AiTokenUsage>;
 
 export function GetAppInfo():Promise<Record<string, string>>;
 
+export type MCPConnectionInfo = {
+  running: boolean;
+  authorizedCount: number | null;
+  url: string;
+  cliPath: string;
+  guidePath: string;
+  skillReadmePath: string;
+  codexConfig: string;
+  claudeConfig: string;
+};
+export function GetMCPConnectionInfo(): Promise<MCPConnectionInfo>;
+
 export function GetFirewallStatus(arg1:string):Promise<types.FirewallStatus>;
 
 export function GetLatestMetrics(arg1:string):Promise<types.Metrics>;
@@ -149,6 +161,8 @@ export function GetProfile(arg1:string):Promise<types.Profile>;
 export function GetSettings():Promise<types.AppSettings>;
 
 export function GetStartupFile():Promise<string>;
+export function GetReaderFile():Promise<string>;
+export function SetOpenMarkdownFiles(paths:string[]):Promise<void>;
 
 export function GetVersion():Promise<string>;
 
@@ -215,6 +229,25 @@ export function OpenRecordingsDir():Promise<void>;
 export function PingHost(arg1:string,arg2:number):Promise<types.NetworkPath>;
 
 export function ReadLocalFile(arg1:string):Promise<types.DocumentContent>;
+export interface MarkdownRevision { id: string; savedAt: string; size: number }
+export interface MarkdownAsset { path: string; size: number }
+export interface MarkdownHit { path: string; line: number; before: string; match: string; after: string }
+export interface MarkdownMatches { hits: MarkdownHit[]; skipped: number; limited: boolean }
+export function ListMarkdownHistory(path: string): Promise<MarkdownRevision[]>;
+export function ReadMarkdownHistory(path: string, id: string): Promise<types.DocumentContent>;
+export function ReadRemoteMarkdownDraft(): Promise<types.DocumentContent | null>;
+export function SaveRemoteMarkdownDraft(content: string, version: string): Promise<void>;
+export function DeleteRemoteMarkdownDraft(): Promise<void>;
+export function ListMarkdownImages(path: string): Promise<MarkdownAsset[]>;
+export function SearchMarkdownFolder(path: string, query: string): Promise<MarkdownMatches> & { cancel?: () => void };
+export function ExportMarkdownHTML(fileName: string, page: string): Promise<string>;
+export function RecreateMarkdownFile(path: string, content: string, encoding: string): Promise<types.DocumentSaveResult>;
+export function CreateMarkdownFile(content: string, copyOf: string, encoding?: string): Promise<string>;
+export function CheckLocalFileVersion(path: string, version: string): Promise<boolean>;
+export function SaveMarkdownImage(path: string, mime: string, base64: string): Promise<string>;
+export function ReadMarkdownDraft(path: string): Promise<types.DocumentContent | null>;
+export function SaveMarkdownDraft(path: string, content: string, version: string): Promise<void>;
+export function DeleteMarkdownDraft(path: string): Promise<void>;
 
 export function ReadLocalMarkdownResourceDataURL(arg1:string,arg2:string):Promise<string>;
 

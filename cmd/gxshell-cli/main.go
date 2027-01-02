@@ -818,7 +818,7 @@ func listServers(opts cliOptions) {
 	servers, ok := result["servers"].([]any)
 	if !ok || len(servers) == 0 {
 		fmt.Println("No CLI-enabled servers configured.")
-		fmt.Println("Enable CLI access on a server profile in gxShell first.")
+		fmt.Println("Select Allow external AI access on a server profile in gxShell first.")
 		return
 	}
 

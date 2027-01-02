@@ -95,7 +95,7 @@ func TestApprovalPanelMaskDeniesUnnamedItems(t *testing.T) {
 func TestCliBatchPanelApprovesSubset(t *testing.T) {
 	app := NewApp()
 	app.ctx.Set(context.Background())
-	app.cliApprovalDelay = time.Millisecond
+	app.cliApprovalDelay = time.Minute
 	h := newApprovalPanelHarness(app)
 
 	commands := []string{"uptime", "mkdir -p /srv/app", "rm -rf /srv/app/old"}
@@ -109,6 +109,23 @@ func TestCliBatchPanelApprovesSubset(t *testing.T) {
 		}(i, command)
 	}
 
+	// Flush only after every goroutine has entered this batch. A short
+	// timer can otherwise split the batch on a loaded test runner.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		app.cliApprovalMu.Lock()
+		batch := app.cliApprovals["prod-web"]
+		ready := batch != nil && len(batch.requests) == len(commands)
+		app.cliApprovalMu.Unlock()
+		if ready {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("commands did not join the batch")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	go app.flushCliApprovalBatch("prod-web")
 	req := h.nextRequest(t)
 	if len(req.Items) != len(commands) {
 		t.Fatalf("the panel carried %d items, want %d", len(req.Items), len(commands))

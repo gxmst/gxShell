@@ -1,6 +1,7 @@
 import { AlertTriangle } from "lucide-react";
 import { DialogHeader, ModalShell, ModalDismissButton } from "./ModalShell";
 import { t } from "../../i18n";
+import { DiffModal } from "../MarkdownViewer/DiffModal";
 
 /**
  * Shown when a save finds the file on disk no longer matches what the editor
@@ -14,12 +15,16 @@ import { t } from "../../i18n";
 export function DocumentConflictDialog({
   locale = "en",
   busy,
+  missing = false,
+  comparison,
   onReload,
   onOverwrite,
   onKeepEditing,
 }: {
   locale?: string;
   busy: boolean;
+  missing?: boolean;
+  comparison?: { oldText: string; oldEol: string; newText: string; newEol: string };
   /** Discard the draft and take the version now on disk. */
   onReload: () => void;
   /** Write the draft over the version now on disk. */
@@ -27,21 +32,31 @@ export function DocumentConflictDialog({
   /** Close the dialog and leave the draft alone. */
   onKeepEditing: () => void;
 }) {
+  const title = t(locale, missing ? "mdFileMissing" : "documentConflictTitle");
+  const close = () => { if (!busy) onKeepEditing(); };
+  const actions = (
+    <>
+      <ModalDismissButton className="btn-secondary" disabled={busy}>
+        {t(locale, "documentConflictKeepEditing")}
+      </ModalDismissButton>
+      {!missing && <button className="btn-secondary" disabled={busy} onClick={onReload}>
+        {t(locale, "documentConflictReload")}
+      </button>}
+      <button className="btn-danger" disabled={busy} onClick={onOverwrite}>
+        {busy ? t(locale, "loading") : t(locale, missing ? "mdRecreateFile" : "documentConflictOverwrite")}
+      </button>
+    </>
+  );
+  if (comparison) {
+    return <DiffModal mode="compare" title={title} locale={locale}
+      leftLabel={t(locale, "markdownDiskVersion")} rightLabel={t(locale, "diffDraft")}
+      {...comparison} confirmBusy={busy} actions={actions} onClose={close} />;
+  }
   return (
-    <ModalShell onClose={() => { if (!busy) onKeepEditing(); }} animateClose={!busy} compact ariaLabel={t(locale, "documentConflictTitle")}>
-      <DialogHeader icon={<AlertTriangle size={15} />} title={t(locale, "documentConflictTitle")} />
-      <div className="dialog-body-copy">{t(locale, "documentConflictBody")}</div>
-      <div className="dialog-footer">
-        <ModalDismissButton className="btn-secondary" disabled={busy}>
-          {t(locale, "documentConflictKeepEditing")}
-        </ModalDismissButton>
-        <button className="btn-secondary" disabled={busy} onClick={onReload}>
-          {t(locale, "documentConflictReload")}
-        </button>
-        <button className="btn-danger" disabled={busy} onClick={onOverwrite}>
-          {busy ? t(locale, "loading") : t(locale, "documentConflictOverwrite")}
-        </button>
-      </div>
+    <ModalShell onClose={close} animateClose={!busy} compact ariaLabel={title}>
+      <DialogHeader icon={<AlertTriangle size={15} />} title={title} />
+      <div className="dialog-body-copy">{t(locale, missing ? "mdFileMissingBody" : "documentConflictBody")}</div>
+      <div className="dialog-footer">{actions}</div>
     </ModalShell>
   );
 }

@@ -37,6 +37,22 @@ func EmitToWindow(ctx context.Context, name string, data any) {
 		w.DispatchWailsEvent(&application.CustomEvent{Name: name, Data: data})
 	}
 }
+
+// Run keeps the native close and application shutdown phases in order.
+func Run(host *application.App, stopListening func()) error {
+	err := host.Run()
+	// The owning thread can no longer receive forwarding messages.
+	stopListening()
+	if runtime.GOOS == "windows" && err == nil {
+		// Wails 3.1 posts WM_QUIT when the last HWND closes, bypassing
+		// App.cleanup. We're still on the owning thread, so Quit runs the
+		// shutdown hooks and removes the tray synchronously. Wails guards
+		// cleanup if an application-level quit already ran it.
+		host.Quit()
+	}
+	return err
+}
+
 func Quit(ctx context.Context) {
 	if MainWindow(ctx) == nil {
 		return
@@ -45,6 +61,7 @@ func Quit(ctx context.Context) {
 	if runtime.GOOS == "windows" {
 		// Closing through WM_CLOSE lets every WebView2 controller finish its
 		// native teardown while the UI message pump is still running.
+		// Run finishes the application-level quit on the owning thread.
 		for _, w := range host.Window.GetAll() {
 			w.Close()
 		}

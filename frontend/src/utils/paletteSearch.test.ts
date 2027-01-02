@@ -95,7 +95,10 @@ describe("paletteSearch", () => {
     expect(parseQuickConnectTarget("not-a-target")).toBeNull();
     expect(parseQuickConnectTarget("root@host:70000")).toBeNull();
     expect(parseQuickConnectTarget("root@host:0")).toBeNull();
-    expect(parseQuickConnectTarget("root@2001:db8::1")).toBeNull();
+    expect(parseQuickConnectTarget("root@2001:db8::1")).toEqual({ username: "root", host: "2001:db8::1", port: 22 });
+    expect(parseQuickConnectTarget("alice@corp.com@[fe80::1%eth0]:2222")).toEqual({ username: "alice@corp.com", host: "fe80::1%eth0", port: 2222 });
+    expect(parseQuickConnectTarget("DOMAIN\\admin@host")).toEqual({ username: "DOMAIN\\admin", host: "host", port: 22 });
+    expect(parseQuickConnectTarget("root@2001::db8::1")).toBeNull();
     expect(parseQuickConnectTarget("bad user@host")).toBeNull();
   });
 });

@@ -1,24 +1,26 @@
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { CloseConnectionWindow, GetWindowApproval, OpenRemoteDocumentWindow, RegisterConnectionWindow, ResolveCliApproval, ResolveRemoteDocumentSession } from "../../../wailsjs/go/app/App";
 import { EventsOn } from "../../../wailsjs/runtime/runtime";
-import type { CliApprovalPanelRequest } from "../../types";
+import type { CliApprovalPanelRequest, ToastTone } from "../../types";
 import { t } from "../../i18n";
 import { useRenderedLinkGuard } from "../../hooks/useRenderedLinkGuard";
 import { useSubWindowSettings } from "../../hooks/useSubWindowSettings";
 import { useWindowReveal } from "../../hooks/useWindowReveal";
 import { CliApprovalPanel } from "../CliApprovalPanel/CliApprovalPanel";
 import { UnsavedChangesDialog } from "../modals/UnsavedChangesDialog";
+import { useToasts } from "../../hooks/useToasts";
+import { ToastStack } from "../ToastStack";
 import "./native-terminal.css";
 
 const MarkdownViewer = lazy(() => import("../MarkdownViewer/MarkdownViewer"));
 
-function ApprovalWindow({ lang, notify, onReady }: { lang: string; notify: (message: string) => void; onReady: () => void }) {
+function ApprovalWindow({ lang, notify, onReady }: { lang: string; notify: (message: string, tone?: ToastTone) => void; onReady: () => void }) {
   const [request, setRequest] = useState<CliApprovalPanelRequest>();
   useEffect(() => {
     let live = true;
     void GetWindowApproval()
       .then(value => { if (live) setRequest(value); })
-      .catch(error => { if (live) notify(String(error)); })
+      .catch(error => { if (live) notify(String(error), "error"); })
       .finally(() => { if (live) onReady(); });
     return () => { live = false; };
   }, [notify, onReady]);
@@ -29,8 +31,8 @@ function ApprovalWindow({ lang, notify, onReady }: { lang: string; notify: (mess
 
 type RemoteDocument = { sessionId: string; path: string; profileId: string };
 
-function DocumentWindow({ doc, lang, notify, onReady }: { doc: RemoteDocument; lang: string; notify: (message: string) => void; onReady: () => void }) {
-  const draft = useRef<{ save: () => Promise<boolean> } | null>(null);
+function DocumentWindow({ doc, lang, notify, onReady }: { doc: RemoteDocument; lang: string; notify: (message: string, tone?: ToastTone) => void; onReady: () => void }) {
+  const draft = useRef<{ save: () => Promise<boolean>; discard?: () => Promise<void> } | null>(null);
   const [sessionId, setSessionId] = useState(doc.sessionId);
   const sessionRevision = useRef(0);
   const resolveSession = useCallback(async (publish = true) => {
@@ -45,7 +47,7 @@ function DocumentWindow({ doc, lang, notify, onReady }: { doc: RemoteDocument; l
   useEffect(() => {
     let live = true;
     const refresh = () => {
-      void resolveSession().catch(error => { if (live) notify(String(error)); });
+      void resolveSession().catch(error => { if (live) notify(String(error), "error"); });
     };
     // The window may still be booting when the replacement connects. Check
     // once after subscribing, and again immediately before every save.
@@ -57,7 +59,7 @@ function DocumentWindow({ doc, lang, notify, onReady }: { doc: RemoteDocument; l
   }, [doc.profileId, notify, resolveSession]);
 
   const [confirmClose, setConfirmClose] = useState(false);
-  const close = useCallback(() => { void CloseConnectionWindow().catch(err => notify(String(err))); }, [notify]);
+  const close = useCallback(() => { void CloseConnectionWindow().catch(err => notify(String(err), "error")); }, [notify]);
   const requestClose = useCallback(() => {
     if (draft.current) setConfirmClose(true);
     else close();
@@ -69,10 +71,10 @@ function DocumentWindow({ doc, lang, notify, onReady }: { doc: RemoteDocument; l
 
   useEffect(() => {
     const off = EventsOn("connection:close-requested", requestClose);
-    void RegisterConnectionWindow().catch(error => notify(String(error)));
+    void RegisterConnectionWindow().catch(error => notify(String(error), "error"));
     return off;
   }, [notify, requestClose]);
-  const blocked = useCallback(() => notify(t(lang, "linkBlocked")), [lang, notify]);
+  const blocked = useCallback(() => notify(t(lang, "linkBlocked"), "warning"), [lang, notify]);
   useRenderedLinkGuard(blocked);
 
   return <>
@@ -81,13 +83,13 @@ function DocumentWindow({ doc, lang, notify, onReady }: { doc: RemoteDocument; l
         <MarkdownViewer source="remote" sessionId={sessionId} remotePath={doc.path} active visible locale={lang}
           resolveRemoteSession={resolveSession}
           readingIdentity={JSON.stringify(["remote", doc.profileId || doc.sessionId, doc.path])}
-          onDirtyChange={(dirty, save) => { draft.current = dirty ? { save } : null; }}
+          onDirtyChange={(dirty, save, discard) => { draft.current = dirty ? { save, discard } : null; }}
           onNotify={notify} onClose={requestClose} onOpenMarkdownFile={target => {
-            if (target.source === "remote") void OpenRemoteDocumentWindow(target.sessionId, target.path).catch(err => notify(String(err)));
+            if (target.source === "remote") void OpenRemoteDocumentWindow(target.sessionId, target.path).catch(err => notify(String(err), "error"));
           }} />
       </Suspense>
     </div>
-    {confirmClose && <UnsavedChangesDialog title={doc.path} locale={lang} onCancel={() => setConfirmClose(false)} onDiscard={close}
+    {confirmClose && <UnsavedChangesDialog title={doc.path} locale={lang} onCancel={() => setConfirmClose(false)} onDiscard={async () => { await draft.current?.discard?.(); close(); }}
       onSave={async () => {
         const saved = await draft.current?.save() ?? true;
         if (saved) close();
@@ -98,9 +100,9 @@ function DocumentWindow({ doc, lang, notify, onReady }: { doc: RemoteDocument; l
 }
 
 export function WorkspaceWindow({ document }: { document?: RemoteDocument }) {
-  const [notice, setNotice] = useState("");
+  const { notify, toasts, dismissToast, setToastsPaused } = useToasts({ attentionDurationMs: 9000 });
   const [contentReady, setContentReady] = useState(false);
-  const onError = useCallback((message: string) => setNotice(message), []);
+  const onError = useCallback((message: string) => notify(message, "error"), [notify]);
   const { themeName, language: lang } = useSubWindowSettings(onError);
   const markReady = useCallback(() => setContentReady(true), []);
 
@@ -110,10 +112,10 @@ export function WorkspaceWindow({ document }: { document?: RemoteDocument }) {
     <div className="app-shell native-workspace" data-theme={themeName} data-window-entered={entered ? "true" : "false"}>
       <div className="window-stage">
         {document
-          ? <DocumentWindow doc={document} lang={lang} notify={setNotice} onReady={markReady} />
-          : <ApprovalWindow lang={lang} notify={setNotice} onReady={markReady} />}
+          ? <DocumentWindow doc={document} lang={lang} notify={notify} onReady={markReady} />
+          : <ApprovalWindow lang={lang} notify={notify} onReady={markReady} />}
       </div>
-      {notice && <button className="native-terminal-notice" onClick={() => setNotice("")}>{notice}</button>}
+      <ToastStack toasts={toasts} onDismiss={dismissToast} onPauseChange={setToastsPaused} locale={lang} />
     </div>
   );
 }

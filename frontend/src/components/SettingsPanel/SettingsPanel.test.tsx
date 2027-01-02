@@ -1,11 +1,15 @@
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { GetMCPConnectionInfo } from "../../../wailsjs/go/app/App";
 import { types } from "../../../wailsjs/go/models";
+import { EventsOn } from "../../../wailsjs/runtime/runtime";
+import { writeClipboardText } from "../../utils/clipboard";
 import { SettingsPanel } from "./SettingsPanel";
 
 vi.mock("../../../wailsjs/go/app/App", () => ({
   CheckForUpdate: vi.fn(() => Promise.resolve(null)),
   ExportHistory: vi.fn(() => Promise.resolve()),
+  GetMCPConnectionInfo: vi.fn(),
   GetVersion: vi.fn(() => Promise.resolve("1.8.4")),
   IsTextContextMenuRegistered: vi.fn(() => Promise.resolve(false)),
   RegisterTextContextMenu: vi.fn(() => Promise.resolve()),
@@ -26,7 +30,10 @@ vi.mock("../../../wailsjs/go/app/App", () => ({
 
 vi.mock("../../../wailsjs/runtime/runtime", () => ({
   BrowserOpenURL: vi.fn(),
+  EventsOn: vi.fn(() => () => {}),
 }));
+
+vi.mock("../../utils/clipboard", () => ({ writeClipboardText: vi.fn() }));
 
 function makeSettings() {
   return new types.AppSettings({
@@ -60,6 +67,116 @@ function pendingSave() {
   const onSave = vi.fn((_next: types.AppSettings) => new Promise<types.AppSettings>(resolve => { complete = resolve; }));
   return { onSave, finish: (saved: types.AppSettings) => act(async () => complete(saved)) };
 }
+
+describe("AI connection prompt", () => {
+  const cliPath = "C:\\Program Files\\本机\\CLI\\gxshell-cli.exe";
+  const url = "http://127.0.0.1:56789/mcp";
+  const guidePath = "C:\\Program Files\\本机\\CLI\\agent-guide.md";
+  const info = {
+    cliPath, url, guidePath, running: true, authorizedCount: 2,
+    skillReadmePath: "skills/README.md", codexConfig: "TOML config", claudeConfig: "JSON config",
+  };
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.mocked(GetMCPConnectionInfo).mockResolvedValue(info);
+    vi.mocked(writeClipboardText).mockResolvedValue(undefined);
+  });
+
+  it.each([
+    { standalone: true, lang: "zh-CN", label: "复制 AI 接入提示词", limit: "不要执行远程命令" },
+    { standalone: false, lang: "en", label: "Copy AI connection prompt", limit: "Do not run remote commands" },
+  ])("copies only public connection details on demand ($lang)", async ({ standalone, lang, label, limit }) => {
+    const onNotify = vi.fn();
+    const onSave = vi.fn();
+    render(<SettingsPanel standalone={standalone} initialCategory="security" settings={makeSettings()} language={lang}
+      onSave={onSave} onOpenData={vi.fn()} dataDir="private-data-dir" onNotify={onNotify} />);
+    expect(screen.queryByRole("button", { name: label })).toBeNull();
+    fireEvent.click(screen.getByLabelText(/启用 AI 接入|Enable AI access/));
+    expect(writeClipboardText).not.toHaveBeenCalled();
+    fireEvent.click(await screen.findByRole("button", { name: label }));
+    await waitFor(() => expect(onNotify).toHaveBeenCalledWith(expect.any(String), "success"));
+    const prompt = vi.mocked(writeClipboardText).mock.calls[0][0];
+    for (const part of [cliPath, url, guidePath, "gxshell_list_servers", "list --json", "gxshell Skill", limit]) {
+      expect(prompt).toContain(part);
+    }
+    expect(prompt).toMatch(/仅当没有发现|Only if no gxShell MCP tools/);
+    expect(prompt).toMatch(/不要切换方式重试|Do not switch methods to retry/);
+    expect(prompt).not.toContain(info.codexConfig);
+    expect(prompt).not.toContain(info.claudeConfig);
+    expect(prompt).not.toMatch(/private-data-dir|cli_token|Authorization:|Bearer |\{cliPath\}/);
+    expect(onSave).not.toHaveBeenCalled();
+  });
+
+  it("copies a prompt for an existing MCP client when the CLI is missing", async () => {
+    vi.mocked(GetMCPConnectionInfo).mockResolvedValueOnce({ ...info, cliPath: "", guidePath: "" });
+    const onNotify = vi.fn();
+    const settings = makeSettings();
+    settings.cliServerEnabled = true;
+    render(<SettingsPanel standalone initialCategory="security" settings={settings} language="en"
+      onSave={vi.fn()} onOpenData={vi.fn()} dataDir="" onNotify={onNotify} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Copy AI connection prompt" }));
+    await waitFor(() => expect(onNotify).toHaveBeenCalledWith(expect.stringContaining("CLI not found"), "info"));
+    const prompt = vi.mocked(writeClipboardText).mock.calls[0][0];
+    expect(prompt).toContain(url);
+    expect(prompt).toContain("gxshell_list_servers");
+    expect(prompt).not.toContain("list --json");
+  });
+
+  it("reports clipboard errors without exposing the underlying error", async () => {
+    vi.mocked(writeClipboardText).mockRejectedValueOnce(new Error("internal details"));
+    const onNotify = vi.fn();
+    const settings = makeSettings();
+    settings.cliServerEnabled = true;
+    render(<SettingsPanel standalone initialCategory="security" settings={settings} language="zh-CN"
+      onSave={vi.fn()} onOpenData={vi.fn()} dataDir="" onNotify={onNotify} />);
+    fireEvent.click(await screen.findByRole("button", { name: "复制 AI 接入提示词" }));
+    await waitFor(() => expect(onNotify).toHaveBeenCalledWith("复制失败", "error"));
+  });
+
+  it("distinguishes the saved switch from live status and refreshes the count on profile changes", async () => {
+    vi.mocked(GetMCPConnectionInfo).mockResolvedValueOnce({ ...info, running: false, authorizedCount: 0 });
+    const settings = makeSettings();
+    settings.cliServerEnabled = true;
+    render(<SettingsPanel standalone initialCategory="security" settings={settings} language="zh-CN"
+      onSave={vi.fn()} onOpenData={vi.fn()} dataDir="" />);
+    expect(await screen.findByText("本机服务未运行")).toBeVisible();
+    expect(screen.getByText("已授权 0 台服务器")).toBeVisible();
+    expect(screen.getByText(/编辑要开放的服务器/)).toBeVisible();
+    const refresh = vi.mocked(EventsOn).mock.calls.find(([name]) => name === "profiles:changed")![1];
+    await act(async () => { refresh(); });
+    expect(await screen.findByText("本机服务运行中")).toBeVisible();
+    expect(screen.getByText("已授权 2 台服务器")).toBeVisible();
+    fireEvent.click(screen.getByLabelText(/启用 AI 接入/));
+    expect(screen.getByText(/服务仍在运行/)).toBeVisible();
+    expect(screen.queryByText("复制 AI 接入提示词")).toBeNull();
+  });
+
+  it("keeps MCP options collapsed and copies the selected snippet or endpoint", async () => {
+    const settings = makeSettings();
+    settings.cliServerEnabled = true;
+    render(<SettingsPanel standalone initialCategory="security" settings={settings} language="en"
+      onSave={vi.fn()} onOpenData={vi.fn()} dataDir="" />);
+    const advanced = await screen.findByText("Advanced settings");
+    expect(advanced.closest("details")).not.toHaveAttribute("open");
+    fireEvent.click(advanced);
+    expect(screen.getByText(guidePath)).toBeVisible();
+    expect(screen.getByText(info.skillReadmePath)).toBeVisible();
+    for (const [name, value] of [["Copy Codex config", info.codexConfig], ["Copy Claude Code config", info.claudeConfig], ["Copy HTTP URL", url]]) {
+      fireEvent.click(screen.getByRole("button", { name }));
+      expect(writeClipboardText).toHaveBeenLastCalledWith(value);
+    }
+  });
+
+  it("does not invent a guide location when the local docs are missing", async () => {
+    vi.mocked(GetMCPConnectionInfo).mockResolvedValueOnce({ ...info, guidePath: "" });
+    const settings = makeSettings();
+    settings.cliServerEnabled = true;
+    render(<SettingsPanel standalone initialCategory="security" settings={settings} language="en"
+      onSave={vi.fn()} onOpenData={vi.fn()} dataDir="" />);
+    fireEvent.click(await screen.findByRole("button", { name: "Copy AI connection prompt" }));
+    expect(writeClipboardText).toHaveBeenCalledWith(expect.stringContaining("ask me for the guide location"));
+  });
+});
 
 describe("SettingsPanel saving", () => {
   it.each([true, false])("accepts the normalized receipt when its event arrives first (standalone=%s)", async standalone => {
@@ -173,6 +290,36 @@ describe("SettingsPanel standalone two-column layout", () => {
     vi.clearAllMocks();
   });
 
+  it("finds KeepAlive in Chinese, accepts IME input, and returns focus to search on Escape", async () => {
+    render(<SettingsPanel standalone settings={makeSettings()} language="zh-CN" onSave={vi.fn()} onOpenData={vi.fn()} dataDir="" />);
+    fireEvent.keyDown(window, { key: "f", ctrlKey: true });
+    const search = screen.getByLabelText("搜索");
+    expect(search).toHaveFocus();
+    fireEvent.change(search, { target: { value: "Keep Alive" } });
+    const interval = await screen.findByLabelText(/SSH 心跳保活/);
+    expect(interval.closest(".settings-card")).not.toHaveClass("settings-card-hidden");
+    fireEvent.keyDown(search, { key: "Enter", isComposing: true });
+    expect(search).toHaveFocus();
+    fireEvent.keyDown(search, { key: "Enter" });
+    expect(interval).toHaveFocus();
+    fireEvent.keyDown(interval, { key: "Escape" });
+    expect(search).toHaveFocus();
+    expect(search).toHaveValue("");
+    expect(screen.getByRole("tab", { name: "外观" })).toHaveAttribute("aria-selected", "true");
+  });
+
+  it("reveals the invalid rule even when saving from another category", async () => {
+    const onSave = vi.fn();
+    render(<SettingsPanel standalone settings={makeSettings()} language="zh-CN" onSave={onSave} onOpenData={vi.fn()} dataDir="" />);
+    fireEvent.keyDown(screen.getByRole("tab", { name: "外观" }), { key: "ArrowDown" });
+    fireEvent.click(screen.getByTitle("添加规则"));
+    fireEvent.click(screen.getByRole("tab", { name: "外观" }));
+    fireEvent.keyDown(document.body, { key: "s", ctrlKey: true });
+    await waitFor(() => expect(screen.getByLabelText("匹配内容")).toHaveFocus());
+    expect(screen.getByLabelText("匹配内容")).toHaveAccessibleDescription("请填写匹配内容");
+    expect(onSave).not.toHaveBeenCalled();
+  });
+
   it("preserves local edits when a layout or another terminal field changes outside the window", async () => {
     const settings = makeSettings();
     const onSave = vi.fn(async (_next: types.AppSettings) => undefined);
@@ -235,7 +382,8 @@ describe("SettingsPanel standalone two-column layout", () => {
 
     // Starts on Appearance with two-column navigation rail.
     expect(screen.getByRole("tab", { name: "Appearance" })).toHaveAttribute("aria-selected", "true");
-    expect(screen.getByRole("list", { name: "Theme" })).toBeInTheDocument();
+    expect(screen.getByRole("group", { name: "Theme" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Dark" })).toHaveAttribute("aria-pressed", "true");
     fireEvent.click(screen.getByLabelText(/Reduce interface animations/i));
 
     // Switch to Credential vault and filter credentials without endless scrolling.

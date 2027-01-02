@@ -1,0 +1,60 @@
+.file-entry-icon {
+  flex: none;
+  color: var(--muted);
+  stroke-width: 1.7;
+}
+
+.file-entry-icon[data-kind="folder"] {
+  color: color-mix(in srgb, #dc9421 80%, var(--text));
+  fill: color-mix(in srgb, #ffc55a 86%, var(--panel-raised));
+  stroke-width: 1.4;
+}
+.file-entry-icon:is([data-kind="text"], [data-kind="code"], [data-kind="json"]) { color: var(--accent); }
+.file-entry-icon:is([data-kind="terminal"], [data-kind="sheet"]) { color: var(--ok); }
+.file-entry-icon:is([data-kind="image"], [data-kind="video"]) { color: color-mix(in srgb, #a16bea 80%, var(--text)); }
+.file-entry-icon[data-kind="archive"] { color: color-mix(in srgb, #d08b41 80%, var(--text)); }
+.file-entry-icon[data-kind="pdf"] { color: color-mix(in srgb, #e05d55 84%, var(--text)); }
+
+.file-entry-name,
+.file-entry-name > span:first-child {
+  display: block;
+  min-width: 0;
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.file-entry-name {
+  color: var(--text);
+  font-size: var(--text-md);
+  font-weight: 450;
+  line-height: 1.4;
+  text-align: left;
+}
+.file-entry-name:has(> span) { display: flex; }
+.file-entry-name > span:first-child { flex: 0 1 auto; }
+.file-entry-name > span:last-child { flex: none; }
+
+.directory-error {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  color: var(--text);
+  background: color-mix(in srgb, var(--bad) 7%, var(--panel-raised));
+  font-size: var(--text-sm);
+  line-height: 1.45;
+}
+
+.directory-error > div {
+  min-width: 0;
+  flex: 1;
+  max-height: clamp(34px, 12vh, 86px);
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+.directory-error strong { color: var(--bad); }
+.directory-error button { flex: none; min-height: 26px; padding: 3px 9px; }

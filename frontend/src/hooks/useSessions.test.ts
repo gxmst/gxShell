@@ -47,6 +47,7 @@ vi.mock("../../wailsjs/go/app/App", () => ({
   OpenRecentTextFile: vi.fn(),
   RestoreTextFiles: vi.fn().mockResolvedValue([]),
   SelectTextFile: vi.fn(),
+  SetOpenMarkdownFiles: vi.fn(),
 }));
 
 const makeProfile = (id: string) => new types.Profile({

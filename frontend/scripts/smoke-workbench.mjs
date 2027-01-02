@@ -80,6 +80,8 @@ try {
         networkRxPerSec: 21900, networkTxPerSec: 19800, loadAverage: '0.10 0.08 0.04',
       }),
       ListLogFiles: () => [], ListSessionLogFiles: () => [{ name: '2026-09-08-web-01.log', size: 1234, modTime: new Date().toISOString() }], ReadSessionLogFile: () => '[2026-09-08] session log entry',
+      LocalHomeDir: () => '/home/smoke',
+      ListLocalDir: dir => [{ name: 'notes.txt', path: dir + '/notes.txt', isDir: false, size: 128 }],
       ListRemoteDir: (_id, path) => {
         window.smokeRemoteReads = (window.smokeRemoteReads || 0) + 1;
         return ['.cache', '.config', '.docker', '.ssh', 'application-production.yaml', 'README.md'].map((name, i) => ({ name, path: `${path}/${name}`, isDir: i < 4, size: 2048, modTime: '2026-09-28T10:00:00Z' }));
@@ -130,8 +132,8 @@ try {
   page.on('console', (message) => { if (message.type() === 'error' && /Maximum update|Cannot update|ErrorBoundary/.test(message.text())) errors.push(message.text()); });
   await page.goto(server.resolvedUrls.local[0]);
   await page.locator('.xterm').first().waitFor();
-  // Long server names must yield to all four hover controls at both sidebar
-  // limits, without hiding the address or overlapping adjacent buttons.
+  // Hover actions must leave the center of a narrow server row clickable.
+  // The row itself connects, so only the duplicate play button can collapse.
   for (const width of [240, 328, 480]) {
     const grip = page.getByRole('separator', { name: '调整侧栏宽度', exact: true });
     await grip.focus();
@@ -139,17 +141,22 @@ try {
     for (let value = 240; value < width; value += 16) await page.keyboard.press('ArrowRight');
     const row = page.locator('.server-row').filter({ hasText: 'maintenance-connection-web-01' }).first();
     await row.hover();
-    assert(await row.evaluate((node) => {
+    assert(await row.evaluate((node, width) => {
       const bounds = node.getBoundingClientRect();
       const list = node.closest('.server-list').getBoundingClientRect();
-      const buttons = [...node.querySelectorAll('.row-actions button')].map((button) => button.getBoundingClientRect());
+      const actions = [...node.querySelectorAll('.row-actions button')];
+      const buttons = actions.filter(button => button.getClientRects().length).map(button => button.getBoundingClientRect());
+      const row = node.querySelector('.server-row-main');
+      const hit = row.getBoundingClientRect();
+      const center = document.elementFromPoint(hit.x + hit.width / 2, hit.y + hit.height / 2);
       const title = node.querySelector('.server-title-line').getBoundingClientRect();
       const address = node.querySelector('.server-subtitle').getBoundingClientRect();
-      return bounds.right <= list.right + 1 && buttons.length === 4 && buttons.every((box, index) =>
+      return bounds.right <= list.right + 1 && row.contains(center) && actions.length === 4 &&
+        buttons.length === (width === 240 ? 3 : 4) && buttons.every((box, index) =>
         box.width >= 24 && box.left >= bounds.left && box.right <= bounds.right &&
         box.bottom <= address.top + 1 && (!index || box.left >= buttons[index - 1].right)) &&
         title.right - parseFloat(window.getComputedStyle(node.querySelector('.server-title-line')).paddingRight) <= buttons[0].left;
-    }), `Server controls overlap at sidebar width ${width}`);
+    }, width), `Server controls overlap at sidebar width ${width}`);
     await page.screenshot({ path: join(out, `server-actions-${width}.png`), animations: 'disabled' });
   }
   if (process.argv.includes('--runbooks')) {
@@ -288,12 +295,16 @@ try {
     console.log(JSON.stringify({ status: 'passed', mode: production ? 'production' : 'development', screenshots: out, layoutMeasurements, checks: ['seven mixed-length titles', 'equal-width tab slots and readable labels', 'complete tab picker with keyboard selection', 'arrow navigation preserves focus', 'title bar drag and button hit areas'] }));
   } else if (process.argv.includes('--vault')) {
     await page.getByRole('button', { name: '设置', exact: true }).click();
-    const vault = page.locator('.settings-card').filter({ has: page.getByText('凭据库', { exact: true }) });
+    await page.waitForFunction(() => window.smokeWindowRequest?.kind === 'settings');
+    page = await context.newPage();
+    page.on('pageerror', error => errors.push(String(error)));
+    await page.goto(new URL('?settings', server.resolvedUrls.local[0]).href);
+    await page.getByRole('tab', { name: '凭据与密钥库', exact: true }).click();
+    const vault = page.locator('.settings-card[data-category="vault"]');
     await vault.getByRole('button', { name: '添加凭据', exact: true }).waitFor();
-    for (const width of [240, 328, 480]) {
-      const grip = page.getByRole('separator', { name: '调整侧栏宽度', exact: true });
-      await grip.focus(); await page.keyboard.press('Home');
-      for (let value = 240; value < width; value += 16) await page.keyboard.press('ArrowRight');
+    await vault.locator('.named-secret-row').first().waitFor();
+    for (const width of [440, 640, 980]) {
+      await page.setViewportSize({ width, height: 660 });
       await vault.scrollIntoViewIfNeeded();
       assert(await vault.locator('.named-secret-row').evaluateAll((rows) => rows.every((row) => {
         const box = row.getBoundingClientRect();
@@ -340,6 +351,25 @@ try {
     await page.getByRole('button', { name: '文件', exact: true }).click();
     await page.locator('.sftp-file-row').first().waitFor();
     assert.equal(await page.evaluate(() => window.smokeRemoteReads), reads, 'Switching drawers refetched a fresh directory');
+    const grid = page.getByRole('grid', { name: '远程文件' });
+    await grid.press('End');
+    await grid.press('F2');
+    const rename = page.getByRole('dialog', { name: '重命名文件' });
+    const filename = rename.getByRole('textbox');
+    assert.equal(await filename.inputValue(), 'README.md');
+    assert.equal(await filename.evaluate(el => el.value.slice(el.selectionStart, el.selectionEnd)), 'README');
+    await filename.press('Escape');
+    await rename.waitFor({ state: 'hidden' });
+    await page.waitForFunction(() => document.activeElement?.getAttribute('role') === 'grid');
+    await page.keyboard.press('Control+f');
+    assert(await page.getByLabel('筛选文件…').evaluate(el => document.activeElement === el));
+    await page.keyboard.press('Control+l');
+    assert(await page.getByLabel('目录路径').evaluate(el => document.activeElement === el));
+    await page.keyboard.press('Escape');
+    await page.locator('.sftp-suggest').waitFor({ state: 'hidden' });
+    const beforeRefresh = await page.evaluate(() => window.smokeRemoteReads);
+    await page.keyboard.press('F5');
+    await page.waitForFunction(count => window.smokeRemoteReads > count, beforeRefresh);
     for (const width of [240, 328, 480]) {
       const grip = page.getByRole('separator', { name: '调整侧栏宽度', exact: true });
       await grip.focus(); await page.keyboard.press('Home');
@@ -349,7 +379,7 @@ try {
         const sorting = page.getByRole('group', { name: '文件排序' });
         const widths = await sorting.getByRole('button').evaluateAll(buttons => buttons.map(button => button.clientWidth));
         assert.equal(widths.length, 3);
-        assert(Math.max(...widths) - Math.min(...widths) <= 1, 'Two-line rows need equal-width sort buttons');
+        assert(Math.max(...widths) - Math.min(...widths) <= 1, 'Narrow lists need equal-width sort buttons');
         const bySize = sorting.getByRole('button', { name: '大小' });
         await bySize.click();
         assert.equal(await bySize.getAttribute('aria-pressed'), 'true');
@@ -363,15 +393,77 @@ try {
       await page.locator('.app-shell').evaluate((node, theme) => { node.dataset.theme = theme; }, theme);
       await page.screenshot({ path: join(out, `theme-${theme}.png`), animations: 'disabled' });
     }
+    const path = page.getByLabel('目录路径', { exact: true });
+    await path.fill('/srv/site');
+    await path.press('Enter');
+    await page.locator('.sftp-panel[data-directory="/srv/site"] [role="grid"][aria-busy="false"]').waitFor();
+    await page.getByTitle('双栏传输浏览器').click();
+    const card = page.locator('.floating-card');
+    const remote = card.getByRole('listbox', { name: '远程' });
+    await remote.getByRole('option', { name: 'README.md' }).waitFor();
+    assert.equal(await card.getByLabel('远程 目录路径').inputValue(), '/srv/site');
+    await remote.press('Control+f');
+    await page.keyboard.type('readme');
+    await page.keyboard.press('Escape');
+    assert.equal(await card.getByLabel('远程 筛选文件…').inputValue(), '');
+    await page.keyboard.press('Escape');
+    assert(await remote.evaluate(el => el === document.activeElement));
+    for (const width of [910, 620, 465]) {
+      await page.setViewportSize({ width, height: 520 });
+      await page.waitForFunction(() => {
+        const box = document.querySelector('.floating-card')?.getBoundingClientRect();
+        return box && box.left >= 0 && box.right <= window.innerWidth && box.bottom <= window.innerHeight;
+      });
+    }
+    await page.keyboard.press('Escape');
+    await card.waitFor({ state: 'hidden' });
     assert.equal(errors.length, 0, errors.join('\n'));
-    console.log(JSON.stringify({ status: 'passed', screenshots: out, checks: ['directory cache on drawer switches', 'file names at three panel widths', 'eight theme surfaces'] }));
+    console.log(JSON.stringify({ status: 'passed', screenshots: out, checks: ['directory cache on drawer switches', 'file shortcuts and focus after rename', 'file names at three panel widths', 'eight theme surfaces', 'floating transfer folder and bounds'] }));
   } else if (process.argv.includes('--ui')) {
+    const filter = page.locator('.sidebar-filter input');
+    await filter.focus();
+    await page.evaluate(() => {
+      for (const message of ['已复制', '文件已保存', '正在加载']) window.smokeEmit('terminal:notice', { message });
+    });
+    const toast = page.locator('.toast-stack');
+    await toast.locator('.toast-more').waitFor();
+    assert.equal(await toast.locator('.toast').count(), 1);
+    assert(await toast.evaluate(el => el.getBoundingClientRect().bottom < window.innerHeight / 2));
+    await toast.locator('.toast-more').click();
+    assert.equal(await toast.locator('.toast').count(), 3);
+    assert(await filter.evaluate(el => el === document.activeElement));
+    await page.keyboard.press('Escape');
+    assert.equal(await toast.locator('.toast').count(), 1);
+    assert(await filter.evaluate(el => el === document.activeElement));
+    await page.mouse.move(0, 0);
+    await toast.waitFor({ state: 'hidden' });
+    await page.evaluate(() => {
+      for (const jobId of ['one', 'two']) window.smokeEmit('sftp:progress', {
+        sessionId: 'session-web-01', jobId, direction: 'upload', path: '/test/' + jobId, done: 2, total: 8,
+      });
+    });
+    await page.locator('.transfer-indicator').waitFor();
+    assert.equal(await page.locator('.transfer-progress-chip').count(), 0);
+    await page.locator('.activity-center-trigger').click();
+    await page.locator('.transfer-progress-chip').first().waitFor();
+    assert.equal(await page.locator('.transfer-progress-chip').count(), 2);
+    await filter.click();
+    await page.locator('.activity-center-panel').waitFor({ state: 'hidden' });
     await page.getByRole('button', { name: '展开监控卡片', exact: true }).click();
     await page.screenshot({ path: join(out, 'monitor-expanded.png'), animations: 'disabled' });
     assert.equal(await page.locator('.probe-values strong').first().innerText(), '18 ms');
     assert.equal(await page.locator('.tsb-latency-bad').count(), 0);
+    await page.setViewportSize({ width: 540, height: 260 });
+    const monitorInView = () => page.waitForFunction(() => {
+      const body = document.querySelector('.current-server-block .tool-body')?.getBoundingClientRect();
+      return body && body.height > 0 && body.top > 0 && body.bottom <= window.innerHeight;
+    });
+    await monitorInView();
+    await page.getByRole('button', { name: '折叠监控卡片' }).click();
+    await page.locator('.current-server-title-bar').click();
+    await monitorInView();
     assert.equal(errors.length, 0, errors.join('\n'));
-    console.log(JSON.stringify({ status: 'passed', screenshots: out, checks: ['four hover controls at three sidebar widths', 'compact and expanded monitor', 'probe latency independent of collection duration'] }));
+    console.log(JSON.stringify({ status: 'passed', screenshots: out, checks: ['safe server actions at three sidebar widths', 'grouped notifications and focus retention', 'in-panel transfer progress', 'monitor controls after resize', 'probe latency independent of collection duration'] }));
   } else {
   // Restore the fixture's preferred width before the existing geometry checks.
   await page.evaluate(() => { window.location.reload(); });
@@ -779,8 +871,8 @@ try {
   await page.setViewportSize({ width: 1440, height: 960 });
   await page.getByRole('dialog', { name: '工作区' }).getByTitle('关闭', { exact: true }).click();
   await page.getByRole('button', { name: '连接', exact: true }).click();
-  await page.locator('.panel-head .icon-btn').last().click();
-  await page.getByRole('button', { name: '批量修改服务器', exact: true }).click();
+  await page.getByRole('button', { name: '批量修改、导入或导出服务器', exact: true }).click();
+  await page.getByRole('menuitem', { name: '批量修改服务器', exact: true }).click();
   await page.waitForFunction(() => window.smokeWindowRequest?.kind === 'bulk');
   const workbenchPage = page;
   page = await context.newPage();
@@ -789,7 +881,7 @@ try {
   await page.getByLabel('筛选服务器').fill('web-01');
   await page.getByLabel('选择筛选结果').check();
   await page.getByLabel('修改分组').check();
-  await page.getByLabel('group', { exact: true }).fill('New group');
+  await page.getByLabel('分组', { exact: true }).fill('New group');
   await page.screenshot({ path: join(out, 'bulk.png') });
   await page.getByRole('button', { name: '保存修改', exact: true }).click();
   await page.waitForFunction(() => window.smokeWindowClosed);

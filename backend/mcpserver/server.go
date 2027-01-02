@@ -16,7 +16,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-const Instructions = "Use server aliases from gxshell_list_servers. gxShell must be running with CLI / MCP access enabled, and each server must opt in. Use gxshell_execute_script with an explicit shell for multiline scripts or heredocs. Be mindful of irreversible operations: before modifying configs, deleting data, or changing firewall/network/service state, take a backup first whenever practical and verify the final state afterwards. Inspect outcome, exitCode, blocked, timedOut and remoteState. Keep requestId for retries; never blindly repeat an action after a timeout or cancellation. Native approvals and expiring trust apply to every transport. Use secret:// references only; never send credential values."
+const Instructions = "Use server aliases from gxshell_list_servers. gxShell must be running with AI access enabled, and each server must opt in. Use gxshell_execute_script with an explicit shell for multiline scripts or heredocs. Be mindful of irreversible operations: before modifying configs, deleting data, or changing firewall/network/service state, take a backup first whenever practical and verify the final state afterwards. Inspect outcome, exitCode, blocked, timedOut and remoteState. Keep requestId for retries; never blindly repeat an action after a timeout or cancellation. Native approvals and expiring trust apply to every transport. Use secret:// references only; never send credential values."
 
 var requestIDPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,96}$`)
 var heredocPattern = regexp.MustCompile(`(?:^|[;&|]\s*|\s)<<-?\s*["']?[A-Za-z_][A-Za-z0-9_]*["']?`)

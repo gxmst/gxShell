@@ -42,7 +42,7 @@ export function CompressRemoteDialog({ sessionId, directory, names, locale, onNo
       const message = err instanceof Error ? err.message : String(err);
       const path = message.match(/^GX_ARCHIVE_EXISTS: ([\s\S]+)$/)?.[1];
       if (!overwrite && path) setConflict({ name, path });
-      else onNotify(message, "error");
+      else throw err;
     } finally {
       pending.current = false;
       if (mounted.current) setBusy(false);
@@ -67,7 +67,7 @@ export function CompressRemoteDialog({ sessionId, directory, names, locale, onNo
       confirmText={t(locale, "sftpCompressConfirm")}
       locale={locale}
       busy={busy}
-      onSubmit={name => void compress(name, false)}
+      onSubmit={name => compress(name, false)}
       onClose={onClose}
     />
   );

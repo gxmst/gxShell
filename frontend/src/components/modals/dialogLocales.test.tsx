@@ -123,6 +123,37 @@ describe("BulkProfilesModal locale", () => {
     expect(screen.getByRole("button", { name: /保存修改/ })).toBeInTheDocument();
   });
 
+  it("exposes selections outside the filter, clears them and focuses the first invalid change", () => {
+    const profiles = ["api", "db"].map(id => new types.Profile({ id, name: id, host: id + ".test", username: "ops", port: 2222 }));
+    const onSave = vi.fn();
+    const onClose = vi.fn();
+    render(<BulkProfilesModal profiles={profiles} language="en" onClose={onClose} onSave={onSave} />);
+    const filter = screen.getByLabelText("Filter servers");
+    fireEvent.click(screen.getByLabelText("Select filtered"));
+    fireEvent.change(filter, { target: { value: "OPS@db.test:2222" } });
+    expect(screen.getByText("1 outside the filter")).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Clear selection" }));
+    fireEvent.click(screen.getByLabelText("Select filtered"));
+    fireEvent.keyDown(filter, { key: "Escape" });
+    expect(onClose).not.toHaveBeenCalled();
+    expect(filter).toHaveValue("");
+    expect(screen.getByLabelText("Select filtered")).toBePartiallyChecked();
+    fireEvent.click(screen.getByLabelText("Change username"));
+    fireEvent.click(screen.getByLabelText("Change port"));
+    const port = screen.getByLabelText("Port");
+    const user = screen.getByLabelText("Username");
+    fireEvent.change(port, { target: { value: "" } });
+    fireEvent.keyDown(window, { key: "s", ctrlKey: true });
+    expect(user).toHaveFocus();
+    expect(port).toHaveAttribute("aria-invalid", "true");
+    expect(port).toHaveValue("");
+    expect(onSave).not.toHaveBeenCalled();
+    fireEvent.change(user, { target: { value: "backup" } });
+    fireEvent.change(port, { target: { value: "2223" } });
+    fireEvent.keyDown(window, { key: "s", ctrlKey: true });
+    expect(onSave).toHaveBeenCalledWith(["db"], expect.objectContaining({ username: "backup", port: 2223 }));
+  });
+
   it("reports an empty result set in the interface language", () => {
     render(
       <BulkProfilesModal profiles={[]} language="zh-CN" onClose={vi.fn()} onSave={vi.fn()} />,
@@ -189,6 +220,24 @@ describe("ShortcutHelpDialog locale", () => {
 });
 
 describe("UnsavedChangesDialog locale", () => {
+  it("waits for recovery cleanup and leaves the document open on failure", async () => {
+    const cancel = vi.fn();
+    const save = vi.fn(async () => true);
+    let rejectCleanup!: (reason: Error) => void;
+    const cleanup = new Promise<void>((_, reject) => { rejectCleanup = reject; });
+    render(<UnsavedChangesDialog title="notes.md" locale="zh-CN" onSave={save}
+      onDiscard={() => cleanup} onCancel={cancel} />);
+    const discard = screen.getByRole("button", { name: "不保存" });
+    fireEvent.click(discard);
+    expect(discard).toBeDisabled();
+    expect(screen.getByRole("button", { name: "取消" })).toBeDisabled();
+    rejectCleanup(new Error("Draft cleanup failed"));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Draft cleanup failed");
+    expect(discard).toBeEnabled();
+    expect(cancel).not.toHaveBeenCalled();
+    expect(save).not.toHaveBeenCalled();
+  });
+
   it("localizes the title, body and buttons", () => {
     render(
       <UnsavedChangesDialog

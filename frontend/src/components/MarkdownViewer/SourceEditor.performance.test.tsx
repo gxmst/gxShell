@@ -18,6 +18,102 @@ describe('SourceEditor statistics', () => {
 
   afterEach(() => vi.useRealTimers());
 
+  it('tracks an asynchronous image paste across edits without replacing a later selection', async () => {
+    let finish!: (snippet: string) => void;
+    const onImage = vi.fn(() => new Promise<string>(resolve => { finish = resolve; }));
+    const { container } = render(<SourceEditor value="abc def" mode="markdown" onChange={vi.fn()}
+      onSave={vi.fn()} onImage={onImage} fontSize={14} wrap />);
+    const content = container.querySelector<HTMLElement>('.cm-content')!;
+    const view = EditorView.findFromDOM(content)!;
+    act(() => view.dispatch({ selection: { anchor: 4 } }));
+    const image = new File(['png'], 'image.png', { type: 'image/png' });
+    fireEvent.paste(content, { clipboardData: { files: [image] } });
+    expect(onImage).toHaveBeenCalledWith(image);
+    act(() => view.dispatch({ changes: { from: 0, insert: 'X' }, selection: { anchor: 1, head: 4 } }));
+    await act(async () => finish('![image](assets/image.png)'));
+    expect(view.state.doc.toString()).toBe('Xabc ![image](assets/image.png)def');
+    expect(view.state.sliceDoc(view.state.selection.main.from, view.state.selection.main.to)).toBe('abc');
+  });
+
+  it('keeps multi-range edits, EOL-only undo and detached editor history consistent', () => {
+    const handle = createRef<SourceEditorHandle>();
+    const value = '前言\nalpha 😄 beta\n末尾';
+    const next = '说明\nA\nB 😄 替换\n末尾';
+    const onChange = vi.fn();
+    const onEnding = vi.fn();
+    const props = {
+      handleRef: handle, session: {}, onChange, onEnding, onSave: vi.fn(),
+      mode: 'markdown' as const, wrap: true, fontSize: 17,
+    };
+    const { unmount } = render(<SourceEditor {...props} value={value} />);
+    act(() => handle.current?.replaceRanges([
+      { from: 0, to: 2, insert: '说明' },
+      { from: value.indexOf('alpha'), to: value.indexOf('alpha') + 5, insert: 'A\nB' },
+      { from: value.indexOf('beta'), to: value.indexOf('beta') + 4, insert: '替换' },
+    ], { before: 'lf', after: 'crlf' }));
+    expect(onChange).toHaveBeenLastCalledWith(next);
+    expect(onEnding).toHaveBeenLastCalledWith('crlf');
+    act(() => handle.current?.replaceRanges([], { before: 'crlf', after: 'lf' }));
+    expect(onChange).toHaveBeenCalledOnce();
+    expect(onEnding).toHaveBeenLastCalledWith('lf');
+    unmount();
+    render(<SourceEditor {...props} value={next} />);
+    act(() => handle.current?.undo());
+    expect(onEnding).toHaveBeenLastCalledWith('crlf');
+    expect(onChange).toHaveBeenCalledOnce();
+    act(() => handle.current?.undo());
+    expect(onEnding).toHaveBeenLastCalledWith('lf');
+    expect(onChange).toHaveBeenLastCalledWith(value);
+    act(() => handle.current?.redo());
+    expect(onEnding).toHaveBeenLastCalledWith('crlf');
+    expect(onChange).toHaveBeenLastCalledWith(next);
+  });
+
+  it('leaves composing shortcuts and the Windows candidate confirmation key to the IME', () => {
+    const onChange = vi.fn();
+    const onSave = vi.fn();
+    const { container } = render(<SourceEditor value="输入中" mode="markdown" onChange={onChange}
+      onSave={onSave} fontSize={17} wrap writing />);
+    const content = container.querySelector<HTMLElement>('.cm-content')!;
+    expect(fireEvent.keyDown(content, { key: 'b', ctrlKey: true, isComposing: true })).toBe(true);
+    expect(fireEvent.keyDown(content, { key: 's', ctrlKey: true, keyCode: 229 })).toBe(true);
+    expect(fireEvent.keyDown(content, { key: 'Enter', keyCode: 229 })).toBe(true);
+    expect(onChange).not.toHaveBeenCalled();
+    expect(onSave).not.toHaveBeenCalled();
+    fireEvent.keyDown(content, { key: 's', ctrlKey: true });
+    expect(onSave).toHaveBeenCalledOnce();
+  });
+
+  it('moves across escaped pipes and empty cells, skips the delimiter and appends an undoable row in writing mode', () => {
+    const value = '| 名称 | 数量 |\n| :--- | ---: |\n| 茶\\|咖啡 |  |\n\n正文';
+    const handle = createRef<SourceEditorHandle>();
+    const { container } = render(<SourceEditor value={value} mode="markdown" handleRef={handle} onChange={vi.fn()}
+      onSave={vi.fn()} fontSize={17} wrap writing />);
+    const content = container.querySelector<HTMLElement>('.cm-content')!;
+    const view = EditorView.findFromDOM(content)!;
+    const tab = (shiftKey = false) => fireEvent.keyDown(content, { key: 'Tab', shiftKey });
+    const selected = () => view.state.sliceDoc(view.state.selection.main.from, view.state.selection.main.to);
+    act(() => handle.current?.revealRange(value.indexOf('数量'), value.indexOf('数量') + 2));
+    tab();
+    expect(selected()).toBe('茶\\|咖啡');
+    tab(true);
+    expect(selected()).toBe('数量');
+    tab();
+    tab();
+    expect(view.state.selection.main.head).toBe(value.lastIndexOf('  |') + 1);
+    tab();
+    expect(view.state.doc.toString()).toBe(value.replace('\n\n正文', '\n|  |  |\n\n正文'));
+    act(() => handle.current?.undo());
+    expect(view.state.doc.toString()).toBe(value);
+    const end = value.indexOf('\n\n正文');
+    act(() => handle.current?.revealRange(end, end));
+    tab(true);
+    expect(selected()).toBe('茶\\|咖啡');
+    act(() => handle.current?.revealRange(end, end));
+    tab();
+    expect(view.state.doc.toString()).toBe(value.replace('\n\n正文', '\n|  |  |\n\n正文'));
+  });
+
   it('does not rescan the document on selection-only updates', () => {
     const handle = createRef<SourceEditorHandle>();
     render(

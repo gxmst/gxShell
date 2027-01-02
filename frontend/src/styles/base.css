@@ -102,6 +102,11 @@ body {
   box-shadow: var(--ring);
 }
 
+/* Compound search fields draw their focus indicator on the outer control. */
+:is(.sidebar-filter, .sftp-search, .sftp-dual-filter-wrap, .xfer-history-tools label) input:focus-visible {
+  box-shadow: none;
+}
+
 button, input, textarea, select {
   font: inherit;
 }
@@ -246,23 +251,28 @@ button:disabled {
     box-shadow var(--dur-fast) var(--ease);
 }
 
-.btn-primary:hover {
+:where(.btn-primary, .btn-secondary, .btn-danger, .icon-btn, .mini-btn):disabled {
+  opacity: 0.5;
+  box-shadow: none;
+}
+
+.btn-primary:hover:not(:disabled) {
   background: color-mix(in srgb, var(--accent) 88%, white);
 }
 
-.btn-danger:hover {
+.btn-danger:hover:not(:disabled) {
   background: color-mix(in srgb, var(--bad) 18%, transparent);
   border-color: color-mix(in srgb, var(--bad) 48%, transparent);
 }
 
-.btn-secondary:hover {
+.btn-secondary:hover:not(:disabled) {
   border-color: color-mix(in srgb, var(--accent) 30%, var(--border));
   background: color-mix(in srgb, var(--panel-raised) 92%, transparent);
 }
 
-.btn-primary:active,
-.btn-secondary:active,
-.btn-danger:active {
+.btn-primary:active:not(:disabled),
+.btn-secondary:active:not(:disabled),
+.btn-danger:active:not(:disabled) {
   transform: translateY(1px);
 }
 
@@ -308,15 +318,15 @@ button:disabled {
   height: 26px;
 }
 
-.icon-btn:hover,
-.mini-btn:hover {
+.icon-btn:hover:not(:disabled),
+.mini-btn:hover:not(:disabled) {
   border-color: color-mix(in srgb, var(--accent) 48%, var(--border));
   color: var(--text);
   background: color-mix(in srgb, var(--panel-raised) 78%, transparent);
 }
 
-.icon-btn:active,
-.mini-btn:active {
+.icon-btn:active:not(:disabled),
+.mini-btn:active:not(:disabled) {
   transform: scale(0.92);
 }
 
@@ -336,7 +346,7 @@ button:disabled {
     transform var(--dur-fast) var(--ease);
 }
 
-.mini-btn.danger:hover {
+.mini-btn.danger:hover:not(:disabled) {
   color: var(--bad);
   border-color: color-mix(in srgb, var(--bad) 32%, transparent);
   background: color-mix(in srgb, var(--bad) 10%, transparent);

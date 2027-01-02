@@ -15,6 +15,21 @@ describe('useToasts', () => {
     vi.useRealTimers();
   });
 
+  it('keeps notifications readable while expanded and resumes their remaining durations', () => {
+    const { result } = renderHook(() => useToasts({ attentionDurationMs: 9000 }));
+    act(() => result.current.notify('failed', 'error'));
+    act(() => vi.advanceTimersByTime(2000));
+    act(() => result.current.setToastsPaused(true));
+    act(() => result.current.notify('done', 'success'));
+    act(() => vi.advanceTimersByTime(12000));
+    expect(result.current.toasts).toHaveLength(2);
+    act(() => result.current.setToastsPaused(false));
+    act(() => vi.advanceTimersByTime(DISMISS_MS));
+    expect(result.current.toasts.map(item => item.text)).toEqual(['failed']);
+    act(() => vi.advanceTimersByTime(7000 - DISMISS_MS));
+    expect(result.current.toasts).toHaveLength(0);
+  });
+
   it('shows a toast and dismisses it after the timeout', () => {
     const { result } = renderHook(() => useToasts());
 

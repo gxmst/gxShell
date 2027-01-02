@@ -5,6 +5,26 @@ from the version section in this file.
 
 ## [Unreleased]
 
+## [1.9.1] - 2027-01-02
+
+### English
+
+- Open local `.md` and `.markdown` files from Explorer in a lightweight, tabbed reader. The first section appears while the rest of a long page renders. Open the SSH workbench from the reader whenever you need it.
+- Click a paragraph to write in place, or double-click in a workbench tab. Switch to source with `Ctrl+/`, preview changes side by side, search a folder or use regular expressions to replace text in the editor.
+- Edit tables and task lists, insert blocks with `/`, paste images and preview math and Mermaid diagrams. Choose a paper theme, adjust the column width and export offline HTML or print to PDF.
+- Recover drafts and compare external changes before saving. Local Markdown supports manual, idle and focus-loss saves, keeps up to 30 earlier versions within 64 MiB per file and preserves BOM-marked UTF-16LE and UTF-16BE. SSH saves check the remote version after reconnecting.
+- Copy an AI connection prompt or a Codex or Claude Code configuration from Settings. Choose scoped or full trust per server. Changes to the SSH destination or jump host revoke trust. Terminal backgrounds distinguish observation, other agent commands and failures, including in detached windows.
+- Use `Ctrl+L` to edit the SFTP path, `Ctrl+F` to filter files and `F2` to rename the selected entry in the SFTP sidebar. Quick Connect accepts bracketed IPv6 addresses with a port.
+
+### 中文
+
+- 从资源管理器打开本地 `.md` 或 `.markdown` 文件时，直接进入轻量多标签阅读器。长文档分批渲染，首段就绪即可阅读。需要连接服务器时，可从阅读器打开 SSH 工作台。
+- 在阅读器中单击段落即可原地写作，工作台文档标签支持双击编辑。按 `Ctrl+/` 切换源码，打开分栏预览查看排版。支持在当前目录搜索正文、在编辑器中用正则表达式查找替换。
+- 支持编辑表格和任务清单，用 `/` 插入内容块，粘贴图片，预览公式和 Mermaid 图表。可以调整纸张主题和栏宽，导出离线 HTML 或打印为 PDF。
+- 支持恢复草稿，保存前可对比外部修改。本地 Markdown 可选手动、空闲或失焦保存，每个文件最多保留 30 个历史版本，合计上限 64 MiB。保存时保留带 BOM 的 UTF-16LE 和 UTF-16BE 编码。SSH 重连后保存前会核对远端版本。
+- 在设置中可复制 AI 接入提示词或 Codex、Claude Code 配置。每台服务器可选普通信任或完全信任，更改 SSH 目标或跳板机会撤销信任。终端用不同底色标出只读检查、其他 Agent 命令和执行失败，独立窗口同步显示。
+- 在 SFTP 侧栏按 `Ctrl+L` 编辑路径、`Ctrl+F` 筛选文件、`F2` 重命名选中项。快速连接支持带端口的方括号 IPv6 地址。
+
 ## [1.9.0] - 2026-12-27
 
 ### English
@@ -391,6 +411,7 @@ from the version section in this file.
 - 全局搜索覆盖连接、已打开标签、命令和工作区操作；终端搜索增加清晰的匹配计数与导航。
 - 工作区恢复改为显式开关，并增加顶层错误兜底、辅助功能和键盘交互改进。
 
+[1.9.1]: https://github.com/gxmst/gxShell/releases/tag/v1.9.1
 [1.9.0]: https://github.com/gxmst/gxShell/releases/tag/v1.9.0
 [1.8.4]: https://github.com/gxmst/gxShell/releases/tag/v1.8.4
 [1.8.3]: https://github.com/gxmst/gxShell/releases/tag/v1.8.3

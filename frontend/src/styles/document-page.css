@@ -1,0 +1,135 @@
+.markdown-viewer[data-presentation="markdown"] {
+  --md-font: "Segoe UI", "Microsoft YaHei UI", "PingFang SC", system-ui, sans-serif;
+  --md-gutter: clamp(24px, 4vw, 72px);
+  --md-ink: color-mix(in srgb, var(--text) 88%, var(--muted));
+  color: var(--text);
+}
+
+.markdown-viewer[data-theme] { --document-bg: var(--terminal); }
+.markdown-viewer[data-theme="Light"] { --document-bg: #fff; }
+.markdown-viewer[data-theme="Dark"] { --document-bg: #13161b; }
+.markdown-viewer[data-md-font="serif"] { --md-font: "STIX Two Text", Georgia, "Songti SC", SimSun, serif; }
+.markdown-viewer[data-md-font="mono"] { --md-font: var(--font-mono); }
+
+.markdown-viewer[data-presentation="markdown"] .markdown-viewer-content {
+  padding: 36px var(--md-gutter) 18vh;
+  scrollbar-gutter: stable both-edges;
+}
+
+.markdown-viewer[data-presentation="markdown"] .markdown-viewer-split-content,
+.markdown-viewer-compact[data-presentation="markdown"] .markdown-viewer-content {
+  padding: 18px 20px 18vh;
+  scrollbar-gutter: auto;
+  background: var(--document-bg);
+}
+
+.md-document {
+  margin-inline: auto;
+  max-width: 47.5rem;
+  font: var(--md-size, 17px)/var(--md-leading, 1.85) var(--md-font, sans-serif);
+  overflow-wrap: anywhere;
+  color: var(--md-ink, var(--text));
+  tab-size: 2;
+  text-underline-offset: .16em;
+}
+
+.md-document :is(h1, h2, h3, h4, h5, h6) {
+  line-height: 1.42;
+  font-weight: 650;
+  letter-spacing: -.01em;
+  color: var(--text);
+  margin: 1.45em 0 .5em;
+  scroll-margin-top: 40px;
+  text-wrap: balance;
+}
+
+.md-document h1 { font-size: 1.88em; margin-bottom: .72em; }
+.md-document h2 { font-size: 1.38em; }
+.md-document h3 { font-size: 1.16em; }
+.md-document h4 { font-size: 1.03em; }
+.md-document h5 { font-size: .98em; }
+.md-document h6 { font-size: .93em; color: var(--muted); }
+.md-document > .md-section { display: contents; }
+.md-document > :first-child, .md-document > .md-section:first-child > :first-child { margin-top: 0; }
+.md-document p { margin: 0 0 .9em; }
+.md-document > p:last-child,
+.md-document > .md-section:last-child > p:last-child,
+.md-document :is(blockquote, li) > p:last-child { margin-bottom: 0; }
+.md-document :is(b, strong) { font-weight: 650; color: var(--text); }
+.md-document a { color: var(--accent); text-decoration: none; }
+.md-document a:hover { text-decoration: underline; }
+.md-document img { display: inline-block; max-width: 100%; height: auto; border-radius: 5px; vertical-align: middle; }
+.md-document hr { border: 0; height: 1px; background: var(--border-strong); margin: 1.8em 0; }
+.md-document :is(ol, ul) { margin: .35em 0 1em; padding-inline-start: 1.65em; }
+.md-document ol { list-style-type: decimal; }
+.md-document ul { list-style-type: disc; }
+.md-document ul ul { list-style-type: circle; }
+.md-document ul ul ul { list-style-type: square; }
+.md-document li { margin-block: .2em; padding-inline-start: .16em; }
+.md-document li :is(ol, ul) { margin-block: .15em; }
+.md-document li::marker { color: color-mix(in srgb, var(--accent) 65%, var(--text)); font-weight: 600; }
+.md-document li:has(> input[type=checkbox], > p:first-child > input[type=checkbox]) { list-style: none; }
+.md-document li input[type=checkbox] { margin: 0 .3em 0 -1.45em; width: 1em; height: 1em; vertical-align: -.09em; accent-color: var(--accent); }
+.md-document blockquote {
+  margin: 1.15em 0;
+  padding: .65em 1.1em;
+  color: var(--muted);
+  border-left: 3px solid color-mix(in srgb, var(--accent) 55%, var(--document-bg));
+  background: color-mix(in srgb, var(--accent) 5%, var(--document-bg));
+  border-radius: 0 6px 6px 0;
+}
+
+.md-document :not(pre) > code {
+  padding: .12em .36em;
+  background: color-mix(in srgb, var(--accent) 7%, var(--document-bg));
+  color: color-mix(in srgb, var(--accent) 56%, var(--text));
+  border-radius: 4px;
+  font: .86em/1.55 var(--font-mono);
+}
+
+.md-document pre { overflow-x: auto; }
+.md-document pre code { font-family: var(--font-mono); }
+.md-document table {
+  width: 100%;
+  border: 1px solid var(--border-strong);
+  border-radius: 7px;
+  overflow: hidden;
+  border-collapse: separate;
+  border-spacing: 0;
+  margin: 1em 0;
+  font-size: .9em;
+  line-height: 1.65;
+  font-variant-numeric: tabular-nums;
+}
+
+.md-document :is(th, td) { padding: .58em 1em; text-align: left; }
+.md-document td { border-top: 1px solid var(--border); }
+.md-document th { font-weight: 600; background: color-mix(in srgb, var(--text) 4%, var(--document-bg)); }
+.md-document [align=center] { text-align: center; }
+.md-document [align=right] { text-align: right; }
+.md-document .md-heading-anchor { color: var(--muted); }
+.md-document .md-code-block { margin: 1em 0; background: color-mix(in srgb, var(--code-bg) 67%, var(--document-bg)); }
+.md-document .md-code-header { padding: 4px 16px; font-size: 12px; font-weight: 550; }
+.md-document .md-code-copy { font-size: 12px; }
+.md-document .md-code-block pre { --md-code-padding: 14px; font-size: .84em; line-height: 1.68; }
+.md-document .md-code-block pre code { font-size: inherit; line-height: inherit; padding: var(--md-code-padding) 18px; }
+
+/* Skip shaping thousands of off-screen code lines. Fixed line heights work
+   only for unwrapped fences. Older WebViews fall back to normal layout. */
+@supports (contain-intrinsic-block-size: auto calc(attr(data-md-lines type(<integer>), 1) * 1lh)) {
+  .md-document:not(.md-wrap-code) .md-section .md-code-block pre[data-md-lines] {
+    content-visibility: auto;
+    contain-intrinsic-block-size: auto calc(attr(data-md-lines type(<integer>), 1) * 1lh + 2 * var(--md-code-padding));
+  }
+}
+
+.md-formula { max-width: 100%; overflow-x: auto; }
+.md-formula[data-typeset="error"] { color: var(--bad); font-family: var(--font-mono); }
+
+@media print {
+  .md-document { max-width: none; color: #161e2c; font-size: 11pt; }
+  .md-document :is(h1,h2,h3,h4,h5,h6) { break-after: avoid; }
+  .md-document :is(tr, blockquote, img, .md-mermaid) { break-inside: avoid; }
+  .md-document :is(.md-code-copy, .md-heading-anchor, .md-diagram-toolbar) { display: none; }
+  .md-document pre code { white-space: pre-wrap; overflow-wrap: anywhere; }
+}

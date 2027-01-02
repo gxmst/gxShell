@@ -67,10 +67,10 @@ func (a *App) UpdateProfilesBatch(ids []string, patch types.ProfileBatchPatch) (
 	if len(selected) != 0 {
 		return nil, fmt.Errorf("one or more selected profiles no longer exist; no changes saved")
 	}
-	if err := a.store.SaveProfiles(profiles); err != nil {
+	if err := a.commitProfiles(profiles); err != nil {
 		return nil, err
 	}
 	desktop.EventsEmit(a.ctx.Get(), "profiles:changed")
 	a.refreshSystemTray()
-	return sanitizeProfiles(profiles), nil
+	return a.profilesForUI(profiles), nil
 }

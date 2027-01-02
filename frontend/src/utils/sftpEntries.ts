@@ -1,4 +1,9 @@
 import type { types } from "../../wailsjs/go/models";
+import { t } from "../i18n";
+import type { Toast } from "../types";
+import { writeClipboardText } from "./clipboard";
+import { compareNames } from "./format";
+import { isImeComposing } from "./ime";
 
 /**
  * Presentation helpers for remote entries.
@@ -8,6 +13,57 @@ import type { types } from "../../wailsjs/go/models";
  * link and whose shape only the target reveals, and a folder download, which
  * deliberately leaves some entries behind.
  */
+
+/** Limit Explorer shortcuts to the pane containing the focused control. */
+export function handleFilePaneKey(event: React.KeyboardEvent<HTMLElement>) {
+  if (event.defaultPrevented || event.altKey || event.shiftKey || isImeComposing(event)) return;
+  // React events from portalled dialogs also bubble through the file panel.
+  if (!event.currentTarget.contains(event.target as Node)) return;
+  const mod = event.ctrlKey || event.metaKey;
+  const key = event.key.toLowerCase();
+  if (!mod && key === "f5") {
+    event.preventDefault();
+    event.stopPropagation();
+    event.currentTarget.querySelector<HTMLButtonElement>("[data-file-refresh]")?.click();
+  } else if (mod && (key === "f" || key === "l")) {
+    const field = event.currentTarget.querySelector<HTMLInputElement>(key === "f" ? "[data-file-filter]" : "[data-file-location]");
+    if (!field) return;
+    event.preventDefault();
+    event.stopPropagation();
+    field.focus();
+    field.select();
+  }
+}
+
+export function modifiedTime(value: unknown): number {
+  const time = new Date(value as string).getTime();
+  return Number.isFinite(time) ? time : 0;
+}
+
+export function copyPathItem(path: string, language: string, notify: (message: string, tone: Toast["tone"]) => void) {
+  return {
+    label: t(language, "copyPath"),
+    action: () => writeClipboardText(path)
+      .then(() => notify(t(language, "copyToClipboard"), "success"))
+      .catch(() => notify(t(language, "copyFailed"), "error")),
+  };
+}
+
+export function sortEntries<T extends types.LocalFile | types.RemoteFile>(
+  entries: T[], sort: { key: "name" | "size" | "modified"; asc: boolean },
+) {
+  const factor = sort.asc ? 1 : -1;
+  const times = sort.key === "modified" ? new Map(entries.map(file => [file, modifiedTime(file.modTime)])) : null;
+  return entries.slice().sort((a, b) => {
+    if (a.isDir !== b.isDir) return a.isDir ? -1 : 1;
+    if (sort.key === "size" && !a.isDir && a.size !== b.size) return (a.size - b.size) * factor;
+    if (times) {
+      const delta = times.get(a)! - times.get(b)!;
+      if (delta) return delta * factor;
+    }
+    return compareNames(a.name, b.name) * factor;
+  });
+}
 
 /** How many skipped paths a summary names before it stops. */
 const MAX_NAMED_SKIPS = 3;

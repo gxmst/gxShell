@@ -16,30 +16,31 @@ export function UnsavedChangesDialog({
   /** Overrides the default document-oriented wording. */
   body?: string;
   onSave: () => Promise<boolean>;
-  onDiscard: () => void;
+  onDiscard: () => void | Promise<void>;
   onCancel: () => void;
 }) {
-  const [saving, setSaving] = useState(false);
+  const [pending, setPending] = useState<"save" | "discard" | null>(null);
   const [error, setError] = useState("");
 
-  const save = async () => {
-    if (saving) return;
-    setSaving(true);
+  const finish = async (action: "save" | "discard") => {
+    if (pending) return;
+    setPending(action);
     setError("");
     try {
-      const ok = await onSave();
-      if (!ok) {
+      if (action === "discard") {
+        await onDiscard();
+      } else if (!await onSave()) {
         setError(t(locale, "unsavedSaveFailed"));
-        setSaving(false);
+        setPending(null);
       }
     } catch (err) {
       setError(String(err));
-      setSaving(false);
+      setPending(null);
     }
   };
 
   return (
-    <ModalShell onClose={() => { if (!saving) onCancel(); }} animateClose={!saving} compact ariaLabel={t(locale, "unsavedSaveTitle")}>
+    <ModalShell onClose={() => { if (!pending) onCancel(); }} animateClose={!pending} compact ariaLabel={t(locale, "unsavedSaveTitle")}>
       <DialogHeader
         icon={<FileWarning size={15} />}
         title={t(locale, "unsavedSaveTitle")}
@@ -50,9 +51,9 @@ export function UnsavedChangesDialog({
       </div>
       {error && <div className="profile-modal-error" role="alert">{error}</div>}
       <div className="dialog-footer">
-        <ModalDismissButton className="btn-secondary" disabled={saving}>{t(locale, "cancel")}</ModalDismissButton>
-        <button className="btn-danger" disabled={saving} onClick={onDiscard}>{t(locale, "discardNoSave")}</button>
-        <button className="btn-primary" disabled={saving} onClick={save}><Save size={13} /> {saving ? t(locale, "savingEllipsis") : t(locale, "save")}</button>
+        <ModalDismissButton className="btn-secondary" disabled={!!pending}>{t(locale, "cancel")}</ModalDismissButton>
+        <button className="btn-danger" disabled={!!pending} onClick={() => finish("discard")}>{t(locale, "discardNoSave")}</button>
+        <button className="btn-primary" disabled={!!pending} onClick={() => finish("save")}><Save size={13} /> {pending === "save" ? t(locale, "savingEllipsis") : t(locale, "save")}</button>
       </div>
     </ModalShell>
   );

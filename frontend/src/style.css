@@ -101,11 +101,16 @@
     box-shadow var(--dur-slow) var(--ease);
 }
 
-/* Context menu (App.tsx) — shared modern dropdown chrome. */
+/* Shared terminal and file browser context menu. */
 .ctx-menu {
   position: fixed;
-  z-index: 100;
-  min-width: 168px;
+  /* Menus can originate in a floating transfer card (10050). */
+  z-index: 10100;
+  min-width: min(168px, calc(100vw - 12px));
+  max-width: calc(100vw - 12px);
+  max-height: calc(100vh - 12px);
+  overflow: auto;
+  overscroll-behavior: contain;
   padding: 4px;
   border-radius: var(--radius-md);
   border: 1px solid var(--border-strong);
@@ -126,9 +131,10 @@
   align-items: center;
   gap: 8px;
   border-radius: var(--radius-sm);
-  padding: 8px 10px;
+  padding: 6px 10px;
   color: var(--text);
   font-size: var(--text-md);
+  overflow-wrap: anywhere;
   text-align: left;
   transition:
     background var(--dur-fast) var(--ease),
@@ -136,7 +142,7 @@
     transform var(--dur-press) var(--ease-snappy);
 }
 
-.ctx-menu button:hover {
+.ctx-menu button:hover, .ctx-menu button:focus-visible {
   background: color-mix(in srgb, var(--accent) 12%, transparent);
 }
 

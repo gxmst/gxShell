@@ -18,12 +18,21 @@ func (a *App) ListProfiles() ([]types.Profile, error) {
 	if err != nil {
 		return nil, err
 	}
-	return sanitizeProfiles(profiles), nil
+	return a.profilesForUI(profiles), nil
+}
+
+func (a *App) profilesForUI(profiles []types.Profile) []types.Profile {
+	profiles = sanitizeProfiles(profiles)
+	for i := range profiles {
+		a.applySessionTrust(&profiles[i])
+	}
+	return profiles
 }
 
 // GetProfile returns a single profile by ID with sanitized credentials.
 func (a *App) GetProfile(id string) (types.Profile, error) {
 	profile, err := a.getProfileForConnect(id)
+	a.applySessionTrust(&profile)
 	return sanitizeProfile(profile), err
 }
 
@@ -58,7 +67,7 @@ func (a *App) createProfile(ctx context.Context, profile types.Profile) (types.P
 		return types.Profile{}, err
 	}
 	profiles = append(profiles, profile)
-	if err := a.store.SaveProfiles(profiles); err != nil {
+	if err := a.saveProfileWithTrust(profiles, len(profiles)-1); err != nil {
 		return types.Profile{}, err
 	}
 	if trustChanged {
@@ -66,7 +75,6 @@ func (a *App) createProfile(ctx context.Context, profile types.Profile) (types.P
 	}
 	runtime.EventsEmit(ctx, "profiles:changed")
 	a.refreshSystemTray()
-	sshmanager.ResolveProfileEndpoints(profiles)
 	return sanitizeProfile(profiles[len(profiles)-1]), nil
 }
 
@@ -122,6 +130,12 @@ func (a *App) updateProfileFrom(ctx context.Context, profile types.Profile, chec
 			if err := sshmanager.ValidateProfileProxyJump(profile, profiles); err != nil {
 				return types.Profile{}, err
 			}
+			if profile.CliTrustMode == cliTrustSession {
+				previous = *sshmanager.ResolveProfileEndpoint(profiles, profile.ID)
+				a.applySessionTrust(&previous)
+				profiles[i] = profile
+				profile.EndpointID = sshmanager.ResolveProfileEndpoint(profiles, profile.ID).EndpointID
+			}
 			trustChanged := cliTrustNeedsConfirmation(previous, profile, time.Now())
 			if trustChanged && !a.confirmCliProfileTrust(ctx, profile) {
 				return types.Profile{}, errors.New("CLI full-trust activation was not confirmed")
@@ -130,13 +144,12 @@ func (a *App) updateProfileFrom(ctx context.Context, profile types.Profile, chec
 				return types.Profile{}, err
 			}
 			profiles[i] = profile
-			if err := a.store.SaveProfiles(profiles); err != nil {
+			if err := a.saveProfileWithTrust(profiles, i); err != nil {
 				return types.Profile{}, err
 			}
 			if trustChanged {
 				a.logCliTrustEnabled(profile)
 			}
-			sshmanager.ResolveProfileEndpoints(profiles)
 			if a.ssh != nil {
 				a.ssh.UpdateSessionColor(profiles[i])
 			}
@@ -152,12 +165,15 @@ func (a *App) logCliTrustEnabled(profile types.Profile) {
 	if a.log == nil {
 		return
 	}
-	a.log.InfoFields("CLI automation trust enabled", logger.LogFields{
-		"profileID":  profile.ID,
-		"alias":      profile.CliAlias,
-		"trustUntil": profile.CliTrustUntil.UTC().Format(time.RFC3339Nano),
-		"trustMode":  profile.CliTrustMode,
-	})
+	fields := logger.LogFields{
+		"profileID": profile.ID,
+		"alias":     profile.CliAlias,
+		"trustMode": profile.CliTrustMode,
+	}
+	if !profile.CliTrustUntil.IsZero() {
+		fields["trustUntil"] = profile.CliTrustUntil.UTC().Format(time.RFC3339Nano)
+	}
+	a.log.InfoFields("CLI automation trust enabled", fields)
 }
 
 // confirmCliProfileTrust is the backend consent boundary for enabling or
@@ -184,11 +200,19 @@ func (a *App) confirmCliProfileTrust(ctx context.Context, profile types.Profile)
 		message = "在 " + until + " 前，持有本机 gxShell CLI token 的进程可以在 " + alias + " 上无提示执行范围明确的 T1 变更和服务器内影响局部的 T2 操作。无法判断、跨系统、凭据、可能断联及高危命令仍需原生框授权，每条 T3 命令都必须单独确认。受信任服务器之间的远程复制也可以跳过确认。\n\n" +
 			"脚本、构建工具和解释器都能执行任意代码，风险分类器不是沙箱。只有在你认可工作流代码及依赖时才开启自动化信任。本地文件传输、secret 变更和隧道仍需确认。\n\n是否为这台服务器开启自动化信任？"
 	}
-	if profile.CliTrustMode == "full" {
+	if profile.CliTrustMode == "full" || profile.CliTrustMode == cliTrustSession {
 		title = "Enable full CLI trust for one hour?"
+		if profile.CliTrustMode == cliTrustSession {
+			title = "Enable full CLI trust until gxShell exits?"
+			until = "gxShell exits"
+		}
 		message = "Until " + until + ", processes with the local gxShell CLI token may execute all T1, T2 and T3 commands on " + alias + " without approval prompts, including use of saved credentials and reads of sensitive files. Output/context protection remains enabled. A limited static guard blocks recognized critical-directory removal, disk destruction and fork bombs; arbitrary scripts are not sandboxed.\n\nEnable full trust for this server?"
 		if zh {
 			title = "开启一小时 CLI 完全信任？"
+			if profile.CliTrustMode == cliTrustSession {
+				title = "开启 CLI 完全信任直到 gxShell 退出？"
+				until = "gxShell 退出"
+			}
 			message = "在 " + until + " 前，持有本机 gxShell CLI token 的进程可以在 " + alias + " 上执行所有 T1、T2、T3 命令，包括使用已保存的凭据和读取敏感文件，不再弹出执行审批。输出和 AI 上下文保护仍然开启。有限的静态规则会拦截已识别的关键目录删除、毁盘和 fork bomb；任意脚本不受沙箱约束。\n\n是否为这台服务器开启完全信任？"
 		}
 	}
@@ -216,6 +240,12 @@ func (a *App) confirmCliProfileTrust(ctx context.Context, profile types.Profile)
 func (a *App) RevokeCliTrust(profileID string) error {
 	a.profilesMu.Lock()
 	defer a.profilesMu.Unlock()
+	// A session grant is entirely in memory. Revocation must take effect even
+	// when the store is unavailable or cannot persist the updated revision.
+	_, revoked := a.cliSessionTrust.LoadAndDelete(profileID)
+	if revoked {
+		defer runtime.EventsEmit(a.ctx.Get(), "profiles:changed")
+	}
 	profiles, err := a.store.ListProfiles()
 	if err != nil {
 		return err
@@ -227,11 +257,14 @@ func (a *App) RevokeCliTrust(profileID string) error {
 		profiles[i].CliTrustUntil = time.Time{}
 		profiles[i].CliTrustMode = ""
 		profiles[i].UpdatedAt = time.Now()
-		if err := a.store.SaveProfiles(profiles); err != nil {
+		if err := a.saveProfileWithTrust(profiles, i); err != nil {
 			return err
 		}
 		if a.log != nil {
 			a.log.InfoFields("CLI automation trust revoked", logger.LogFields{"profileID": profileID, "alias": profiles[i].CliAlias})
+		}
+		if !revoked {
+			runtime.EventsEmit(a.ctx.Get(), "profiles:changed")
 		}
 		return nil
 	}
@@ -261,7 +294,7 @@ func (a *App) DeleteProfile(id string) error {
 	if found {
 		a.secrets.Delete(id)
 	}
-	if err := a.store.SaveProfiles(next); err != nil {
+	if err := a.commitProfiles(next); err != nil {
 		return err
 	}
 	runtime.EventsEmit(a.ctx.Get(), "profiles:changed")

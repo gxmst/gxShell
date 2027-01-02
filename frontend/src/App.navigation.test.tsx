@@ -68,7 +68,7 @@ vi.mock("./components/NativeTerminal/NativeTerminalHost", () => ({
 vi.mock("./hooks/useTerminal", async () => {
   const { useEffect } = await import("react");
   const terminal = {
-    terminalHosts: { current: {} as Record<string, HTMLElement> }, writeOutput, disposeTerminal: vi.fn(),
+    terminalHosts: { current: {} as Record<string, HTMLElement> }, writeOutput, commandToken: () => "a".repeat(32), disposeTerminal: vi.fn(),
     focusTerminal: vi.fn(), refitTerminal: vi.fn(), getCurrentDirectory,
   };
   return { useTerminal: (_id: string, _active: boolean, settings: unknown, _notify: unknown, { detachedIds }: { detachedIds: string[] }) => {

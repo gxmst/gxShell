@@ -5,6 +5,9 @@ import type { types } from "../../../wailsjs/go/models";
 import { t, type LangKey } from "../../i18n";
 import { useAnimatedPresence } from "../../hooks/useAnimatedPresence";
 import { useActiveIndicator } from "../../hooks/useActiveIndicator";
+import { isImeComposing } from "../../utils/ime";
+import { handleTabKeyDown } from "../../utils/tabNavigation";
+import { ProgressBar, TransferIndicator } from "../ProgressBar/ProgressBar";
 
 type ActivityFilter = "all" | "unread" | "errors" | "audit";
 type AuditSourceFilter = "all" | "gui" | "ai" | "cli";
@@ -89,6 +92,7 @@ export function ActivityCenter({
   const isControlled = controlledOpen !== undefined;
   const isOpen = isControlled ? controlledOpen : internalOpen;
   const panelPresence = useAnimatedPresence(isOpen);
+  const center = useRef<HTMLDivElement>(null);
   const filters = useRef<HTMLDivElement>(null);
   const selection = useActiveIndicator(filters, "button.active", panelPresence.present ? filter : null);
   const unread = unreadCount ?? activities.filter((item) => item.unread).length;
@@ -101,10 +105,22 @@ export function ActivityCenter({
   useEffect(() => {
     if (!isOpen) return;
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") setOpen(false);
+      if (event.defaultPrevented || event.key !== "Escape" || isImeComposing(event)) return;
+      event.preventDefault();
+      setOpen(false);
+      if (center.current?.contains(document.activeElement)) {
+        center.current.querySelector<HTMLButtonElement>(".activity-center-trigger")?.focus();
+      }
     };
+    const dismissOutside = (event: PointerEvent) => {
+      if (!center.current?.contains(event.target as Node)) setOpen(false);
+    };
+    document.addEventListener("pointerdown", dismissOutside, true);
     window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("pointerdown", dismissOutside, true);
+      window.removeEventListener("keydown", onKeyDown);
+    };
   }, [isOpen, setOpen]);
 
   const visible = useMemo(() => activities.filter((item) => {
@@ -131,7 +147,7 @@ export function ActivityCenter({
   };
 
   return (
-    <div className={`activity-center ${className}`.trim()}>
+    <div ref={center} className={`activity-center ${className}`.trim()}>
       {showTrigger && (trigger || (
         <button
           type="button"
@@ -141,6 +157,7 @@ export function ActivityCenter({
           aria-expanded={isOpen}
           onClick={() => setOpen(!isOpen)}
         >
+          <TransferIndicator locale={locale} />
           <Bell size={15} />
           {unread > 0 && <span className="activity-center-badge" aria-label={`${unread}`}>{unread > 99 ? "99+" : unread}</span>}
         </button>
@@ -170,7 +187,8 @@ export function ActivityCenter({
             </div>
           </header>
 
-          <div className="activity-center-filters" ref={filters} data-indicator-ready={selection.ready} role="tablist" aria-label={t(locale, "notificationCenter")}>
+          <ProgressBar locale={locale} />
+          <div className="activity-center-filters" onKeyDown={handleTabKeyDown} ref={filters} data-indicator-ready={selection.ready} role="tablist" aria-label={t(locale, "notificationCenter")}>
             <span className={selection.animated ? "activity-filter-indicator sliding-indicator-animated" : "activity-filter-indicator"} style={selection.style} aria-hidden="true" />
             {(["all", "unread", "errors", "audit"] as ActivityFilter[]).map((item) => {
               const label = item === "all"
@@ -180,7 +198,7 @@ export function ActivityCenter({
                   : item === "errors"
                     ? t(locale, "notificationErrors")
                     : t(locale, "auditTab");
-              return <button key={item} type="button" role="tab" aria-selected={filter === item} className={filter === item ? "active" : ""} onClick={() => setFilter(item)}>{label}</button>;
+              return <button key={item} type="button" role="tab" tabIndex={filter === item ? 0 : -1} aria-selected={filter === item} className={filter === item ? "active" : ""} onClick={() => setFilter(item)}>{label}</button>;
             })}
           </div>
 

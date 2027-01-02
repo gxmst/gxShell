@@ -1,0 +1,35 @@
+:root {
+  --text: #182232;
+  --muted: #566375;
+  --document-bg: #fff;
+  --accent: #295ccc;
+  --border: #e1e5eb;
+  --border-strong: #cfd7e1;
+  --code-bg: #f2f5f8;
+  --font-mono: Consolas, Menlo, monospace;
+}
+
+* { box-sizing: border-box; }
+body { margin: 0; background: #fff; padding: clamp(18px, 5vw, 64px); }
+.md-document > :last-child { margin-bottom: 0; }
+.md-document .md-code-block { border: 1px solid var(--border-strong); border-radius: 7px; }
+.md-document .md-code-header { color: var(--muted); border-bottom: 1px solid var(--border); }
+.md-document pre { white-space: pre-wrap; overflow-wrap: anywhere; margin: 0; }
+.md-document pre code { display: block; }
+.md-document .hljs-keyword, .md-document .hljs-built_in { color: #673caf; }
+.md-document .hljs-number, .md-document .hljs-string { color: #0a705a; }
+.md-document .hljs-attr, .md-document .hljs-title { color: #075896; }
+.md-document .hljs-comment { color: var(--muted); font-style: italic; }
+.md-document .md-mermaid, .md-document div.md-formula { text-align: center; margin-block: 1.1em; }
+.md-document .md-mermaid { white-space: pre-wrap; }
+.md-document math { font-family: 'Cambria Math', 'STIX Two Math', math; font-size: 1.1em; }
+@page { margin: 18mm; }
+@media print {
+  body { padding: 0; }
+  .md-document :is(pre, code, .md-formula) { overflow: visible; }
+  .md-document :is(img, .md-mermaid img) { max-height: 220mm; object-fit: contain; }
+  .md-document table { overflow: visible; }
+  .md-document thead { display: table-header-group; }
+  .md-document .md-code-header { break-after: avoid; }
+  .md-document p { orphans: 2; widows: 2; }
+}

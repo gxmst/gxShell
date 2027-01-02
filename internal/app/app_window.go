@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"net/netip"
 	"net/url"
 	"path"
 	"strconv"
@@ -168,7 +169,7 @@ func (a *App) closeAllViewWindows() {
 // independent view is open, and restore it when the last view closes.
 func (a *App) hideMainWithViews() bool {
 	main := runtime.MainWindow(a.ctx.Get())
-	if main == nil {
+	if main == nil || main.Name() != "main" {
 		return false
 	}
 	// Decide on the UI thread so the last child cannot restore the main window
@@ -287,6 +288,8 @@ func (a *App) openSessionView(kind, id, title string) error {
 }
 
 type desktopView struct {
+	closing         bool
+	files           documentQueue
 	window          *application.WebviewWindow
 	title           string
 	form            bool
@@ -321,7 +324,7 @@ func parseQuickTarget(raw string) (username, host string, port int, ok bool) {
 	if trimmed == "" || strings.ContainsAny(trimmed, " \t\r\n") {
 		return "", "", 0, false
 	}
-	at := strings.IndexByte(trimmed, '@')
+	at := strings.LastIndexByte(trimmed, '@')
 	if at <= 0 || at == len(trimmed)-1 {
 		return "", "", 0, false
 	}
@@ -347,7 +350,12 @@ func parseQuickTarget(raw string) (username, host string, port int, ok bool) {
 		return username, host, port, true
 	}
 	if strings.Count(rest, ":") > 1 {
-		return "", "", 0, false
+		// Unbracketed IPv6 is always the complete address, without a port.
+		addr, err := netip.ParseAddr(rest)
+		if err != nil || !addr.Is6() {
+			return "", "", 0, false
+		}
+		return username, rest, port, true
 	}
 	if idx := strings.LastIndexByte(rest, ':'); idx > 0 {
 		if p, err := strconv.Atoi(rest[idx+1:]); err == nil && p >= 1 && p <= 65535 {
@@ -408,11 +416,20 @@ func (a *App) openView(options application.WebviewWindowOptions, form bool) erro
 }
 
 func (a *App) openViewWithOptions(options application.WebviewWindowOptions, form bool, reusable bool, reopenData any) error {
-	if runtime.MainWindow(a.ctx.Get()) == nil {
+	if !a.canLaunch() {
 		return errors.New("desktop unavailable")
 	}
-	a.openViewMu.Lock()
-	defer a.openViewMu.Unlock()
+	return application.InvokeSyncWithError(func() error {
+		a.openViewMu.Lock()
+		defer a.openViewMu.Unlock()
+		return a.openViewLocked(options, form, reusable, reopenData)
+	})
+}
+
+func (a *App) openViewLocked(options application.WebviewWindowOptions, form bool, reusable bool, reopenData any) error {
+	if !a.canLaunch() {
+		return errors.New("desktop unavailable")
+	}
 	key := options.Name
 	a.windowMu.Lock()
 	existing := a.viewWindows[key]
@@ -445,16 +462,25 @@ func (a *App) openViewWithOptions(options application.WebviewWindowOptions, form
 	themeName, lang, scale := a.windowRuntimePrefs()
 	applyWindowThemeOptions(&options, themeName)
 	options.URL = appendURLWindowParams(options.URL, themeName, lang)
-	options.EnableFileDrop = strings.HasPrefix(key, "sftp-")
+	options.EnableFileDrop = options.EnableFileDrop || strings.HasPrefix(key, "sftp-")
 	options.Zoom = float64(scale) / 100
 	options.Hidden = true
 	win := application.Get().Window.NewWithOptions(options)
+	a.trackView(win, options, form, reusable)
+	return nil
+}
+
+func (a *App) trackView(win *application.WebviewWindow, options application.WebviewWindowOptions, form, reusable bool) *desktopView {
+	key := options.Name
 	view := &desktopView{window: win, title: options.Title, form: form, reusable: reusable}
 	a.windowMu.Lock()
 	if a.viewWindows == nil {
 		a.viewWindows = make(map[string]*desktopView)
 	}
 	a.viewWindows[key] = view
+	if key == readerName && runtime.MainWindow(a.ctx.Get()) == nil {
+		a.ctx.Set(runtime.WithWindow(application.Get().Context(), win))
+	}
 	a.windowMu.Unlock()
 	win.RegisterHook(events.Common.WindowClosing, func(e *application.WindowEvent) {
 		a.windowMu.Lock()
@@ -489,6 +515,14 @@ func (a *App) openViewWithOptions(options application.WebviewWindowOptions, form
 			return
 		}
 		delete(a.viewWindows, key)
+		if key == readerName && runtime.MainWindow(a.ctx.Get()) == win {
+			// Other views can outlive a reader-only launch. Keep the application
+			// context for future opens, without retaining a destroyed HWND.
+			a.ctx.Set(application.Get().Context())
+		}
+		if len(a.viewWindows) == 0 && runtime.MainWindow(a.ctx.Get()) == nil {
+			a.forceClose.Store(true)
+		}
 		restoreMain := a.visibleViewCountLocked() == 0 && a.restoreMainAfterViews
 		if restoreMain {
 			a.restoreMainAfterViews = false
@@ -534,7 +568,7 @@ func (a *App) openViewWithOptions(options application.WebviewWindowOptions, form
 		timer.Stop()
 	}
 	a.windowMu.Unlock()
-	return nil
+	return view
 }
 
 // RevealWindow shows a hidden child window once its first themed UI frame has
@@ -618,6 +652,12 @@ func (a *App) setFormCloseGuard(ctx context.Context, guarded bool) *application.
 	defer a.windowMu.Unlock()
 	if view := a.viewWindows[win.Name()]; view != nil && view.window == win && view.form {
 		view.guardClose = guarded
+		if win.Name() == readerName && !guarded {
+			view.closing = true
+			if len(a.viewWindows) == 1 && runtime.MainWindow(a.ctx.Get()) == win {
+				a.forceClose.Store(true)
+			}
+		}
 		return win
 	}
 	return nil
@@ -645,12 +685,27 @@ func (a *App) dispatchTerminalDataToChild(sessionID string, payload map[string]a
 	}
 }
 
-// ShowWorkbench brings a pending workbench dialog to the foreground when
-// a detached terminal is the only visible window.
+// A reader-only launch creates the workbench lazily. Keep both windows alive
+// so switching to a terminal never unmounts the open editors.
 func (a *App) ShowWorkbench() {
-	ctx := a.ctx.Get()
-	runtime.WindowShow(ctx)
-	runtime.WindowUnminimise(ctx)
+	if !a.canLaunch() {
+		return
+	}
+	application.InvokeSync(func() {
+		if !a.canLaunch() {
+			return
+		}
+		a.workbenchOnce.Do(func() {
+			host := application.Get()
+			options := workbenchOptions()
+			ApplyInitialMainWindowTheme(&options)
+			win := host.Window.NewWithOptions(options)
+			a.prepareWorkbench(runtime.WithWindow(host.Context(), win))
+		})
+		ctx := a.ctx.Get()
+		runtime.WindowShow(ctx)
+		runtime.WindowUnminimise(ctx)
+	})
 }
 
 func (a *App) DockTerminalWindow(ctx context.Context) {

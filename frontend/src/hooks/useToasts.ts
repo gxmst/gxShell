@@ -16,6 +16,8 @@ export type UseToastsOptions = {
   activityStorageKey?: string;
   /** Default duration for legacy and object notifications. */
   toastDurationMs?: number;
+  /** Give failures and interactive messages enough time to read and act. */
+  attentionDurationMs?: number;
 };
 
 export type UseToastsResult = {
@@ -30,6 +32,7 @@ export type UseToastsResult = {
   notifyActivity: (input: NotifyOptions) => void;
   dismissToast: (id: string) => void;
   clearToasts: () => void;
+  setToastsPaused: (paused: boolean) => void;
   markActivityRead: (id: string) => void;
   markAllActivitiesRead: () => void;
   removeActivity: (id: string) => void;
@@ -104,6 +107,7 @@ export function useToasts(options: UseToastsOptions = {}): UseToastsResult {
   const maxActivities = Math.max(1, options.maxActivities ?? DEFAULT_MAX_ACTIVITIES);
   const storageKey = options.activityStorageKey;
   const defaultDuration = options.toastDurationMs ?? DEFAULT_TOAST_DURATION_MS;
+  const attentionDuration = options.attentionDurationMs ?? defaultDuration;
   const [toasts, setToasts] = useState<Toast[]>([]);
   const [activities, setActivities] = useState<ActivityRecord[]>(() => {
     if (!storageKey) return [];
@@ -115,15 +119,19 @@ export function useToasts(options: UseToastsOptions = {}): UseToastsResult {
   });
   const counter = useRef(0);
   const timers = useRef<Map<string, number>>(new Map());
+  const deadlines = useRef(new Map<string, number>());
+  const pausedAt = useRef<number | null>(null);
   const activeKeys = useRef<Map<string, string>>(new Map());
 
   useEffect(() => {
     const pending = timers.current;
     const keys = activeKeys.current;
+    const expiry = deadlines.current;
     return () => {
       pending.forEach((id) => clearTimeout(id));
       pending.clear();
       keys.clear();
+      expiry.clear();
     };
   }, []);
 
@@ -143,6 +151,7 @@ export function useToasts(options: UseToastsOptions = {}): UseToastsResult {
     const entry = Array.from(activeKeys.current).find(([, activeId]) => activeId === id);
     if (!entry) return;
     activeKeys.current.delete(entry[0]);
+    deadlines.current.delete(id);
     const timer = timers.current.get(id);
     if (timer) clearTimeout(timer);
     const remove = () => {
@@ -154,10 +163,34 @@ export function useToasts(options: UseToastsOptions = {}): UseToastsResult {
     timers.current.set(id, window.setTimeout(remove, EXIT_MS));
   }, []);
 
+  const setToastsPaused = useCallback((pause: boolean) => {
+    if (pause === (pausedAt.current !== null)) return;
+    // Only active, timed notifications have a deadline. Exit animations and
+    // explicitly persistent messages continue to follow their own lifecycle.
+    const now = Date.now();
+    if (pause) {
+      pausedAt.current = now;
+      for (const id of deadlines.current.keys()) {
+        clearTimeout(timers.current.get(id));
+        timers.current.delete(id);
+      }
+    } else {
+      const elapsed = now - (pausedAt.current ?? now);
+      pausedAt.current = null;
+      for (const [id, deadline] of deadlines.current) {
+        const due = deadline + elapsed;
+        deadlines.current.set(id, due);
+        timers.current.set(id, window.setTimeout(() => dismissToast(id), Math.max(0, due - now)));
+      }
+    }
+  }, [dismissToast]);
+
   const clearToasts = useCallback(() => {
     timers.current.forEach((timer) => clearTimeout(timer));
     timers.current.clear();
     activeKeys.current.clear();
+    deadlines.current.clear();
+    pausedAt.current = null;
     setToasts([]);
   }, []);
 
@@ -239,12 +272,15 @@ export function useToasts(options: UseToastsOptions = {}): UseToastsResult {
     };
     setToasts((items) => [...items, toast]);
 
-    const durationMs = input.durationMs ?? defaultDuration;
+    const attention = tone === "error" || tone === "warning" || input.actions?.length;
+    const durationMs = input.durationMs ?? (attention ? attentionDuration : defaultDuration);
     if (durationMs > 0 && Number.isFinite(durationMs)) {
-      const timer = window.setTimeout(() => dismissToast(id), durationMs);
-      timers.current.set(id, timer);
+      deadlines.current.set(id, (pausedAt.current ?? Date.now()) + durationMs);
+      if (pausedAt.current === null) {
+        timers.current.set(id, window.setTimeout(() => dismissToast(id), durationMs));
+      }
     }
-  }, [defaultDuration, dismissToast]);
+  }, [attentionDuration, defaultDuration, dismissToast]);
 
   const notify = useCallback((input: NotifyInput, legacyTone?: ToastTone, legacyOptions?: LegacyNotifyOptions) => {
     const isLegacyCall = typeof input === "string";
@@ -296,6 +332,7 @@ export function useToasts(options: UseToastsOptions = {}): UseToastsResult {
     notifyActivity,
     dismissToast,
     clearToasts,
+    setToastsPaused,
     markActivityRead,
     markAllActivitiesRead,
     removeActivity,

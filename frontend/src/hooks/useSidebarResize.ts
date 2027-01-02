@@ -123,6 +123,8 @@ export function useSidebarResize({
 
   return {
     effectiveSidebarWidth, sidebarResizing, beginSidebarResize, resetSidebarResize, adjustSidebarWidth,
+    // Keep the document and its toolbar usable in a narrow, scaled WebView.
+    needsDocumentDrawer: viewportWidth < 520,
     sidebarPanelMin: SIDEBAR_PANEL_MIN,
     sidebarPanelMax: Math.max(SIDEBAR_PANEL_MIN, Math.round(viewportWidth * SIDEBAR_PANEL_MAX_VW)),
   };

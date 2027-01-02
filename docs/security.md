@@ -68,7 +68,9 @@ credentials away from ordinary profile data and terminal input.
   an immediate individual click and never joins a batch under scoped trust.
   Prompted commands include a short classifier-derived explanation of their
   recognized behavior and target.
-- The profile editor also offers **Full trust for 1 hour**. After the native
+- The profile editor offers full trust for one hour or until gxShell exits.
+  The latter grant lives in process memory and is scoped to the profile,
+  alias and connection endpoint. After the native
   activation confirmation, CLI and MCP commands of all tiers run without
   execution approval prompts until expiry or revocation. Known host
   self-destruction (critical-directory removal, disk destruction, fork bombs)
@@ -117,7 +119,8 @@ credentials away from ordinary profile data and terminal input.
 - Terminal highlighting and links are display-layer decorations; they do not rewrite SSH output or inject ANSI data.
 - Local text-file access is limited to files the user selected through a native dialog, OS open action, drag-and-drop, or authorized siblings.
 - Local document grants capture the directory identity for the session. Reads, PDF streams and atomic text replacement use Go directory-root operations, reject links/special files, and cannot follow a later symlink/junction outside that root. Replacing an authorized directory requires explicitly reopening the document. Markdown relative resources use the same directory boundary.
-- Text reads reject invalid UTF-8 and binary control bytes before crossing the renderer boundary. Local and remote text saves recheck the existing file as well as the new text, so a file replaced by a binary after preview is not silently overwritten. Filename variants such as `.env.*` do not bypass content validation. Remote rereads add network IO and do not provide an atomic snapshot against another remote writer.
+- Local Markdown reads decode BOM-marked UTF-16LE and UTF-16BE before UTF-8 and binary control-byte checks. Other text files require UTF-8. Local and remote saves recheck the existing file as well as the new text before replacement. Remote rereads add network IO and cannot provide an atomic snapshot against another remote writer.
+- Windows protects Markdown recovery drafts and local version history with user-scoped DPAPI. Restoring an earlier version updates the draft and requires an explicit save. Exported HTML and imported images are ordinary files at the chosen destination and in the document's `assets/` directory. [Markdown recovery and export](development/markdown-reading.md)
 - Workspace restore accepts only paths recorded by the backend in the config directory's `document-access.dat`. Renderer storage alone cannot grant access. Missing or invalid history leaves documents unauthorized; documents opened before this record existed need to be selected or confirmed once again. The history contains paths, not document contents, and cannot be opened as an editable text sibling.
 - SFTP resume binds partial files to a source identity, path, size, and modification time, then compares the full existing prefix before appending. A changed prefix restarts the transfer; legacy partials are not resumed. Verification reads the prefix again and adds network I/O. This does not provide a snapshot of a source that changes during the transfer.
 - Directory downloads keep an open local directory root for child-directory creation, temporary writes, replacement, rollback and cleanup. Links introduced before or during a transfer cannot redirect these operations outside that root. Windows case collisions and trailing-dot/space aliases are rejected before any downloaded entries are written.

@@ -20,6 +20,26 @@ export function mermaidThemeFor(element: Element | null): MermaidTheme {
   return ['Dark', 'Deep Blue', 'Ember Terminal', 'Twilight Amber'].includes(name || '') ? 'dark' : 'default';
 }
 
+// A local paper choice can add or remove data-theme on the viewer at any
+// time. Observe both levels even while an override masks the app theme.
+export function observeMermaidTheme(root: Element, apply: (theme: MermaidTheme) => void) {
+  let current: MermaidTheme | undefined;
+  const refresh = () => {
+    const next = mermaidThemeFor(root);
+    if (current === next) return;
+    current = next;
+    apply(next);
+  };
+  const observer = new MutationObserver(refresh);
+  for (let node: Element | null = root; node; node = node.parentElement) {
+    if (node.matches('.markdown-viewer, [data-theme]')) {
+      observer.observe(node, { attributes: true, attributeFilter: ['data-theme'] });
+    }
+  }
+  refresh();
+  return () => observer.disconnect();
+}
+
 export function renderMermaid(source: string, theme: MermaidTheme, signal: AbortSignal): Promise<MermaidDrawing | null> {
   // initialize() changes global Mermaid state. Keep configuration and rendering
   // in the same queue, including when several documents render concurrently.
@@ -37,7 +57,7 @@ export function renderMermaid(source: string, theme: MermaidTheme, signal: Abort
       htmlLabels: false,
       flowchart: { htmlLabels: false },
       fontFamily: '"Segoe UI", "Microsoft YaHei", sans-serif',
-      secure: ['secure', 'securityLevel', 'startOnLoad', 'maxTextSize', 'maxEdges', 'suppressErrorRendering', 'dompurifyConfig', 'htmlLabels'],
+      secure: ['secure', 'themeCSS', 'fontFamily', 'themeVariables', 'securityLevel', 'startOnLoad', 'maxTextSize', 'maxEdges', 'suppressErrorRendering', 'dompurifyConfig', 'htmlLabels'],
     });
     // A private, measurable container prevents parse-error SVGs or abandoned
     // renders from leaking into the app. display:none would break text sizing.

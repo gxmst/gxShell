@@ -21,44 +21,41 @@ gxShell 是一个基于 Go、Wails 和 WebView2 构建的 Windows SSH 工作台�
 
 ## 下载
 
-**[下载 Windows x64 版](https://github.com/gxmst/gxShell/releases/latest)** · [1.9.0 更新内容](CHANGELOG.md#190---2026-12-27)
+**[下载 Windows x64 版](https://github.com/gxmst/gxShell/releases/latest)** · [1.9.1 更新内容](CHANGELOG.md#191---2027-01-02)
 
 运行需要 Windows 10/11 x64 和 Microsoft WebView2 Runtime。请从同一发布页下载 Windows
-压缩包和 `SHA256SUMS.txt`。以 1.9.0 为例，在下载目录运行以下命令，将结果与校验文件比对。
+压缩包和 `SHA256SUMS.txt`。以 1.9.1 为例，在下载目录运行以下命令，将结果与校验文件比对。
 
 ```powershell
-Get-FileHash .\gxShell-v1.9.0-windows-amd64.zip -Algorithm SHA256
+Get-FileHash .\gxShell-v1.9.1-windows-amd64.zip -Algorithm SHA256
 ```
 
 校验一致后解压，双击根目录的 `gxShell.exe` 启动。程序尚未签名，首次运行时 Windows
 可能显示 SmartScreen 提示。可选 CLI 和使用说明位于 `CLI/`，便携 Skill 位于 `skills/gxshell/`。
 
-**1.9.0** 支持按服务器筛选标签、单独切换一个 SSH 终端的编码，以及逐步审阅并执行
-Markdown 运维手册。双栏 SFTP 可比对文件内容、重试失败项，并在解压合并前预览冲突。
+**1.9.1** 新增轻量 Markdown 阅读器。从资源管理器打开文件，单击段落就能编辑。
+需要使用终端时，点击「打开工作台」即可进入 SSH 工作台。
 
 [Android 伴侣](mobile/README.md) 单独构建，可从 [Android Actions](https://github.com/gxmst/gxShell/actions/workflows/android.yml) 下载调试版 APK。
 
+## 打开和编辑 Markdown
+
+1. 在资源管理器中右键单击本地 `.md` 或 `.markdown` 文件，通过「打开方式」选择 `gxShell.exe`。继续打开其他文件时，阅读器会在同一窗口添加标签。
+2. 在阅读器里单击段落开始写作。在工作台的文档标签里，双击段落即可编辑。按 `Ctrl+/` 切换「写作」和「源码」，也可以打开分栏预览，边写边看排版。
+3. 按 `Ctrl+S` 保存。本地文件也可选空闲或失焦时自动保存。如果其他程序修改了文件，可以先对比磁盘内容与草稿，再决定保留哪一份。
+
+侧栏可以跳转到小节或打开同目录的文件。分享时可导出离线 HTML，也可按 `Ctrl+P` 选择系统 PDF 打印机。
+[Markdown 编辑、恢复和导出说明](docs/development/markdown-reading.md)
+
 ## 接入 AI 客户端
 
-在设置中开启「CLI / MCP 服务」并重启 gxShell，再给需要开放的服务器启用访问
-并设置别名。使用期间保持 gxShell 运行。
+1. 在 **设置 → 安全与主机 → AI 接入** 中打开开关，保存并重启 gxShell。
+2. 编辑目标服务器，勾选 **允许外部 AI 访问** 并填写别名。
+3. 保持 gxShell 运行，点击 **复制 AI 接入提示词**，粘贴给能调用本机工具的 AI。
 
-MCP 在 AI 客户端的全局或项目设置中注册一次即可，同一范围的新对话无需重复配置。
-从解压后的发布目录生成 stdio 配置片段：
-
-```powershell
-.\CLI\gxshell-cli.exe mcp config --client claude --transport stdio
-.\CLI\gxshell-cli.exe mcp config --client codex --transport stdio
-```
-
-将对应片段合入客户端设置；这两个命令只输出配置，不会自动注册。stdio 自动
-读取本机令牌，无需将令牌写进配置；也可使用需要令牌认证的 Streamable HTTP
-入口 `http://127.0.0.1:56789/mcp`。详见 [MCP 接入指南](docs/mcp.zh-CN.md)。
-能够执行本机命令的客户端仍可使用 [CLI 和 Agent 规范](docs/agent-guide.md)，
-两种入口共用审批和 SSH 会话。
-
-[gxshell Skill](skills/README.md) 包含 Agent 规范和 CLI 参考文档。在解压目录或仓库根目录
-运行 `.\scripts\install-skill.ps1 -Client claude` 或 `.\scripts\install-skill.ps1 -Client codex` 即可安装。
+提示词让 AI 优先使用已注册的 MCP 工具，未发现工具时才尝试本机 CLI。
+如需长期接入，可在 **高级配置** 复制 Codex 或 Claude Code 配置。
+[接入指南](docs/mcp.zh-CN.md) 介绍了具体操作。[gxshell Skill](skills/README.md) 可选。
 
 ## 演示
 
@@ -93,8 +90,8 @@ CLI/MCP 结果和 AI 上下文中已识别的凭据会在送往模型前捕获�
 可选择独立收集退出码或发送到交互终端，并从「通知中心 → 变更审计」记录人工复查结论。
 [手册写法与执行范围](docs/features.md#named-runbook-steps)
 
-逐项审阅操作，只批准需要执行的内容。普通信任可按 1、4、8、24 小时授予，敏感和
-高风险操作仍需确认。另可经原生确认开启「完全信任 1 小时」，CLI/MCP 命令（包括
+逐项审阅操作，只批准需要执行的内容。普通信任可选 1 或 12 小时，敏感和
+高风险操作仍需确认。完全信任可选 1 小时或直到程序关闭。经原生确认后，CLI/MCP 命令（包括
 凭据使用）不再弹执行审批，输出保护及已识别的主机自毁拦截仍生效。信任到期自动
 失效，也可主动撤销；复制或导入不会继承授权。这些机制不是任意脚本的执行沙箱。
 详见[安全模型](docs/security.md)。
@@ -179,7 +176,7 @@ CLI/MCP 结果和 AI 上下文中已识别的凭据会在送往模型前捕获�
 - WebView2、托盘、系统凭据存储和文件关联在非支持版本上可能存在差异。
 - 监控 Windows 主机需要能通过 SSH 调用 PowerShell。Docker 管理通过 SSH 调用远端的 Docker 命令行工具。
 - ProxyJump 支持一层跳板机；终端分屏最多同时显示四个终端。
-- 文本编辑支持最大 5 MiB 的 UTF-8 文件；PDF 为只读查看，最大 50 MiB。
+- 文本编辑支持最大 20 MiB 的 UTF-8 文件。本地 Markdown 还支持带 BOM 的 UTF-16LE 和 UTF-16BE。PDF 为只读查看，最大 50 MiB。
 
 ## 许可证
 

@@ -4,7 +4,7 @@ import { Check, Code, Copy, Maximize2, Minus, Plus, RefreshCw, ScanLine, X } fro
 import { ModalShell } from '../modals/ModalShell';
 import { writeClipboardText } from '../../utils/clipboard';
 import { t } from '../../i18n';
-import { mermaidThemeFor, renderMermaid, type MermaidDrawing, type MermaidTheme } from './mermaidRenderer';
+import { observeMermaidTheme, renderMermaid, type MermaidDrawing, type MermaidTheme } from './mermaidRenderer';
 
 type Notify = (message: string, tone?: 'info' | 'error' | 'success') => void;
 type DiagramState = { status: 'loading' } | { status: 'ready'; drawing: MermaidDrawing } | { status: 'error'; message: string };
@@ -16,6 +16,7 @@ function sourceFor(host: HTMLElement) {
 function MermaidDiagram({ host, source, theme, index, locale, visible, onNotify }: {
   host: HTMLElement; source: string; theme: MermaidTheme; index: number; locale: string; visible: boolean; onNotify?: Notify;
 }) {
+  const [nearby, setNearby] = useState(typeof IntersectionObserver === 'undefined');
   const [state, setState] = useState<DiagramState>({ status: 'loading' });
   const [attempt, setAttempt] = useState(0);
   const [showSource, setShowSource] = useState(false);
@@ -32,7 +33,16 @@ function MermaidDiagram({ host, source, theme, index, locale, visible, onNotify 
   const title = t(locale, "diagramTitle", { count: String(index + 1) });
 
   useEffect(() => {
-    if (!visible) return;
+    if (!visible || typeof IntersectionObserver === 'undefined') return;
+    const observer = new IntersectionObserver(entries => {
+      setNearby(entries.some(entry => entry.isIntersecting));
+    }, { root: host.closest('.markdown-viewer-content'), rootMargin: '600px 0px' });
+    observer.observe(host);
+    return () => observer.disconnect();
+  }, [visible, host]);
+
+  useEffect(() => {
+    if (!visible || (!nearby && !expanded)) return;
     // Successful drawings survive tab switches; an interrupted render retries.
     const previous = lastRender.current;
     if (previous?.source === source && previous.theme === theme && previous.attempt === attempt) {
@@ -54,7 +64,7 @@ function MermaidDiagram({ host, source, theme, index, locale, visible, onNotify 
       setState({ status: 'error', message: error instanceof Error ? error.message : String(error) });
     });
     return () => controller.abort();
-  }, [attempt, host, source, theme, visible]);
+  }, [attempt, host, source, theme, visible, nearby, expanded]);
 
   useEffect(() => {
     if (!visible && expanded) {
@@ -170,13 +180,7 @@ export function MermaidDiagrams({ rootRef, html, visible, previewKey, locale, on
       }
     }
     setHosts(blocks);
-    const shell = root?.closest('[data-theme]');
-    const updateTheme = () => setTheme(mermaidThemeFor(root));
-    updateTheme();
-    if (!shell) return;
-    const observer = new MutationObserver(updateTheme);
-    observer.observe(shell, { attributes: true, attributeFilter: ['data-theme'] });
-    return () => observer.disconnect();
+    if (root && blocks.length && visible) return observeMermaidTheme(root, setTheme);
   }, [html, previewKey, rootRef, visible]);
 
   return <>{hosts.map((host, index) => createPortal(

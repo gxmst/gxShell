@@ -2,6 +2,7 @@ import { act, fireEvent, render, screen, waitFor, within } from '@testing-librar
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { DocumentTestWorker } from '../../test/documentWorker';
 import { memoryStorage } from '../../test/memoryStorage';
+import { updateDocumentAppearance } from '../../utils/documentReadingState';
 import { WorkspaceWindow } from '../NativeTerminal/WorkspaceWindow';
 import MarkdownViewer from './MarkdownViewer';
 
@@ -13,6 +14,13 @@ const appMocks = vi.hoisted(() => ({
   readRemoteBackup: vi.fn(),
   restoreRemoteBackup: vi.fn(),
   readLocalFile: vi.fn(),
+  readDraft: vi.fn(),
+  saveDraft: vi.fn(),
+  readRemoteDraft: vi.fn(),
+  saveRemoteDraft: vi.fn(),
+  deleteRemoteDraft: vi.fn(),
+  deleteDraft: vi.fn(),
+  checkVersion: vi.fn(),
   readLocalPdf: vi.fn(),
   readLocalResource: vi.fn(),
   readRemoteFile: vi.fn(),
@@ -20,6 +28,7 @@ const appMocks = vi.hoisted(() => ({
   resolveLocalLink: vi.fn(),
   resolveRemoteLink: vi.fn(),
   writeLocalFile: vi.fn(),
+  recreate: vi.fn(),
   writeRemoteFile: vi.fn(),
   // The version every loaded document reports, and the envelope the write
   // adapter returns. A test that exercises the conflict dialog swaps
@@ -41,6 +50,14 @@ vi.mock('../../../wailsjs/runtime/runtime', () => ({
 // in and the mocks keep their plain-string contract; the write mocks still see
 // the version so the assertions can check it is the one that was loaded.
 vi.mock('../../../wailsjs/go/app/App', () => ({
+  ReadMarkdownDraft: appMocks.readDraft,
+  RecreateMarkdownFile: appMocks.recreate,
+  CheckLocalFileVersion: appMocks.checkVersion,
+  SaveMarkdownDraft: appMocks.saveDraft,
+  DeleteMarkdownDraft: appMocks.deleteDraft,
+  ReadRemoteMarkdownDraft: appMocks.readRemoteDraft,
+  SaveRemoteMarkdownDraft: appMocks.saveRemoteDraft,
+  DeleteRemoteMarkdownDraft: appMocks.deleteRemoteDraft,
   GetSettings: async () => ({ language: 'en' }),
   RegisterConnectionWindow: async () => undefined,
   RevealWindow: async () => undefined,
@@ -92,7 +109,10 @@ function deferred<T>() {
 }
 
 describe('MarkdownViewer saving', () => {
-  afterEach(() => vi.unstubAllGlobals());
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
   beforeEach(() => {
     DocumentTestWorker.instances = [];
     appMocks.events.clear();
@@ -101,13 +121,344 @@ describe('MarkdownViewer saving', () => {
     appMocks.listRemoteBackups.mockClear();
     appMocks.readRemoteBackup.mockResolvedValue({ content: 'old snapshot', version: 'snapshot-version' });
     appMocks.restoreRemoteBackup.mockReset();
-    appMocks.readLocalFile.mockResolvedValue('original\n');
+    appMocks.readLocalFile.mockReset().mockResolvedValue('original\n');
+    vi.stubGlobal('localStorage', memoryStorage());
+    appMocks.readDraft.mockReset().mockResolvedValue(null);
+    appMocks.readRemoteDraft.mockReset().mockResolvedValue(null);
+    appMocks.saveRemoteDraft.mockReset().mockResolvedValue(undefined);
+    appMocks.deleteRemoteDraft.mockReset().mockResolvedValue(undefined);
+    appMocks.saveDraft.mockReset().mockResolvedValue(undefined);
+    appMocks.deleteDraft.mockReset().mockResolvedValue(undefined);
+    appMocks.checkVersion.mockReset().mockResolvedValue(false);
+    appMocks.documentVersion = 'v1';
     appMocks.writeLocalFile.mockReset();
+    appMocks.recreate.mockReset();
     appMocks.readRemoteFile.mockReset();
     appMocks.writeRemoteFile.mockReset();
     // A test that exercises the conflict dialog swaps this envelope; reset it
     // so the swap cannot leak into the next test.
     appMocks.saveResult = { saved: true, conflict: false, version: 'v2' };
+  });
+
+  it('saves successive local Markdown versions in place and leaves editing on Escape', async () => {
+    const copy = vi.fn();
+    appMocks.readLocalFile.mockResolvedValue('original\r\n');
+    render(<MarkdownViewer active filePath="/note.md" onClose={vi.fn()} onSaveCopy={copy} />);
+    fireEvent.doubleClick(await screen.findByText('original', {}, { timeout: 5000 }));
+    const editor = await screen.findByLabelText('Source editor');
+    fireEvent.change(editor, { target: { value: 'first\n' } });
+    fireEvent.keyDown(editor, { key: 's', ctrlKey: true, shiftKey: true });
+    expect(copy).toHaveBeenCalledWith('first\r\n', '/note.md', 'UTF-8');
+    expect(appMocks.writeLocalFile).not.toHaveBeenCalled();
+    fireEvent.keyDown(editor, { key: 's', ctrlKey: true });
+    await waitFor(() => expect(appMocks.deleteDraft).toHaveBeenCalledOnce());
+    expect(appMocks.writeLocalFile).toHaveBeenCalledWith('/note.md', 'first\r\n', 'v1');
+    expect(screen.getByLabelText('Source editor')).toBe(editor);
+    fireEvent.change(editor, { target: { value: 'second\n' } });
+    fireEvent.keyDown(editor, { key: 's', ctrlKey: true });
+    await waitFor(() => expect(appMocks.deleteDraft).toHaveBeenCalledTimes(2));
+    expect(appMocks.writeLocalFile).toHaveBeenLastCalledWith('/note.md', 'second\r\n', 'v2');
+    fireEvent.keyDown(editor, { key: 'Escape' });
+    expect(screen.queryByLabelText('Source editor')).toBeNull();
+    await screen.findByText('second');
+  });
+
+  it('keeps the UTF-8 signature and CRLF on copy, recovery and saving from reading mode', async () => {
+    const copy = vi.fn();
+    appMocks.readLocalFile.mockResolvedValue('\ufeff# 原文\r\n');
+    render(<MarkdownViewer active filePath="/note.md" onClose={vi.fn()} onSaveCopy={copy} />);
+    await screen.findByText('UTF-8 BOM');
+    fireEvent.click(screen.getByRole('button', { name: 'Write' }));
+    const editor = await screen.findByLabelText('Source editor');
+    expect(editor).toHaveValue('# 原文\n');
+    fireEvent.change(editor, { target: { value: '修改\n' } });
+    fireEvent.blur(window);
+    await waitFor(() => expect(appMocks.saveDraft).toHaveBeenCalledWith('/note.md', '\ufeff修改\r\n', 'v1'));
+    fireEvent.click(screen.getByRole('button', { name: 'Read' }));
+    await screen.findByText('Reading unsaved draft');
+    fireEvent.keyDown(window, { key: 's', ctrlKey: true, shiftKey: true });
+    expect(copy).toHaveBeenCalledWith('\ufeff修改\r\n', '/note.md', 'UTF-8 BOM');
+    fireEvent.keyDown(window, { key: 's', ctrlKey: true });
+    await waitFor(() => expect(appMocks.deleteDraft).toHaveBeenCalledOnce());
+    expect(appMocks.writeLocalFile).toHaveBeenCalledWith('/note.md', '\ufeff修改\r\n', 'v1');
+    expect(screen.queryByText('Reading unsaved draft')).toBeNull();
+    expect(screen.queryByLabelText('Source editor')).toBeNull();
+    expect(screen.getByText('修改')).toBeVisible();
+  });
+
+  it('defers idle save and draft writes during composition and stops after a rejected write', async () => {
+    localStorage.setItem('gx:documentAppearance', JSON.stringify({ autoSave: 'idle' }));
+    render(<MarkdownViewer active filePath="/note.md" onClose={vi.fn()} />);
+    fireEvent.doubleClick(await screen.findByText('original'));
+    const editor = await screen.findByLabelText('Source editor');
+    vi.useFakeTimers();
+    fireEvent.compositionStart(editor);
+    fireEvent.change(editor, { target: { value: '拼音' } });
+    fireEvent.keyDown(editor, { key: 's', ctrlKey: true });
+    await act(async () => vi.advanceTimersByTimeAsync(2000));
+    expect(appMocks.writeLocalFile).not.toHaveBeenCalled();
+    expect(appMocks.saveDraft).not.toHaveBeenCalled();
+    fireEvent.compositionEnd(editor);
+    appMocks.saveResult = { saved: false, conflict: false, version: '' };
+    await act(async () => vi.advanceTimersByTimeAsync(1499));
+    expect(appMocks.saveDraft).toHaveBeenCalledWith('/note.md', '拼音', 'v1');
+    expect(appMocks.writeLocalFile).not.toHaveBeenCalled();
+    await act(async () => vi.advanceTimersByTimeAsync(1));
+    await act(async () => vi.advanceTimersByTimeAsync(5000));
+    expect(appMocks.writeLocalFile).toHaveBeenCalledOnce();
+    expect(appMocks.deleteDraft).not.toHaveBeenCalled();
+    expect(screen.getByText('Unsaved')).toBeVisible();
+    appMocks.saveResult = { saved: true, conflict: false, version: 'v2' };
+    fireEvent.change(editor, { target: { value: '新文字' } });
+    await act(async () => vi.advanceTimersByTimeAsync(1500));
+    expect(appMocks.writeLocalFile).toHaveBeenLastCalledWith('/note.md', '新文字', 'v1');
+    expect(appMocks.deleteDraft).toHaveBeenCalledOnce();
+  });
+
+  it.each(['idle', 'blur'] as const)('leaves an inactive manual draft alone when another tab enables %s saving', async mode => {
+    const props = { filePath: '/original.md', onClose: vi.fn() };
+    const { rerender } = render(<MarkdownViewer active {...props} />);
+    fireEvent.doubleClick(await screen.findByText('original'));
+    const editor = await screen.findByLabelText('Source editor');
+    vi.useFakeTimers();
+    fireEvent.change(editor, { target: { value: 'for my copy' } });
+    rerender(<MarkdownViewer active={false} {...props} />);
+    act(() => updateDocumentAppearance({ autoSave: mode }));
+    fireEvent.blur(window);
+    await act(async () => vi.advanceTimersByTimeAsync(1600));
+    rerender(<MarkdownViewer active {...props} />);
+    fireEvent.blur(window);
+    await act(async () => vi.advanceTimersByTimeAsync(1600));
+    expect(appMocks.saveDraft).toHaveBeenCalledWith('/original.md', 'for my copy', 'v1');
+    expect(appMocks.writeLocalFile).not.toHaveBeenCalled();
+    expect(appMocks.deleteDraft).not.toHaveBeenCalled();
+
+    fireEvent.change(editor, { target: { value: 'for the original' } });
+    fireEvent.blur(window);
+    await act(async () => vi.advanceTimersByTimeAsync(1600));
+    expect(appMocks.writeLocalFile).toHaveBeenCalledOnce();
+    expect(appMocks.writeLocalFile).toHaveBeenCalledWith('/original.md', 'for the original', 'v1');
+  });
+
+  it('preserves an undo made during save and writes it on a pending tab blur against the new version', async () => {
+    localStorage.setItem('gx:documentAppearance', JSON.stringify({ autoSave: 'blur' }));
+    const write = deferred<void>();
+    appMocks.writeLocalFile.mockReturnValueOnce(write.promise);
+    const props = { filePath: '/note.md', onClose: vi.fn() };
+    const { rerender } = render(<MarkdownViewer active {...props} />);
+    fireEvent.doubleClick(await screen.findByText('original'));
+    const editor = await screen.findByLabelText('Source editor');
+    fireEvent.change(editor, { target: { value: 'first\n' } });
+    fireEvent.keyDown(editor, { key: 's', ctrlKey: true });
+    await waitFor(() => expect(appMocks.writeLocalFile).toHaveBeenCalledWith('/note.md', 'first\n', 'v1'));
+    fireEvent.change(editor, { target: { value: 'original\n' } });
+    rerender(<MarkdownViewer active={false} {...props} />);
+    expect(appMocks.deleteDraft).not.toHaveBeenCalled();
+    await act(async () => write.resolve());
+    await waitFor(() => expect(appMocks.writeLocalFile).toHaveBeenCalledTimes(2));
+    expect(appMocks.writeLocalFile).toHaveBeenLastCalledWith('/note.md', 'original\n', 'v2');
+    expect(appMocks.deleteDraft).toHaveBeenCalledOnce();
+  });
+
+  it('holds automatic writes for recovered or externally changed documents', async () => {
+    localStorage.setItem('gx:documentAppearance', JSON.stringify({ autoSave: 'blur' }));
+    appMocks.readDraft.mockResolvedValue({ content: 'draft', version: 'v1' });
+    render(<MarkdownViewer active filePath="/note.md" onClose={vi.fn()} />);
+    fireEvent.click(await screen.findByText('Recover draft'));
+    const editor = await screen.findByLabelText('Source editor');
+    fireEvent.blur(window);
+    await waitFor(() => expect(appMocks.saveDraft).toHaveBeenCalledWith('/note.md', 'draft', 'v1'));
+    expect(appMocks.writeLocalFile).not.toHaveBeenCalled();
+    fireEvent.keyDown(editor, { key: 's', ctrlKey: true });
+    await waitFor(() => expect(appMocks.deleteDraft).toHaveBeenCalledOnce());
+    fireEvent.change(editor, { target: { value: 'next' } });
+    appMocks.checkVersion.mockResolvedValue(true);
+    fireEvent.focus(window);
+    await screen.findByText('Review changes');
+    fireEvent.blur(window);
+    await waitFor(() => expect(appMocks.saveDraft).toHaveBeenCalledWith('/note.md', 'next', 'v2'));
+    expect(appMocks.writeLocalFile).toHaveBeenCalledOnce();
+  });
+
+  it('renders saved edits only when visible and reuses a matching split preview on Escape', async () => {
+    const build = vi.spyOn(await import('./markdownRenderer'), 'buildMarkdown');
+    try {
+      render(<MarkdownViewer active filePath="/note.md" onClose={vi.fn()} />);
+      fireEvent.doubleClick(await screen.findByText('original'));
+      const editor = await screen.findByLabelText('Source editor');
+      fireEvent.change(editor, { target: { value: 'updated' } });
+      fireEvent.keyDown(editor, { key: 's', ctrlKey: true });
+      await waitFor(() => expect(appMocks.deleteDraft).toHaveBeenCalledOnce());
+      expect(build).toHaveBeenCalledTimes(1);
+      fireEvent.click(screen.getByTitle('Split preview'));
+      await screen.findByText('updated', { selector: 'p' });
+      expect(build).toHaveBeenCalledTimes(2);
+      fireEvent.keyDown(editor, { key: 'Escape' });
+      expect(screen.queryByLabelText('Source editor')).toBeNull();
+      expect(screen.getByText('updated', { selector: 'p' })).toBeInTheDocument();
+      await act(async () => Promise.resolve());
+      expect(build).toHaveBeenCalledTimes(2);
+    } finally {
+      build.mockRestore();
+    }
+  });
+
+  it('retains the recovery version when a different file is already on disk', async () => {
+    appMocks.readDraft.mockResolvedValue({ content: 'recovered\r\n', version: 'older' });
+    appMocks.saveResult = { saved: false, conflict: true, version: 'v1' };
+    render(<MarkdownViewer active filePath="/note.md" onClose={vi.fn()} />);
+    fireEvent.click(await screen.findByText('Recover draft'));
+    const editor = await screen.findByLabelText('Source editor');
+    expect(editor).toHaveValue('recovered\n');
+    expect(screen.getByText('Review changes')).toBeInTheDocument();
+    fireEvent.keyDown(editor, { key: 's', ctrlKey: true });
+    const reload = await screen.findByRole('button', { name: 'Use the version on disk' });
+    expect(appMocks.writeLocalFile).toHaveBeenCalledWith('/note.md', 'recovered\r\n', 'older');
+    expect(appMocks.deleteDraft).not.toHaveBeenCalled();
+    fireEvent.click(reload);
+    await waitFor(() => expect(editor).toHaveValue('original\n'));
+    await waitFor(() => expect(appMocks.deleteDraft).toHaveBeenCalledWith('/note.md'));
+  });
+
+  it('stops using the older recovery version after undoing back to the loaded document', async () => {
+    appMocks.readDraft.mockResolvedValue({ content: 'unsaved\n', version: 'before' });
+    render(<MarkdownViewer active filePath="/note.md" onClose={vi.fn()} />);
+    fireEvent.click(await screen.findByText('Recover draft'));
+    const editor = await screen.findByLabelText('Source editor');
+    fireEvent.blur(window);
+    await waitFor(() => expect(appMocks.saveDraft).toHaveBeenCalledWith('/note.md', 'unsaved\n', 'before'));
+    fireEvent.change(editor, { target: { value: 'original\n' } });
+    await waitFor(() => expect(appMocks.deleteDraft).toHaveBeenCalledWith('/note.md'));
+    fireEvent.focus(window);
+    expect(appMocks.checkVersion).toHaveBeenLastCalledWith('/note.md', 'v1');
+    fireEvent.change(editor, { target: { value: 'new edit\n' } });
+    expect(screen.queryByText('Review changes')).toBeNull();
+    fireEvent.keyDown(editor, { key: 's', ctrlKey: true });
+    await waitFor(() => expect(appMocks.writeLocalFile).toHaveBeenCalledWith('/note.md', 'new edit\n', 'v1'));
+  });
+
+  it('clears a recovery record when its exact contents are already on disk', async () => {
+    appMocks.readDraft.mockResolvedValue({ content: 'original\n', version: 'before' });
+    render(<MarkdownViewer active filePath="/note.md" onClose={vi.fn()} />);
+    await screen.findByText('original');
+    expect(screen.queryByText('Recover draft')).toBeNull();
+    expect(appMocks.deleteDraft).toHaveBeenCalledWith('/note.md');
+    expect(appMocks.writeLocalFile).not.toHaveBeenCalled();
+  });
+
+  it('reloads clean documents but protects typing that races an external update', async () => {
+    render(<MarkdownViewer active filePath="/note.md" onClose={vi.fn()} />);
+    await screen.findByText('original');
+    appMocks.checkVersion.mockResolvedValue(true);
+    appMocks.documentVersion = 'v2';
+    appMocks.readLocalFile.mockResolvedValue('external');
+    fireEvent.focus(window);
+    fireEvent.doubleClick(await screen.findByText('external'));
+    const editor = await screen.findByLabelText('Source editor');
+    const read = deferred<string>();
+    appMocks.readLocalFile.mockReturnValueOnce(read.promise);
+    fireEvent.focus(window);
+    await waitFor(() => expect(appMocks.readLocalFile).toHaveBeenCalledTimes(3));
+    fireEvent.change(editor, { target: { value: 'mine' } });
+    await act(async () => read.resolve('newer'));
+    expect(editor).toHaveValue('mine');
+    expect(screen.getByText('Review changes')).toBeInTheDocument();
+    fireEvent.blur(window);
+    await waitFor(() => expect(appMocks.saveDraft).toHaveBeenCalledWith('/note.md', 'mine', 'v2'));
+    expect(appMocks.writeLocalFile).not.toHaveBeenCalled();
+  });
+
+  it('compares against the latest disk text and asks again if it changes during review', async () => {
+    render(<MarkdownViewer active filePath="/note.md" onClose={vi.fn()} />);
+    fireEvent.doubleClick(await screen.findByText('original'));
+    const editor = await screen.findByLabelText('Source editor');
+    fireEvent.change(editor, { target: { value: 'my draft\n' } });
+    appMocks.documentVersion = 'v2';
+    appMocks.readLocalFile.mockResolvedValue('first external edit\r\n');
+    appMocks.checkVersion.mockResolvedValue(true);
+    fireEvent.focus(window);
+    fireEvent.click(await screen.findByText('Review changes'));
+    const diff = await screen.findByRole('region', { name: 'File changed on disk' });
+    expect(within(diff).getByText('first external edit')).toBeInTheDocument();
+    expect(within(diff).getByText('my draft')).toBeInTheDocument();
+    expect(screen.getByText('CRLF → LF')).toBeInTheDocument();
+    expect(appMocks.writeLocalFile).not.toHaveBeenCalled();
+
+    appMocks.documentVersion = 'v3';
+    appMocks.readLocalFile.mockResolvedValue('second external edit\n');
+    fireEvent.click(screen.getByRole('button', { name: 'Use the version on disk' }));
+    await screen.findByText('second external edit');
+    expect(editor).toHaveValue('my draft\n');
+    expect(appMocks.deleteDraft).not.toHaveBeenCalled();
+
+    appMocks.documentVersion = 'v4';
+    appMocks.readLocalFile.mockResolvedValue('third external edit\n');
+    appMocks.saveResult = { saved: false, conflict: true, version: 'v4' };
+    fireEvent.click(screen.getByRole('button', { name: 'Overwrite with mine' }));
+    await screen.findByText('third external edit');
+    expect(appMocks.writeLocalFile).toHaveBeenLastCalledWith('/note.md', 'my draft\n', 'v3');
+    expect(appMocks.deleteDraft).not.toHaveBeenCalled();
+    appMocks.saveResult = { saved: true, conflict: false, version: 'v5' };
+    fireEvent.click(screen.getByRole('button', { name: 'Overwrite with mine' }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    expect(appMocks.writeLocalFile).toHaveBeenLastCalledWith('/note.md', 'my draft\n', 'v4');
+    expect(editor).toHaveValue('my draft\n');
+  });
+
+  it('only recreates missing Markdown after confirmation and compares a file that reappeared', async () => {
+    appMocks.readLocalFile.mockResolvedValueOnce('\ufefforiginal\r\n').mockRejectedValueOnce(new Error('missing'))
+      .mockResolvedValueOnce('new file\n');
+    appMocks.saveResult = { saved: false, conflict: true, version: '' };
+    appMocks.recreate.mockResolvedValueOnce({ saved: false, conflict: true, version: 'v2' });
+    render(<MarkdownViewer active filePath="/notes.md" onClose={vi.fn()} />);
+    fireEvent.doubleClick(await screen.findByText('original'));
+    const editor = await screen.findByLabelText('Source editor');
+    fireEvent.change(editor, { target: { value: 'my draft\n' } });
+    fireEvent.keyDown(editor, { key: 's', ctrlKey: true });
+    const dialog = await screen.findByRole('dialog', { name: 'Original file is missing' });
+    expect(within(dialog).queryByRole('button', { name: 'Use the version on disk' })).toBeNull();
+    expect(appMocks.recreate).not.toHaveBeenCalled();
+    appMocks.documentVersion = 'v2';
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Recreate file' }));
+    const comparison = await screen.findByRole('dialog', { name: 'File changed on disk' });
+    expect(appMocks.recreate).toHaveBeenCalledWith('/notes.md', '\ufeffmy draft\r\n', 'UTF-8 BOM');
+    expect(appMocks.writeLocalFile).toHaveBeenCalledTimes(1);
+    expect(comparison).toHaveTextContent('new file');
+    expect(editor).toHaveValue('my draft\n');
+    appMocks.saveResult = { saved: true, conflict: false, version: 'v3' };
+    fireEvent.click(within(comparison).getByRole('button', { name: 'Overwrite with mine' }));
+    await waitFor(() => expect(appMocks.writeLocalFile).toHaveBeenLastCalledWith('/notes.md', 'my draft\r\n', 'v2'));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    expect(screen.getByText('UTF-8')).toBeInTheDocument();
+  });
+
+  it('keeps recovery records separate when the same viewer changes documents mid-edit', async () => {
+    const props = { active: true, onClose: vi.fn() };
+    const { rerender } = render(<MarkdownViewer {...props} filePath="/first.md" />);
+    fireEvent.doubleClick(await screen.findByText('original'));
+    fireEvent.change(await screen.findByLabelText('Source editor'), { target: { value: 'first draft' } });
+    appMocks.readDraft.mockResolvedValue({ content: 'second draft', version: 'v1' });
+    rerender(<MarkdownViewer {...props} filePath="/second.md" />);
+    fireEvent.click(await screen.findByText('Recover draft'));
+    expect(await screen.findByLabelText('Source editor')).toHaveValue('second draft');
+    expect(appMocks.deleteDraft).not.toHaveBeenCalled();
+    expect(appMocks.saveDraft).toHaveBeenCalledWith('/first.md', 'first draft', 'v1');
+  });
+
+  it('serializes draft cleanup after an in-flight write, including on explicit discard', async () => {
+    const savingDraft = deferred<void>();
+    appMocks.saveDraft.mockReturnValueOnce(savingDraft.promise);
+    const dirty = vi.fn();
+    render(<MarkdownViewer active filePath="/note.md" onClose={vi.fn()} onDirtyChange={dirty} />);
+    fireEvent.doubleClick(await screen.findByText('original'));
+    fireEvent.change(await screen.findByLabelText('Source editor'), { target: { value: 'unsaved' } });
+    fireEvent.blur(window);
+    await waitFor(() => expect(appMocks.saveDraft).toHaveBeenCalledOnce());
+    const cleanup = dirty.mock.calls.at(-1)?.[2]();
+    expect(appMocks.deleteDraft).not.toHaveBeenCalled();
+    savingDraft.resolve();
+    await cleanup;
+    expect(appMocks.deleteDraft).toHaveBeenCalledWith('/note.md');
   });
 
   it('exposes only unsaved drafts for comparison and releases the text on undo and close', async () => {
@@ -125,6 +476,49 @@ describe('MarkdownViewer saving', () => {
     expect(onDraftChange).toHaveBeenLastCalledWith('unsaved', 'lf');
     unmount();
     expect(onDraftChange).toHaveBeenLastCalledWith(null, 'lf');
+  });
+
+  it('recovers standalone Markdown through reconnect, then saves the current draft from reading mode', async () => {
+    const document = { sessionId: 'old', path: '/same.md', profileId: 'profile' };
+    appMocks.readRemoteFile.mockResolvedValue('original\n');
+    appMocks.resolveSession.mockResolvedValue('old');
+    const first = render(<WorkspaceWindow document={document} />);
+    fireEvent.doubleClick(await screen.findByText('original'));
+    const original = await screen.findByLabelText('Source editor');
+    fireEvent.change(original, { target: { value: 'draft\n' } });
+    appMocks.resolveSession.mockResolvedValue('');
+    fireEvent.blur(window);
+    await waitFor(() => expect(appMocks.saveRemoteDraft).toHaveBeenCalledWith('draft\n', 'v1'));
+    fireEvent.keyDown(original, { key: 's', ctrlKey: true });
+    await screen.findByText(/Reconnect the original terminal/);
+    expect(appMocks.deleteRemoteDraft).not.toHaveBeenCalled();
+    first.unmount();
+
+    appMocks.resolveSession.mockResolvedValue('old');
+    appMocks.readRemoteDraft.mockResolvedValue({ content: 'draft\n', version: 'v1' });
+    appMocks.documentVersion = 'v2';
+    appMocks.readRemoteFile.mockResolvedValue('updated on server\n');
+    render(<WorkspaceWindow document={document} />);
+    fireEvent.click(await screen.findByText('Recover draft'));
+    const editor = await screen.findByLabelText('Source editor');
+    expect(editor).toHaveValue('draft\n');
+    appMocks.resolveSession.mockResolvedValue('new');
+    await act(async () => appMocks.events.get('terminal:connected')?.({ profileId: 'profile', id: 'new' }));
+    fireEvent.click(screen.getByText('Review changes'));
+    const conflict = await screen.findByRole('dialog', { name: 'File changed on disk' });
+    expect(appMocks.readRemoteFile).toHaveBeenLastCalledWith('new', '/same.md');
+    expect(await within(conflict).findByText('updated on server')).toBeVisible();
+    appMocks.saveResult = { saved: true, conflict: false, version: 'v3' };
+    fireEvent.click(within(conflict).getByRole('button', { name: /Overwrite/ }));
+    await waitFor(() => expect(appMocks.deleteRemoteDraft).toHaveBeenCalledOnce());
+    expect(appMocks.writeRemoteFile).toHaveBeenCalledWith('new', '/same.md', 'draft\n', 'v2');
+    expect(screen.getByLabelText('Source editor')).toBe(editor);
+    fireEvent.change(editor, { target: { value: 'again\n' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Read' }));
+    fireEvent.keyDown(window, { key: 's', ctrlKey: true });
+    await waitFor(() => expect(appMocks.deleteRemoteDraft).toHaveBeenCalledTimes(2));
+    expect(appMocks.writeRemoteFile).toHaveBeenLastCalledWith('new', '/same.md', 'again\n', 'v3');
+    expect(appMocks.saveDraft).not.toHaveBeenCalled();
   });
 
   it('keeps a standalone draft across a disconnect and checks the loaded version on each replacement', async () => {
@@ -763,7 +1157,7 @@ describe('MarkdownViewer PDF browsing', () => {
 
 describe('MarkdownViewer performance-sensitive interactions', () => {
   beforeAll(async () => {
-    // Keep the cold import of the syntax highlighters outside the DOM assertion timeout.
+    // Keep the cold import of the parser outside the DOM assertion timeout.
     await import('./markdownRenderer');
   });
 
@@ -835,6 +1229,15 @@ describe('MarkdownViewer performance-sensitive interactions', () => {
     rerender(<MarkdownViewer active {...props} />);
     await act(async () => Promise.resolve());
     expect(appMocks.readLocalResource).toHaveBeenCalledTimes(1);
+  });
+
+  it('restores relative images when returning from the editor without changes', async () => {
+    appMocks.readLocalFile.mockResolvedValue('![diagram](diagram.png)\n');
+    render(<MarkdownViewer active filePath="/note.md" onClose={vi.fn()} />);
+    await waitFor(() => expect(screen.getByAltText('diagram')).toHaveAttribute('src'));
+    fireEvent.click(screen.getByTitle('Edit'));
+    fireEvent.keyDown(await screen.findByLabelText('Source editor'), { key: 'Escape' });
+    await waitFor(() => expect(screen.getByAltText('diagram')).toHaveAttribute('src'));
   });
 
   it('retries a failed image when the tab is reactivated', async () => {

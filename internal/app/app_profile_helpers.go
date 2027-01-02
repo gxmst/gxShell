@@ -129,8 +129,9 @@ func normalizeProfile(profile *types.Profile) {
 	}
 	if !profile.CliEnabled {
 		profile.CliTrustUntil = time.Time{}
+		profile.CliTrustMode = ""
 	}
-	if profile.CliTrustUntil.IsZero() {
+	if profile.CliTrustUntil.IsZero() && profile.CliTrustMode != cliTrustSession {
 		profile.CliTrustMode = ""
 	}
 }
@@ -143,7 +144,10 @@ func validateProfileCliSettings(profile types.Profile, profiles []types.Profile)
 	if alias == "" {
 		return errors.New("CLI alias is required when access is enabled")
 	}
-	if profile.CliTrustMode != "" && profile.CliTrustMode != "full" {
+	if profile.CliTrustMode == cliTrustSession && !profile.CliTrustUntil.IsZero() {
+		return errors.New("session trust cannot have a deadline")
+	}
+	if profile.CliTrustMode != "" && profile.CliTrustMode != "full" && profile.CliTrustMode != cliTrustSession {
 		return errors.New("invalid CLI trust mode")
 	}
 	if profile.CliTrustMode == "full" && profile.CliTrustUntil.After(time.Now().Add(time.Hour)) {
@@ -200,7 +204,72 @@ func normalizeImportedProxyJumps(profiles []types.Profile, imported map[int]bool
 	}
 }
 
+const cliTrustSession = "full-session"
+
+type cliSessionGrant struct {
+	alias, endpoint string
+}
+
+// Only a live native grant can supply this mode. Never interpret a value in
+// profiles.json, a backup or an old renderer draft as a session grant.
+func (a *App) applySessionTrust(profile *types.Profile) {
+	if profile.CliTrustMode == cliTrustSession {
+		profile.CliTrustMode = ""
+		profile.CliTrustUntil = time.Time{}
+	}
+	if grant, ok := a.cliSessionTrust.Load(profile.ID); ok && profile.CliEnabled &&
+		grant == (cliSessionGrant{profile.CliAlias, profile.EndpointID}) {
+		profile.CliTrustMode = cliTrustSession
+		profile.CliTrustUntil = time.Time{}
+	}
+}
+
+// Recompute all routes after a successful edit under profilesMu. A jump
+// host edit can also invalidate grants on profiles outside the edit set.
+func (a *App) commitProfiles(profiles []types.Profile) error {
+	if err := a.store.SaveProfiles(profiles); err != nil {
+		return err
+	}
+	sshmanager.ResolveProfileEndpoints(profiles)
+	current := make(map[string]cliSessionGrant)
+	for _, profile := range profiles {
+		if profile.CliEnabled {
+			current[profile.ID] = cliSessionGrant{profile.CliAlias, profile.EndpointID}
+		}
+	}
+	a.cliSessionTrust.Range(func(key, grant any) bool {
+		if target, exists := current[key.(string)]; !exists || target != grant {
+			a.cliSessionTrust.Delete(key)
+		}
+		return true
+	})
+	return nil
+}
+
+// Commit the normal-approval fallback to disk before publishing a grant.
+// Callers hold profilesMu from consent through the final in-memory update.
+func (a *App) saveProfileWithTrust(profiles []types.Profile, index int) error {
+	profile := &profiles[index]
+	session := profile.CliTrustMode == cliTrustSession
+	if session {
+		profile.CliTrustMode = ""
+	}
+	if err := a.commitProfiles(profiles); err != nil {
+		return err
+	}
+	if session {
+		profile.CliTrustMode = cliTrustSession
+		a.cliSessionTrust.Store(profile.ID, cliSessionGrant{profile.CliAlias, profile.EndpointID})
+	} else {
+		a.cliSessionTrust.Delete(profile.ID)
+	}
+	return nil
+}
+
 func cliProfileTrustActive(profile types.Profile, now time.Time) bool {
+	if profile.CliTrustMode == cliTrustSession {
+		return profile.CliEnabled && profile.CliTrustUntil.IsZero()
+	}
 	if !profile.CliEnabled || !profile.CliTrustUntil.After(now) {
 		return false
 	}
@@ -208,12 +277,15 @@ func cliProfileTrustActive(profile types.Profile, now time.Time) bool {
 }
 
 func cliProfileFullTrustActive(profile types.Profile, now time.Time) bool {
-	return cliProfileTrustActive(profile, now) && profile.CliTrustMode == "full"
+	return cliProfileTrustActive(profile, now) && (profile.CliTrustMode == "full" || profile.CliTrustMode == cliTrustSession)
 }
 
 func cliTrustNeedsConfirmation(previous, next types.Profile, now time.Time) bool {
 	if !cliProfileTrustActive(next, now) {
 		return false
+	}
+	if next.CliTrustMode == cliTrustSession {
+		return previous.CliTrustMode != cliTrustSession || previous.CliAlias != next.CliAlias || previous.EndpointID != next.EndpointID
 	}
 	return !cliProfileTrustActive(previous, now) || next.CliTrustUntil.After(previous.CliTrustUntil) ||
 		(next.CliTrustMode == "full" && previous.CliTrustMode != "full")

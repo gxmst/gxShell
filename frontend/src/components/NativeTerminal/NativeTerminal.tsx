@@ -16,6 +16,9 @@ import { normalizeAppTheme, stateClass } from "../../utils/format";
 import { t } from "../../i18n";
 import { terminalChannel, type TerminalMessage, type ViewInfo } from "./channel";
 import "../../styles/terminal-core.css";
+import { useToasts } from "../../hooks/useToasts";
+import { ContextMenu } from "../ContextMenu";
+import { ToastStack } from "../ToastStack";
 import "./native-terminal.css";
 
 function readInitialTerminalHints(): { title: string; isLocal: boolean } {
@@ -43,7 +46,7 @@ export function NativeTerminal({ id }: { id: string }) {
   const [dims, setDims] = useState<{ cols: number; rows: number } | null>(null);
   const [paste, setPaste] = useState<TerminalPasteRequest | null>(null);
   const [menu, setMenu] = useState<AppContextMenu | null>(null);
-  const [notice, setNotice] = useState("");
+  const { notify, toasts, dismissToast, setToastsPaused } = useToasts({ attentionDurationMs: 9000 });
   const [client] = useState(() => crypto.randomUUID());
   const channel = useRef<BroadcastChannel | null>(null);
   const queue = useRef<string[]>([]);
@@ -58,7 +61,7 @@ export function NativeTerminal({ id }: { id: string }) {
   const [query, setQuery] = useState("");
   const [matches, setMatches] = useState<{ index: number; count: number }>();
   const acknowledgeOutput = useTerminalOutputFlow();
-  const terminal = useTerminal(id, true, info?.settings ?? null, setNotice, {
+  const terminal = useTerminal(id, true, info?.settings ?? null, notify, {
     setContextMenu: setMenu, onPasteRequest: setPaste, onGridChange: grid,
     getSessionProdInfo: () => ({ isProd: !!info?.isProd, name: info?.target || info?.title }),
     onSearchResults: (_, index, count) => setMatches({ index, count }),
@@ -166,12 +169,12 @@ export function NativeTerminal({ id }: { id: string }) {
         if (data.info.state) setLiveState(data.info.state);
       } else if (data.kind === "reconnect-finished") {
         setReconnecting(false);
-        if (data.error) setNotice(data.error);
+        if (data.error) notify(data.error, "error");
       }
     };
     ready();
     return () => { clearInterval(timer); channel.current = null; port.close(); disposeTerminal(id); };
-  }, [id, client, terminalHosts, writeOutput, disposeTerminal]);
+  }, [id, client, terminalHosts, writeOutput, disposeTerminal, notify]);
 
   useEffect(() => {
     if (!snapshot || !runtimeReady) return;
@@ -220,7 +223,6 @@ export function NativeTerminal({ id }: { id: string }) {
       className="app-shell native-terminal"
       data-theme={themeName}
       data-window-entered={entered ? "true" : "false"}
-      onClick={() => setMenu(null)}
       onKeyDownCapture={event => {
         if ((event.ctrlKey || event.metaKey) && !event.altKey) {
           const lower = event.key.toLowerCase();
@@ -252,6 +254,7 @@ export function NativeTerminal({ id }: { id: string }) {
               <button
                 type="button"
                 className="native-terminal-btn native-terminal-btn-warn"
+                aria-label={t(lang, "reconnect")} title={t(lang, "reconnect")}
                 disabled={reconnecting}
                 onClick={handleReconnect}
               >
@@ -264,9 +267,9 @@ export function NativeTerminal({ id }: { id: string }) {
                 <button
                   type="button"
                   className="native-terminal-btn"
-                  title={t(lang, "files")}
+                  title={t(lang, "files")} aria-label="SFTP"
                   disabled={state !== "connected" || reconnecting}
-                  onClick={() => void OpenSessionPanel("sftp", id, `${displayTitle} · SFTP`).catch(error => setNotice(String(error)))}
+                  onClick={() => void OpenSessionPanel("sftp", id, `${displayTitle} · SFTP`).catch(error => notify(String(error), "error"))}
                 >
                   <FolderOpen size={12} />
                   <span>SFTP</span>
@@ -274,9 +277,9 @@ export function NativeTerminal({ id }: { id: string }) {
                 <button
                   type="button"
                   className="native-terminal-btn"
-                  title={t(lang, "monitor")}
+                  title={t(lang, "monitor")} aria-label={t(lang, "monitor")}
                   disabled={state !== "connected" || reconnecting}
-                  onClick={() => void OpenSessionPanel("monitor", id, `${displayTitle} · ${t(lang, "monitor")}`).catch(error => setNotice(String(error)))}
+                  onClick={() => void OpenSessionPanel("monitor", id, `${displayTitle} · ${t(lang, "monitor")}`).catch(error => notify(String(error), "error"))}
                 >
                   <Activity size={12} />
                   <span>{t(lang, "monitor")}</span>
@@ -307,7 +310,7 @@ export function NativeTerminal({ id }: { id: string }) {
               <Search size={13} />
               <span>{t(lang, "search")}</span>
             </button>
-            <button type="button" className="native-terminal-btn native-terminal-btn-accent" onClick={() => void DockTerminalWindow().catch(error => setNotice(String(error)))}>
+            <button type="button" className="native-terminal-btn native-terminal-btn-accent" title={t(lang, "dockTerminal")} aria-label={t(lang, "dockTerminal")} onClick={() => void DockTerminalWindow().catch(error => notify(String(error), "error"))}>
               <ArrowLeftToLine size={13} />
               <span>{t(lang, "dockTerminal")}</span>
             </button>
@@ -334,14 +337,12 @@ export function NativeTerminal({ id }: { id: string }) {
             sessionId={!hints.isLocal && state === "connected" ? id : undefined}
             encoding={info?.encoding}
             language={lang}
-            onNotify={setNotice}
+            onNotify={notify}
           />
         </footer>
       </div>
-      {notice && <button className="native-terminal-notice" onClick={() => setNotice("")}>{notice}</button>}
-      {menu && <div className="tab-context-menu" role="menu" style={{ left: menu.x, top: menu.y }}>
-        {menu.items.map(item => <button key={item.label} onClick={item.action}>{item.label}</button>)}
-      </div>}
+      <ToastStack toasts={toasts} onDismiss={dismissToast} onPauseChange={setToastsPaused} locale={lang} />
+      <ContextMenu menu={menu} setMenu={setMenu} />
       {searchOpen && <TerminalSearchModal query={query} locale={lang}
         onQuery={value => { setQuery(value); if (value) terminal.findNext(id, value); else setMatches(undefined); }}
         onNext={() => terminal.findNext(id, query)} onPrev={() => terminal.findPrev(id, query)}
@@ -350,7 +351,7 @@ export function NativeTerminal({ id }: { id: string }) {
       {paste && <PasteConfirmDialog request={paste} language={lang} onCancel={() => setPaste(null)} onConfirm={() => {
         setPaste(null);
         if (state !== "connected" || Boolean(paste.isProdTarget) !== Boolean(info?.isProd)) {
-          setNotice(t(lang, "pasteTargetsChanged"));
+          notify(t(lang, "pasteTargetsChanged"), "warning");
           return;
         }
         paste.commit();

@@ -1,16 +1,21 @@
 import { useEffect, useImperativeHandle, useLayoutEffect, useRef, type Ref } from 'react';
-import { EditorState, Compartment, EditorSelection, type ChangeSpec } from '@codemirror/state';
+import { EditorState, Compartment, EditorSelection, StateEffect, type Text, type ChangeSpec } from '@codemirror/state';
 import { EditorView, keymap, lineNumbers, highlightActiveLine, highlightActiveLineGutter, drawSelection, rectangularSelection, crosshairCursor, highlightSpecialChars } from '@codemirror/view';
-import { defaultKeymap, history, historyKeymap, indentWithTab, undo, redo } from '@codemirror/commands';
-import { syntaxHighlighting, HighlightStyle, bracketMatching, indentUnit, LanguageDescription } from '@codemirror/language';
+import { defaultKeymap, history, historyField, historyKeymap, indentWithTab, invertedEffects, isolateHistory, undo, redo } from '@codemirror/commands';
+import { syntaxTree, syntaxHighlighting, HighlightStyle, foldGutter, foldKeymap, bracketMatching, indentUnit, LanguageDescription } from '@codemirror/language';
 import { markdown, markdownLanguage } from '@codemirror/lang-markdown';
 import { json } from '@codemirror/lang-json';
-import { searchKeymap, highlightSelectionMatches } from '@codemirror/search';
+import { gotoLine, searchKeymap, highlightSelectionMatches } from '@codemirror/search';
 import { tags } from '@lezer/highlight';
 import { toClipboardText } from '../../utils/clipboard';
+import { t } from '../../i18n';
+import { isImeComposing } from '../../utils/ime';
 import { countWords } from '../../utils/wordCount';
 import { MAX_SYNTAX_CHARS, type DocumentHeading, type DocumentPresentation } from '../../utils/documentPresentation';
+import type { Eol } from '../../utils/eol';
 import type { DocumentScrollPosition } from '../../utils/documentReadingState';
+import { writingTools } from './writingTools';
+import { writingMode } from './writingMode';
 import { previewDecorations } from './previewDecorations';
 import '../../styles/source-editor.css';
 
@@ -22,16 +27,22 @@ export interface EditorStats {
   selected: number;
 }
 
+const changeEnding = StateEffect.define<{ before: Eol; after: Eol }>();
+
+// Store a line-ending change in the same undo item as the text it came with.
+const endingHistory = invertedEffects.of(transaction => transaction.effects.flatMap(effect =>
+  effect.is(changeEnding) ? [changeEnding.of({ before: effect.value.after, after: effect.value.before })] : [],
+));
+
 export interface SourceEditorHandle {
   focus: () => void;
   selectAll: () => void;
-  /** 0..1 scroll position, for handing scroll continuity across mode switches. */
-  scrollRatio: () => number;
-  setScrollRatio: (ratio: number) => void;
+  hasMultipleSelections: () => boolean;
   scrollPosition: () => DocumentScrollPosition | null;
   setScrollPosition: (position: DocumentScrollPosition) => void;
   /** Select and scroll to a document range, used by the find bar. */
   revealRange: (from: number, to: number) => void;
+  replaceRanges: (changes: { from: number; to: number; insert: string }[], ending?: { before: Eol; after: Eol }) => void;
   toggleWrap: (marker: string) => void;
   setHeading: (level: number) => void;
   insertLink: () => void;
@@ -43,10 +54,37 @@ export interface SourceEditorHandle {
 export type SourceEditorMode = 'plain' | 'markdown' | 'json' | 'jsonc' | 'jsonl';
 
 const WORD_COUNT_DEBOUNCE_MS = 240;
+// A CodeMirror Text subtree always ends at a line boundary. Unchanged
+// subtrees survive edits, so their counts can be reused without retaining
+// old documents after undo history is released.
+const wordCounts = new WeakMap<Text, number>();
+function documentWords(doc: Text): number {
+  const known = wordCounts.get(doc);
+  if (known != null) return known;
+  const words = doc.children
+    ? doc.children.reduce((sum, child) => sum + documentWords(child), 0)
+    : countWords(doc.toString());
+  wordCounts.set(doc, words);
+  return words;
+}
+
+// Keep the undo field and selection only. A detached EditorState also retains
+// its plugin configuration and handlers, including the former React tree.
+export interface EditorSession {
+  snapshot?: { text: string; selection: EditorSelection; history: unknown };
+}
 
 interface SourceEditorProps {
+  session?: EditorSession;
+  locale?: string;
+  writing?: boolean;
+  focusParagraph?: boolean;
+  typewriter?: boolean;
+  readImage?: (href: string) => Promise<string>;
+  onOpenLink?: (href: string) => void;
   value: string;
   onChange: (value: string) => void;
+  onEnding?: (next: Eol) => void;
   onSave: () => void;
   onStats?: (stats: EditorStats) => void;
   onScroll?: () => void;
@@ -56,6 +94,7 @@ interface SourceEditorProps {
   wrap: boolean;
   mode: SourceEditorMode;
   readOnly?: boolean;
+  autoFocus?: boolean;
   ariaLabel?: string;
   handleRef?: Ref<SourceEditorHandle>;
   sourcePath?: string;
@@ -78,7 +117,7 @@ const highlightStyle = HighlightStyle.define([
   { tag: tags.url, color: 'var(--muted)' },
   { tag: tags.quote, color: 'var(--muted)', fontStyle: 'italic' },
   { tag: tags.monospace, color: 'var(--ok, var(--accent))' },
-  { tag: tags.list, color: 'var(--accent)' },
+  { tag: tags.list, color: 'var(--text)' },
   { tag: tags.contentSeparator, color: 'var(--muted)' },
   { tag: tags.processingInstruction, color: 'var(--muted)' },
   { tag: tags.propertyName, color: 'var(--code-title)' },
@@ -258,6 +297,19 @@ function setHeadingCommand(level: number) {
 function insertLinkCommand(view: EditorView): boolean {
   if (view.state.readOnly) return false;
   const range = view.state.selection.main;
+  if (view.state.selection.ranges.length === 1) {
+    for (let node = syntaxTree(view.state).resolveInner(range.head, -1); node; ) {
+      if (node.name === 'Link' || node.name === 'Image') {
+        const url = node.getChild('URL');
+        if (url) {
+          view.dispatch({ selection: { anchor: url.from, head: url.to }, scrollIntoView: true });
+          return true;
+        }
+      }
+      if (!node.parent) break;
+      node = node.parent;
+    }
+  }
   const label = view.state.doc.sliceString(range.from, range.to);
   const insert = `[${label}]()`;
   view.dispatch({
@@ -270,12 +322,18 @@ function insertLinkCommand(view: EditorView): boolean {
   return true;
 }
 
-function capturePosition(view: EditorView): DocumentScrollPosition {
+function capturePosition(view: EditorView, markdown: boolean): DocumentScrollPosition {
   const scroll = view.scrollDOM;
   const bounds = scroll.getBoundingClientRect();
   const top = Math.max(0, bounds.top - view.documentTop);
   const block = view.lineBlockAtHeight(top);
-  const anchor = view.posAtCoords({ x: bounds.left + Math.min(80, bounds.width / 2), y: bounds.top + 1 }, false) ?? block.from;
+  let anchor = view.posAtCoords({ x: bounds.left + Math.min(80, bounds.width / 2), y: bounds.top + 1 }, false) ?? block.from;
+  if (markdown) {
+    // A blank separator belongs to the paragraph below it. The rendered
+    // document represents that separator as a margin, not a source block.
+    const line = view.state.doc.lineAt(anchor);
+    if (!line.length && line.to < view.state.doc.length) anchor = line.to + 1;
+  }
   const coords = view.coordsAtPos(anchor);
   const max = scroll.scrollHeight - scroll.clientHeight;
   return { kind: 'source', anchor, offset: coords ? coords.top - bounds.top : block.top - top, ratio: max > 0 ? Math.min(1, Math.max(0, scroll.scrollTop / max)) : 0, left: scroll.scrollLeft };
@@ -284,14 +342,23 @@ function capturePosition(view: EditorView): DocumentScrollPosition {
 export function SourceEditor({
   value,
   onChange,
+  onEnding,
   onSave,
   onStats,
   onScroll,
+  session,
+  locale = 'en',
+  writing = false,
+  focusParagraph = false,
+  typewriter = false,
+  readImage,
+  onOpenLink,
   onImage,
   fontSize,
   wrap,
   mode,
   readOnly = false,
+  autoFocus = true,
   ariaLabel,
   handleRef,
   sourcePath,
@@ -302,17 +369,23 @@ export function SourceEditor({
 }: SourceEditorProps) {
   const hostRef = useRef<HTMLDivElement>(null);
   const viewRef = useRef<EditorView | null>(null);
-  const emittedValueRef = useRef<string | null>(null);
+  const editorText = useRef(value);
   const wrapCompartment = useRef(new Compartment());
   const langCompartment = useRef(new Compartment());
   const readOnlyCompartment = useRef(new Compartment());
   const chromeCompartment = useRef(new Compartment());
   const previewCompartment = useRef(new Compartment());
   const restoreFrameRef = useRef(0);
+  const labels = useRef(new Compartment());
+  const writingCompartment = useRef(new Compartment());
+  const centerTyping = useRef(typewriter);
+  centerTyping.current = typewriter;
   const syntaxEnabled = value.length <= MAX_SYNTAX_CHARS;
 
   // Latest callbacks, read through refs so the editor is built once and never
   // torn down just because a parent re-rendered.
+  const onEndingRef = useRef(onEnding);
+  onEndingRef.current = onEnding;
   const onChangeRef = useRef(onChange);
   onChangeRef.current = onChange;
   const onSaveRef = useRef(onSave);
@@ -321,6 +394,8 @@ export function SourceEditor({
   onStatsRef.current = onStats;
   const onScrollRef = useRef(onScroll);
   onScrollRef.current = onScroll;
+  const openLinkRef = useRef(onOpenLink);
+  openLinkRef.current = onOpenLink;
   const onImageRef = useRef(onImage);
   onImageRef.current = onImage;
 
@@ -333,7 +408,7 @@ export function SourceEditor({
     const host = hostRef.current;
     if (!host) return;
 
-    let wordCount = onStatsRef.current ? countWords(value) : 0;
+    let wordCount = 0;
     let wordCountTimer = 0;
 
     const reportStats = (view: EditorView) => {
@@ -353,27 +428,68 @@ export function SourceEditor({
       });
     };
 
-    const scheduleWordCount = (view: EditorView, text: string) => {
+    const scheduleWordCount = (view: EditorView) => {
       window.clearTimeout(wordCountTimer);
       if (!onStatsRef.current) return;
       wordCountTimer = window.setTimeout(() => {
         if (viewRef.current !== view) return;
-        wordCount = countWords(text);
+        wordCount = documentWords(view.state.doc);
         reportStats(view);
       }, WORD_COUNT_DEBOUNCE_MS);
     };
 
+    // Image IO is asynchronous. Keep the original insertion point mapped
+    // through intervening edits so a later selection is never overwritten.
+    const pendingImages = new Set<{ from: number; to: number }>();
+    const handleImage = (event: ClipboardEvent | DragEvent, editor: EditorView) => {
+      const handler = onImageRef.current;
+      if (editor.state.readOnly || !handler) return false;
+      const drop = 'dataTransfer' in event;
+      const files = drop ? event.dataTransfer?.files : event.clipboardData?.files;
+      const image = Array.from(files || []).find((file) => file.type.startsWith('image/'));
+      if (!image) return false;
+      event.preventDefault();
+      const selection = editor.state.selection.main;
+      const from = drop ? editor.posAtCoords({ x: event.clientX, y: event.clientY }) ?? selection.from : selection.from;
+      const range = { from, to: drop ? from : selection.to };
+      pendingImages.add(range);
+      void handler(image).then((snippet) => {
+        if (!snippet || viewRef.current !== editor || editor.state.readOnly) return;
+        const current = editor.state.selection.main;
+        const move = drop || (range.from === current.from && range.to === current.to);
+        editor.dispatch({
+          changes: { ...range, insert: snippet },
+          selection: move ? EditorSelection.cursor(range.from + snippet.length) : undefined,
+          userEvent: drop ? 'input.drop' : 'input.paste',
+        });
+      }).finally(() => pendingImages.delete(range));
+      return true;
+    };
+
+    const saved = session?.snapshot?.text === value ? session.snapshot : undefined;
+    if (session) session.snapshot = undefined;
     const view = new EditorView({
       state: EditorState.create({
         doc: value,
+        selection: saved?.selection,
         extensions: [
           chromeCompartment.current.of(readOnly
             ? (presentation === 'prose' ? [] : lineNumbers())
-            : [lineNumbers(), highlightActiveLine(), highlightActiveLineGutter()]),
+            : [lineNumbers(), foldGutter(), highlightActiveLine(), highlightActiveLineGutter()]),
           highlightSpecialChars(),
           history(),
+          endingHistory,
+          saved ? historyField.init(() => saved.history) : [],
+          EditorState.allowMultipleSelections.of(true),
+          EditorView.clickAddsSelectionRange.of(event => event.altKey || event.ctrlKey || event.metaKey),
+          labels.current.of([]),
+          writingCompartment.current.of([]),
+          EditorState.transactionExtender.of(transaction => {
+            if (!centerTyping.current || !transaction.docChanged || transaction.startState.readOnly) return null;
+            return { effects: EditorView.scrollIntoView(transaction.newSelection.main, { y: 'center' }) };
+          }),
           drawSelection(),
-          rectangularSelection(),
+          rectangularSelection({ eventFilter: event => event.altKey && event.shiftKey && event.button === 0 }),
           crosshairCursor(),
           bracketMatching(),
           highlightSelectionMatches(),
@@ -390,6 +506,8 @@ export function SourceEditor({
           editorTheme,
           // Ordering matters: these bindings must win over defaultKeymap.
           keymap.of([
+            { key: 'Mod-Shift-z', run: redo, preventDefault: true },
+            { key: 'Mod-g', run: gotoLine, preventDefault: true },
             { key: 'Mod-s', preventDefault: true, run: (view) => { if (!view.state.readOnly) onSaveRef.current(); return true; } },
             { key: 'Mod-b', preventDefault: true, run: toggleWrapCommand('**') },
             { key: 'Mod-i', preventDefault: true, run: toggleWrapCommand('*') },
@@ -406,56 +524,56 @@ export function SourceEditor({
           // installs it at Prec.high. Binding it again would also apply it in
           // plain-text mode, where the language compartment is empty — Enter
           // would try to continue list markup inside a .conf or .log file.
-          keymap.of(searchKeymap),
+          keymap.of(foldKeymap),
+          keymap.of(searchKeymap.filter(binding => binding.key !== 'F3' && binding.key !== 'Shift-F3')),
           keymap.of(historyKeymap),
           // Tab indents instead of moving focus out of the editor.
           keymap.of([indentWithTab]),
           keymap.of(defaultKeymap),
           EditorView.updateListener.of((update) => {
+            for (const transaction of update.transactions) {
+              for (const effect of transaction.effects) {
+                if (effect.is(changeEnding)) onEndingRef.current?.(effect.value.after);
+              }
+            }
             if (update.docChanged) {
-              const text = update.state.doc.toString();
-              emittedValueRef.current = text;
+              for (const range of pendingImages) {
+                if (update.changes.touchesRange(range.from, range.to)) range.to = range.from;
+                range.from = update.changes.mapPos(range.from, -1);
+                range.to = update.changes.mapPos(range.to, -1);
+              }
+              // Mirror only changed ranges. Serializing every line on every
+              // keystroke is visible on multi-megabyte Markdown and log files.
+              const before = editorText.current;
+              let text = '';
+              let cursor = 0;
+              update.changes.iterChanges((from, to, _start, _end, inserted) => {
+                text += before.slice(cursor, from) + inserted.toString();
+                cursor = to;
+              });
+              text += before.slice(cursor);
+              editorText.current = text;
               if (!update.state.readOnly) onChangeRef.current(text);
-              scheduleWordCount(update.view, text);
+              scheduleWordCount(update.view);
             }
             if (update.docChanged || update.selectionSet) reportStats(update.view);
           }),
           EditorView.domEventHandlers({
             scroll: () => { onScrollRef.current?.(); },
-            paste: (event, editorView) => {
-              if (editorView.state.readOnly) return false;
-              const image = Array.from(event.clipboardData?.files || []).find((file) => file.type.startsWith('image/'));
-              const handler = onImageRef.current;
-              if (!image || !handler) return false;
-              event.preventDefault();
-              void handler(image).then((snippet) => {
-                if (!snippet || viewRef.current !== editorView || editorView.state.readOnly) return;
-                const range = editorView.state.selection.main;
-                editorView.dispatch({
-                  changes: { from: range.from, to: range.to, insert: snippet },
-                  selection: EditorSelection.cursor(range.from + snippet.length),
-                  userEvent: 'input.paste',
-                });
-              });
+            mousedown(event, editor) {
+              if (!(event.ctrlKey || event.metaKey) || event.altKey || event.button !== 0 || !openLinkRef.current) return false;
+              const at = editor.posAtCoords({ x: event.clientX, y: event.clientY });
+              if (at === null) return false;
+              let node = syntaxTree(editor.state).resolveInner(at, -1);
+              while (node.parent && node.name !== 'Link' && node.name !== 'Autolink') node = node.parent;
+              const url = node.getChild('URL');
+              if (!url) return false;
+              const href = editor.state.sliceDoc(url.from, url.to).replace(/^<|>$/g, '');
+              openLinkRef.current(href);
               return true;
             },
-            drop: (event, editorView) => {
-              if (editorView.state.readOnly) return false;
-              const image = Array.from(event.dataTransfer?.files || []).find((file) => file.type.startsWith('image/'));
-              const handler = onImageRef.current;
-              if (!image || !handler) return false;
-              event.preventDefault();
-              void handler(image).then((snippet) => {
-                if (!snippet || viewRef.current !== editorView || editorView.state.readOnly) return;
-                const pos = editorView.posAtCoords({ x: event.clientX, y: event.clientY }) ?? editorView.state.selection.main.from;
-                editorView.dispatch({
-                  changes: { from: pos, insert: snippet },
-                  selection: EditorSelection.cursor(pos + snippet.length),
-                  userEvent: 'input.drop',
-                });
-              });
-              return true;
-            },
+            paste: handleImage,
+            drop: handleImage,
           }),
           // Win32 paste targets need CRLF, and CodeMirror writes the document's
           // own LF separators to the clipboard. Same reason as utils/clipboard.
@@ -464,12 +582,30 @@ export function SourceEditor({
       }),
       parent: host,
     });
+    // The first candidate key can precede CodeMirror's own composition state.
+    // Leave it with the native IME, including the legacy Windows 229 signal.
+    const guardIME = (event: KeyboardEvent) => {
+      if (isImeComposing(event)) event.stopPropagation();
+    };
+    view.dom.addEventListener('keydown', guardIME, true);
     viewRef.current = view;
+    if (onStatsRef.current) {
+      if (value.length > MAX_SYNTAX_CHARS) scheduleWordCount(view);
+      else wordCount = documentWords(view.state.doc);
+    }
     reportStats(view);
 
     return () => {
       window.clearTimeout(wordCountTimer);
       cancelAnimationFrame(restoreFrameRef.current);
+      if (session) {
+        session.snapshot = {
+          text: editorText.current,
+          selection: view.state.selection,
+          history: view.state.field(historyField),
+        };
+      }
+      view.dom.removeEventListener('keydown', guardIME, true);
       view.destroy();
       viewRef.current = null;
     };
@@ -479,6 +615,13 @@ export function SourceEditor({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  useEffect(() => {
+    viewRef.current?.dispatch({ effects: labels.current.reconfigure(EditorState.phrases.of({
+      'Go to line': t(locale, 'mdGoLine'), go: t(locale, 'mdGo'),
+      'Fold line': t(locale, 'mdFoldLine'), 'Unfold line': t(locale, 'mdUnfoldLine'),
+    })) });
+  }, [locale]);
+
   // External value changes (reload, revert, save-normalization). Skipped when
   // the document already matches, which is the case for the user's own edits
   // arriving back through onChange — otherwise every keystroke would round-trip
@@ -486,11 +629,7 @@ export function SourceEditor({
   useEffect(() => {
     const view = viewRef.current;
     if (!view) return;
-    if (emittedValueRef.current === value) {
-      emittedValueRef.current = null;
-      return;
-    }
-    if (view.state.doc.length === value.length && view.state.doc.toString() === value) return;
+    if (editorText.current === value) return;
     view.dispatch({
       changes: { from: 0, to: view.state.doc.length, insert: value },
       selection: { anchor: Math.min(view.state.selection.main.anchor, value.length) },
@@ -526,42 +665,45 @@ export function SourceEditor({
   }, [mode, presentation, sourcePath, syntaxEnabled]);
 
   useEffect(() => {
+    const live = writing && syntaxEnabled && !readOnly;
     viewRef.current?.dispatch({ effects: [
+      writingCompartment.current.reconfigure(live ? [
+        writingMode({ locale, readImage }),
+        writingTools(locale, [
+          { title: t(locale, 'mdBold'), text: 'B', apply: toggleWrapCommand('**') },
+          { title: t(locale, 'mdItalic'), text: 'I', apply: toggleWrapCommand('*') },
+          { title: t(locale, 'mdStrike'), text: 'S', apply: toggleWrapCommand('~~') },
+          { title: t(locale, 'mdInline'), text: '<>', apply: toggleWrapCommand('`') },
+          { title: t(locale, 'mdLink'), text: '↗', apply: insertLinkCommand },
+        ]),
+      ] : []),
       chromeCompartment.current.reconfigure(readOnly
         ? (presentation === 'prose' ? [] : lineNumbers())
-        : [lineNumbers(), highlightActiveLine(), highlightActiveLineGutter()]),
+        : live ? [] : [lineNumbers(), foldGutter(), highlightActiveLine(), highlightActiveLineGutter()]),
       previewCompartment.current.reconfigure(readOnly ? previewDecorations(presentation, headings, sourcePath?.toLowerCase().endsWith('.tsv') ? '\t' : ',') : []),
     ] });
-  }, [readOnly, presentation, headings, sourcePath]);
+  }, [readOnly, presentation, headings, sourcePath, writing, locale, readImage, syntaxEnabled]);
 
   useEffect(() => {
     const view = viewRef.current;
     if (!view) return;
     view.dispatch({ effects: readOnlyCompartment.current.reconfigure(accessExtensions(readOnly, ariaLabel)) });
-    if (!readOnly) view.focus();
   }, [readOnly, ariaLabel]);
+
+  useEffect(() => {
+    if (!readOnly && autoFocus) viewRef.current?.focus();
+  }, [readOnly, autoFocus]);
 
   useImperativeHandle(handleRef, (): SourceEditorHandle => ({
     focus: () => viewRef.current?.focus(),
+    hasMultipleSelections: () => (viewRef.current?.state.selection.ranges.length ?? 0) > 1,
     selectAll: () => {
       const view = viewRef.current;
       if (!view) return;
       view.dispatch({ selection: EditorSelection.range(0, view.state.doc.length) });
       view.focus();
     },
-    scrollRatio: () => {
-      const el = viewRef.current?.scrollDOM;
-      if (!el) return 0;
-      const max = el.scrollHeight - el.clientHeight;
-      return max > 0 ? el.scrollTop / max : 0;
-    },
-    setScrollRatio: (ratio) => {
-      const el = viewRef.current?.scrollDOM;
-      if (!el) return;
-      const max = el.scrollHeight - el.clientHeight;
-      el.scrollTop = max > 0 ? ratio * max : 0;
-    },
-    scrollPosition: () => viewRef.current ? capturePosition(viewRef.current) : null,
+    scrollPosition: () => viewRef.current ? capturePosition(viewRef.current, mode === 'markdown') : null,
     setScrollPosition: (position) => {
       const view = viewRef.current;
       if (!view) return;
@@ -570,15 +712,21 @@ export function SourceEditor({
         return;
       }
       const anchor = Math.min(view.state.doc.length, Math.max(0, position.anchor));
-      view.dispatch({ effects: EditorView.scrollIntoView(anchor, { y: 'start', yMargin: Math.max(0, position.offset) }) });
       cancelAnimationFrame(restoreFrameRef.current);
+      const reveal = () => view.dispatch({ effects: EditorView.scrollIntoView(anchor, { y: 'start', yMargin: Math.max(0, position.offset) }) });
+      reveal();
+      // Mount and wrapping changes reconfigure the viewport after the parent
+      // ref attaches. Apply the anchor once that configuration is installed,
+      // then correct for measured, wrapped line heights on the next frame.
       restoreFrameRef.current = requestAnimationFrame(() => {
         if (viewRef.current !== view) return;
+        if (!view.coordsAtPos(anchor)) reveal();
         view.requestMeasure({
           key: restoreFrameRef,
           read: () => {
             const coords = view.coordsAtPos(anchor);
-            return coords ? coords.top - view.scrollDOM.getBoundingClientRect().top - position.offset : 0;
+            if (coords) return coords.top - view.scrollDOM.getBoundingClientRect().top - position.offset;
+            return view.lineBlockAt(anchor).top + view.documentTop - view.scrollDOM.getBoundingClientRect().top - position.offset;
           },
           write: (delta) => {
             view.scrollDOM.scrollTop += delta;
@@ -591,6 +739,7 @@ export function SourceEditor({
       });
     },
     revealRange: (from, to) => {
+      cancelAnimationFrame(restoreFrameRef.current);
       const view = viewRef.current;
       if (!view) return;
       const max = view.state.doc.length;
@@ -601,6 +750,14 @@ export function SourceEditor({
         effects: EditorView.scrollIntoView(EditorSelection.range(start, end), { y: 'center' }),
       });
       // Find-bar navigation selects the match without stealing its input focus.
+    },
+    replaceRanges: (changes, ending) => {
+      const view = viewRef.current;
+      if (!view || view.state.readOnly || (!changes.length && !ending)) return;
+      view.dispatch({
+        changes, userEvent: 'input.replace', annotations: isolateHistory.of('full'),
+        effects: ending && ending.after !== ending.before ? changeEnding.of(ending) : undefined,
+      });
     },
     toggleWrap: (marker) => { const v = viewRef.current; if (v) { toggleWrapCommand(marker)(v); v.focus(); } },
     setHeading: (level) => { const v = viewRef.current; if (v) { setHeadingCommand(level)(v); v.focus(); } },
@@ -618,13 +775,15 @@ export function SourceEditor({
     },
     undo: () => { const v = viewRef.current; if (v && !v.state.readOnly) { undo(v); v.focus(); } },
     redo: () => { const v = viewRef.current; if (v && !v.state.readOnly) { redo(v); v.focus(); } },
-  }), []);
+  }), [mode]);
 
   return (
     <div
       ref={hostRef}
       className={'source-editor' + (readOnly ? ' source-editor-readonly' : '')}
-      data-presentation={readOnly ? presentation : 'code'}
+      data-presentation={readOnly ? presentation : writing ? 'writing' : 'code'}
+      data-focus-paragraph={writing && focusParagraph || undefined}
+      data-typewriter={typewriter || undefined}
       style={{ '--src-font-size': fontSize + 'px', '--src-line-height': lineHeight, '--reading-column': columnWidth } as React.CSSProperties}
     />
   );

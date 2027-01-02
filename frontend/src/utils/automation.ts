@@ -1,8 +1,9 @@
 import { t } from "../i18n";
+import { commandBoundary } from "./automationBands";
 import type { AutomationActivityEvent } from "../types";
 import type { ExecutionSummary, ExecutionTargetOutcome } from "./batchCommand";
 
-type StartDetails = Pick<AutomationActivityEvent, "command" | "batchId" | "batchSize" | "tool"> & { title?: string };
+type StartDetails = Pick<AutomationActivityEvent, "command" | "batchId" | "batchSize" | "tool" | "riskTier" | "riskLabel" | "approval"> & { title?: string };
 export type AutomationSummary = ExecutionSummary & { highlighted: ExecutionTargetOutcome };
 
 export function executionSummaryTitle(lang: string, summary: ExecutionSummary): string {
@@ -54,8 +55,8 @@ export class AutomationResults {
     if (this.finished.has(activityId)) return { payload: event, duplicate: true };
     if (event.phase === "started") {
       if (this.starts.has(activityId)) return { payload: event, duplicate: true };
-      const { batchId, batchSize, command, tool } = event;
-      this.starts.set(activityId, { batchId, batchSize, command: command?.slice(0, 400), tool, title });
+      const { batchId, batchSize, command, tool, riskTier, riskLabel, approval } = event;
+      this.starts.set(activityId, { batchId, batchSize, command: command?.slice(0, 400), tool, title, riskTier, riskLabel, approval });
       if (this.starts.size > 512) this.starts.delete(this.starts.keys().next().value!);
       return { payload: event };
     }
@@ -68,6 +69,9 @@ export class AutomationResults {
       batchId: event.batchId || start?.batchId,
       batchSize: event.batchSize || start?.batchSize,
       tool: event.tool || start?.tool,
+      riskTier: event.riskTier || start?.riskTier,
+      riskLabel: event.riskLabel || start?.riskLabel,
+      approval: event.approval || start?.approval,
       command: (event.command || start?.command)?.slice(0, 400),
       error: event.error || (event.phase === "failed" && event.exitCode ? `exit ${event.exitCode}` : undefined),
     };
@@ -132,17 +136,20 @@ function durationLabel(durationMs = 0) {
   return `${(durationMs / 1000).toFixed(durationMs < 10000 ? 1 : 0)}s`;
 }
 
-export function formatAutomationTerminalEvent(event: AutomationActivityEvent) {
+export function formatAutomationTerminalEvent(event: AutomationActivityEvent, token = "") {
   const source = event.source === "cli" ? "CLI" : "AI";
   const color = SOURCE_COLORS[event.source] || SOURCE_COLORS.ai;
   const tool = safeLabel(event.tool || "operation").replace(/_/g, " ");
 
   if (event.phase === "started") {
     const command = terminalNewlines(safeLabel(event.command || ""));
+    const tier = /^T[0-3]$/.test(event.riskTier || "") ? event.riskTier : "";
     return [
       "\r\n",
-      `${color}\x1b[1m[${source}]${RESET} ${DIM}${tool}${RESET}\r\n`,
+      command ? commandBoundary(token, event.activityId, tier === "T0" ? "observe" : "change") : "",
+      `${color}\x1b[1m[${source}]${RESET} ${tier ? tier + " · " : ""}${tool}\r\n`,
       command ? `${color}❯${RESET} ${command}\r\n` : "",
+      command ? commandBoundary(token, event.activityId, "end") : "",
     ].join("");
   }
 
@@ -158,7 +165,7 @@ export function formatAutomationTerminalEvent(event: AutomationActivityEvent) {
   }
   if (event.phase === "failed") {
     const error = safeLabel(event.error || (event.exitCode ? `exit ${event.exitCode}` : "failed"));
-    return `${output}${needsBreak}\x1b[38;5;203m[${source} ×]${RESET} ${DIM}${error}${suffix}${RESET}\r\n`;
+    return commandBoundary(token, event.activityId, "failed") + `${output}${needsBreak}\x1b[38;5;203m[${source} ×]${RESET} ${DIM}${error}${suffix}${RESET}\r\n`;
   }
   return `${output}${needsBreak}\x1b[38;5;84m[${source} ✓]${RESET}${DIM}${suffix}${RESET}\r\n`;
 }

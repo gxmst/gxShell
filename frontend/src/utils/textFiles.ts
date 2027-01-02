@@ -30,9 +30,20 @@ export function extensionOf(filePath: string) {
   return idx >= 0 ? name.slice(idx).toLowerCase() : "";
 }
 
+// Retain compound archive suffixes, but select dotfiles and folders in full.
+export function baseNameLength(name: string, directory = false) {
+  const dot = name.search(/\.(?:tar\.(?:gz|bz2|xz|zst)|[^.]+)$/i);
+  return !directory && dot > 0 ? dot : name.length;
+}
+
 export function isMarkdownPath(filePath: string) {
   const ext = extensionOf(filePath);
   return ext === ".md" || ext === ".markdown";
+}
+
+export function isMarkdownHref(href: string) {
+  if (/^(?:[a-z][a-z\d+.-]*:|\/\/|#)/i.test(href)) return false;
+  return isMarkdownPath(href.split(/[?#]/, 1)[0]);
 }
 
 export function isPdfPath(filePath: string) {

@@ -47,14 +47,23 @@ func (b dataBlob) bytes() []byte {
 const cryptprotectUIForbidden = 0x1
 
 func protect(plaintext []byte) ([]byte, error) {
+	return protectWithEntropy(plaintext, nil)
+}
+
+func protectWithEntropy(plaintext, entropy []byte) ([]byte, error) {
 	in := newBlob(plaintext)
+	var extra *dataBlob
+	if len(entropy) > 0 {
+		blob := newBlob(entropy)
+		extra = &blob
+	}
 	var out dataBlob
 	r, _, err := procCryptProtect.Call(
 		uintptr(unsafe.Pointer(&in)),
-		0, // szDataDescr
-		0, // pOptionalEntropy
-		0, // pvReserved
-		0, // pPromptStruct
+		0,                              // szDataDescr
+		uintptr(unsafe.Pointer(extra)), // pOptionalEntropy
+		0,                              // pvReserved
+		0,                              // pPromptStruct
 		uintptr(cryptprotectUIForbidden),
 		uintptr(unsafe.Pointer(&out)),
 	)
@@ -70,14 +79,23 @@ func protect(plaintext []byte) ([]byte, error) {
 func keyWrapped() bool { return true }
 
 func unprotect(ciphertext []byte) ([]byte, error) {
+	return unprotectWithEntropy(ciphertext, nil)
+}
+
+func unprotectWithEntropy(ciphertext, entropy []byte) ([]byte, error) {
 	in := newBlob(ciphertext)
+	var extra *dataBlob
+	if len(entropy) > 0 {
+		blob := newBlob(entropy)
+		extra = &blob
+	}
 	var out dataBlob
 	r, _, err := procCryptUnprotect.Call(
 		uintptr(unsafe.Pointer(&in)),
-		0, // ppszDataDescr
-		0, // pOptionalEntropy
-		0, // pvReserved
-		0, // pPromptStruct
+		0,                              // ppszDataDescr
+		uintptr(unsafe.Pointer(extra)), // pOptionalEntropy
+		0,                              // pvReserved
+		0,                              // pPromptStruct
 		uintptr(cryptprotectUIForbidden),
 		uintptr(unsafe.Pointer(&out)),
 	)

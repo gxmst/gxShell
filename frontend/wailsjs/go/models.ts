@@ -452,6 +452,7 @@ export namespace types {
 	}
 	export class DocumentContent {
 	    content: string;
+	    encoding?: string;
 	    conflict: boolean;
 	    /**
 	     * Version is the fingerprint to send back as expectedVersion when saving.
@@ -465,6 +466,7 @@ export namespace types {
 	    constructor(source: any = {}) {
 	        if ('string' === typeof source) source = JSON.parse(source);
 	        this.content = source["content"];
+	        this.encoding = source["encoding"];
 	        this.conflict = source["conflict"];
 	        this.version = source["version"];
 	    }
@@ -472,6 +474,7 @@ export namespace types {
 
 	export class DocumentSaveResult {
 	    saved: boolean;
+	    historyFailed?: boolean;
 	    /**
 	     * Conflict is true when the file on disk no longer matches the version the
 	     * editor loaded, so expectedVersion was not honoured and nothing was
@@ -492,6 +495,7 @@ export namespace types {
 	    constructor(source: any = {}) {
 	        if ('string' === typeof source) source = JSON.parse(source);
 	        this.saved = source["saved"];
+	        this.historyFailed = source["historyFailed"];
 	        this.conflict = source["conflict"];
 	        this.version = source["version"];
 	        this.backupPath = source["backupPath"];

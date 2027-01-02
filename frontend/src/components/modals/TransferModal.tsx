@@ -1,9 +1,13 @@
-import { useCallback, useEffect, useRef, useState } from "react";
-import clsx from "clsx";
-import { AlertTriangle, ArrowDown, ArrowUp, File, Folder, Pause, Play, RefreshCw, X } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { AlertTriangle, ArrowDown, ArrowLeft, ArrowRight, ArrowUp, Pause, Play, X } from "lucide-react";
 import { TransferHistory } from "../SftpPanel/TransferHistory";
-import { types } from "../../../wailsjs/go/models";
-import { DownloadFileWithPolicy, ListLocalDir, LocalHomeDir, ListRemoteDir, UploadFileWithPolicy } from "../../../wailsjs/go/app/App";
+import { DirectoryList } from "../SftpDualPanel/DirectoryList";
+import { useLocalDirectory, useRemoteDirectory, type Entry } from "../SftpDualPanel/useDirectoryPane";
+import { ToastStack } from "../ToastStack";
+import { useToasts } from "../../hooks/useToasts";
+import type { AppContextMenu } from "../../hooks/useTerminal";
+import { handleFilePaneKey } from "../../utils/sftpEntries";
+import { DownloadFileWithPolicy, UploadFileWithPolicy } from "../../../wailsjs/go/app/App";
 import { useTransfers } from "../../hooks/useTransfers";
 import { isWindowsPlatform } from "../../utils/clipboard";
 import { formatFileSize } from "../../utils/format";
@@ -12,7 +16,7 @@ import { runQueue } from "../../utils/transferQueue";
 import { t } from "../../i18n";
 import { FloatingCard } from "../FloatingCard/FloatingCard";
 import { DialogHeader, ModalShell } from "./ModalShell";
-import { isImeComposing } from "../../utils/ime";
+import "../../styles/sftp-dual.css";
 
 type TransferContext = {
   sessionId: string;
@@ -23,7 +27,7 @@ type TransferContext = {
 type PendingConflict = {
   direction: "upload" | "download";
   context: TransferContext;
-  files: (types.LocalFile | types.RemoteFile)[];
+  files: Entry[];
   replaceable: string[];
   directories: string[];
   caseInsensitive: boolean;
@@ -60,236 +64,101 @@ const transferNameKey = (name: string, caseInsensitive: boolean) => (
   caseInsensitive ? name.toLowerCase() : name
 );
 
-export function TransferModal({ active, locale, initialLeft, initialTop, onClose }: { active?: { id: string; runtimeId?: string }; locale: string; initialLeft?: number; initialTop?: number; onClose: () => void }) {
+export function TransferModal({ active, locale, initialLeft, initialTop, initialRemotePath = "/", onClose, onRemoteChange, setMenu, onOpenDocument }: {
+  active?: { id: string; runtimeId?: string };
+  locale: string;
+  initialLeft?: number;
+  initialTop?: number;
+  initialRemotePath?: string;
+  onClose: () => void;
+  onRemoteChange?: () => void;
+  setMenu?: (menu: AppContextMenu | null) => void;
+  onOpenDocument?: (path: string) => void;
+}) {
   const lang = locale;
   const activeSessionId = active?.id || "";
-  const [localPath, setLocalPath] = useState("");
-  const [localFiles, setLocalFiles] = useState<types.LocalFile[]>([]);
-  const [localBusy, setLocalBusy] = useState(false);
-  const [remoteView, setRemoteView] = useState<{ sessionId: string; path: string; files: types.RemoteFile[]; busy: boolean }>({ sessionId: "", path: "/", files: [], busy: false });
-  const [selectedLocal, setSelectedLocal] = useState<Set<string>>(new Set());
-  const [selectedRemote, setSelectedRemote] = useState<Set<string>>(new Set());
-  const [lastLocalIdx, setLastLocalIdx] = useState(-1);
-  const [lastRemoteIdx, setLastRemoteIdx] = useState(-1);
+  const { notify, toasts, dismissToast, setToastsPaused } = useToasts({ attentionDurationMs: 9000 });
+  const local = useLocalDirectory(notify);
+  const remote = useRemoteDirectory(activeSessionId, notify, initialRemotePath);
+  const localFiles = local.selectedEntries.filter(entry => !entry.isDir);
+  const remoteFiles = remote.selectedEntries.filter(entry => !entry.isDir);
   const [conflict, setConflict] = useState<PendingConflict | null>(null);
   const { transfers, cancelTransfer, pauseTransfer, resumeTransfer } = useTransfers();
-  const remoteSeq = useRef(0);
-  const localSeq = useRef(0);
-  const remoteSessionRef = useRef(activeSessionId);
-  if (remoteSessionRef.current !== activeSessionId) {
-    remoteSessionRef.current = activeSessionId;
-    remoteSeq.current += 1;
-  }
-  const remoteMatches = remoteView.sessionId === activeSessionId;
-  const remotePath = remoteMatches ? remoteView.path : "/";
-  const remoteFiles = remoteMatches ? remoteView.files : [];
-  const remoteBusy = remoteMatches && remoteView.busy;
-  const localPathRef = useRef(localPath);
-  const remotePathRef = useRef(remotePath);
-  localPathRef.current = localPath;
-  remotePathRef.current = remotePath;
-
-  const contextIsCurrent = (context: TransferContext) => (
-    remoteSessionRef.current === context.sessionId
-    && localPathRef.current === context.localPath
-    && remotePathRef.current === context.remotePath
-  );
-
-
-
-
+  const [running, setRunning] = useState(false);
+  const owner = useRef<TransferContext>();
+  const ready = local.ready && remote.ready && !running;
 
   useEffect(() => {
     setConflict(null);
-  }, [activeSessionId, localPath, remotePath]);
-
-  // Local navigation is sequenced like remote navigation: without it, a slow
-  // listing for a directory the user already left lands last and overwrites the
-  // current one, and an upload started afterwards would use that stale
-  // directory as its context.
-  const loadLocalDir = useCallback(async (dir: string) => {
-    const seq = ++localSeq.current;
-    setLocalBusy(true);
-    let files: types.LocalFile[] | null = null;
-    try {
-      files = (await ListLocalDir(dir)) || [];
-    } catch {
-      files = null;
-    }
-    if (seq !== localSeq.current) return;
-    if (files) {
-      setLocalFiles(files);
-      setLocalPath(dir);
-      setSelectedLocal(new Set());
-      setLastLocalIdx(-1);
-    }
-    setLocalBusy(false);
-  }, []);
-
-  const loadRemoteDir = useCallback(async (dir: string) => {
-    if (!activeSessionId) return;
-    const sessionId = activeSessionId;
-    if (sessionId !== remoteSessionRef.current) return;
-    const seq = ++remoteSeq.current;
-    setRemoteView((current) => ({
-      sessionId,
-      path: dir,
-      files: current.sessionId === sessionId ? current.files : [],
-      busy: true,
-    }));
-    try {
-      const files = await ListRemoteDir(sessionId, dir);
-      if (seq !== remoteSeq.current || remoteSessionRef.current !== sessionId) return;
-      setRemoteView({ sessionId, path: dir, files: files || [], busy: false });
-      setSelectedRemote(new Set());
-      setLastRemoteIdx(-1);
-    } catch {
-      if (seq !== remoteSeq.current || remoteSessionRef.current !== sessionId) return;
-      setRemoteView((current) => current.sessionId === sessionId ? { ...current, busy: false } : current);
-    }
+  }, [activeSessionId, local.path, remote.path, local.ready, remote.ready]);
+  useEffect(() => {
+    setRunning(false);
+    owner.current = undefined;
   }, [activeSessionId]);
 
-  useEffect(() => {
-    LocalHomeDir().then((dir) => {
-      setLocalPath(dir);
-      loadLocalDir(dir);
-    });
-  }, [loadLocalDir]);
+  const refreshRemote = () => {
+    remote.refresh();
+    onRemoteChange?.();
+  };
 
-  useEffect(() => {
-    remoteSeq.current += 1;
-    setSelectedRemote(new Set());
-    setLastRemoteIdx(-1);
-    setRemoteView({ sessionId: activeSessionId, path: "/", files: [], busy: false });
-    if (activeSessionId) void loadRemoteDir("/");
-  }, [activeSessionId, loadRemoteDir]);
-
-  const onLocalClick = (idx: number, e: React.MouseEvent) => {
-    const file = localFiles[idx];
-    if (!file) return;
-    if (e.shiftKey && lastLocalIdx >= 0) {
-      const from = Math.min(lastLocalIdx, idx);
-      const to = Math.max(lastLocalIdx, idx);
-      const next = new Set(selectedLocal);
-      for (let i = from; i <= to; i++) {
-        if (!localFiles[i].isDir) next.add(localFiles[i].path);
+  // Pin the reviewed paths and overwrite choices to this batch. A later folder
+  // change may affect what we refresh, never where we put a queued file.
+  const runTransfer = async (direction: PendingConflict["direction"], files: Entry[], context: TransferContext,
+    overwriteNames: readonly string[], caseInsensitive: boolean, skipped = 0) => {
+    if (owner.current || !ready || !files.length || activeSessionId !== context.sessionId
+      || local.path !== context.localPath || remote.path !== context.remotePath) return;
+    owner.current = context;
+    setRunning(true);
+    const upload = direction === "upload";
+    const destination = (upload ? context.remotePath : context.localPath).replace(/\/$/, "");
+    const overwriteSet = new Set(overwriteNames.map(name => transferNameKey(name, caseInsensitive)));
+    const signal = { get cancelled() { return owner.current !== context; } };
+    try {
+      const results = await runQueue(files, file => {
+        const target = destination + "/" + file.name;
+        const replace = overwriteSet.has(transferNameKey(file.name, caseInsensitive));
+        return upload ? UploadFileWithPolicy(context.sessionId, file.path, target, replace)
+          : DownloadFileWithPolicy(context.sessionId, file.path, target, replace);
+      }, { signal });
+      if (signal.cancelled) return;
+      const failures = results.filter(result => result.error !== undefined);
+      if (failures.length) notify(t(lang, "sftpBatchResult", {
+        succeeded: String(results.length - failures.length), failed: String(failures.length), skipped: String(skipped),
+      }), "error");
+      if (results.length > failures.length) {
+        if (upload) refreshRemote();
+        else local.refresh();
       }
-      setSelectedLocal(next);
-    } else {
-      const next = new Set<string>();
-      if (!file.isDir) next.add(file.path);
-      setSelectedLocal(next);
-    }
-    setLastLocalIdx(idx);
-  };
-
-  const onRemoteClick = (idx: number, e: React.MouseEvent) => {
-    const file = remoteFiles[idx];
-    if (!file) return;
-    if (e.shiftKey && lastRemoteIdx >= 0) {
-      const from = Math.min(lastRemoteIdx, idx);
-      const to = Math.max(lastRemoteIdx, idx);
-      const next = new Set(selectedRemote);
-      for (let i = from; i <= to; i++) {
-        if (!remoteFiles[i].isDir) next.add(remoteFiles[i].path);
+    } finally {
+      if (owner.current === context) {
+        owner.current = undefined;
+        setRunning(false);
       }
-      setSelectedRemote(next);
-    } else {
-      const next = new Set<string>();
-      if (!file.isDir) next.add(file.path);
-      setSelectedRemote(next);
     }
-    setLastRemoteIdx(idx);
   };
 
-  const runUpload = async (files: types.LocalFile[], context: TransferContext, overwriteNames: readonly string[]) => {
-    if (!context.sessionId || files.length === 0) return;
-    const sessionId = context.sessionId;
-    const overwriteSet = new Set(overwriteNames);
-    // A few at a time rather than strictly serially: each file's round trip used
-    // to leave the connection idle. The signal stops queueing new files if the
-    // session changes underneath us, which the old loop did with its own check.
-    const signal = { get cancelled() { return remoteSessionRef.current !== sessionId; } };
-    await runQueue(files, async (file) => {
-      const remoteTarget = context.remotePath.replace(/\/$/, "") + "/" + file.name;
-      await UploadFileWithPolicy(sessionId, file.path, remoteTarget, overwriteSet.has(file.name));
-    }, { signal });
-    if (!contextIsCurrent(context)) return;
-    // Per-file failures are not reported here: every transfer already emits a
-    // terminal sftp:progress event, which the history panel below renders with
-    // the file name and error. The old serial loop swallowed them for the same
-    // reason.
-    loadRemoteDir(context.remotePath);
+  const startTransfer = (direction: PendingConflict["direction"]) => {
+    if (!ready || conflict) return;
+    const upload = direction === "upload";
+    const files = upload ? localFiles : remoteFiles;
+    if (!files.length) return;
+    const destination = upload ? remote.files : local.files;
+    const caseInsensitive = !upload && isWindowsPlatform();
+    const context = { sessionId: activeSessionId, localPath: local.path, remotePath: remote.path };
+    const { replaceable, directories } = findTransferConflicts(files, destination, caseInsensitive);
+    if (replaceable.length || directories.length) {
+      setConflict({ direction, context, files, replaceable, directories, caseInsensitive,
+        details: describeTransferConflicts(files, destination, caseInsensitive) });
+    } else void runTransfer(direction, files, context, [], caseInsensitive);
   };
 
-  const runDownload = async (
-    files: types.RemoteFile[],
-    context: TransferContext,
-    overwriteNames: readonly string[],
-    caseInsensitive: boolean,
-  ) => {
-    if (!context.sessionId || files.length === 0) return;
-    const sessionId = context.sessionId;
-    const overwriteSet = new Set(overwriteNames.map((name) => transferNameKey(name, caseInsensitive)));
-    const signal = { get cancelled() { return remoteSessionRef.current !== sessionId; } };
-    await runQueue(files, async (file) => {
-      const localTarget = context.localPath.replace(/\/$/, "") + "/" + file.name;
-      const overwrite = overwriteSet.has(transferNameKey(file.name, caseInsensitive));
-      await DownloadFileWithPolicy(sessionId, file.path, localTarget, overwrite);
-    }, { signal });
-    if (!contextIsCurrent(context)) return;
-    loadLocalDir(context.localPath);
-  };
-
-  // Both directory listings are already in state, so a same-name collision is
-  // detectable without asking the backend. Transfers used to start immediately
-  // and silently replace whatever sat at the destination.
-  const startTransfer = (direction: "upload" | "download") => {
-    const context = { sessionId: activeSessionId, localPath, remotePath };
-    if (direction === "upload") {
-      const files = localFiles.filter((f) => selectedLocal.has(f.path) && !f.isDir);
-      if (files.length === 0) return;
-      const { replaceable, directories } = findTransferConflicts(files, remoteFiles);
-      if (replaceable.length > 0 || directories.length > 0) {
-        setConflict({ direction, context, files, replaceable, directories, caseInsensitive: false, details: describeTransferConflicts(files, remoteFiles) });
-        return;
-      }
-      void runUpload(files, context, []);
-      return;
-    }
-    const files = remoteFiles.filter((f) => selectedRemote.has(f.path) && !f.isDir);
-    if (files.length === 0) return;
-    const caseInsensitive = isWindowsPlatform();
-    const { replaceable, directories } = findTransferConflicts(files, localFiles, caseInsensitive);
-    if (replaceable.length > 0 || directories.length > 0) {
-      setConflict({ direction, context, files, replaceable, directories, caseInsensitive, details: describeTransferConflicts(files, localFiles, caseInsensitive) });
-      return;
-    }
-    void runDownload(files, context, [], caseInsensitive);
-  };
-
-  // "All" applies to the conflicts in this one selected batch; no preference
-  // is persisted, so a later transfer still asks before replacing data.
   const resolveConflict = (mode: "overwrite" | "skip") => {
-    const pending = conflict;
+    if (!conflict) return;
     setConflict(null);
-    if (!pending || !contextIsCurrent(pending.context)) return;
-    const excluded = mode === "overwrite"
-      ? pending.directories
-      : [...pending.replaceable, ...pending.directories];
-    const overwriteNames = mode === "overwrite" ? pending.replaceable : [];
-    if (pending.direction === "upload") {
-      const files = pending.files as types.LocalFile[];
-      void runUpload(excludeTransferNames(files, excluded), pending.context, overwriteNames);
-    } else {
-      const files = pending.files as types.RemoteFile[];
-      void runDownload(
-        excludeTransferNames(files, excluded, pending.caseInsensitive),
-        pending.context,
-        overwriteNames,
-        pending.caseInsensitive,
-      );
-    }
+    const { direction, replaceable, directories, caseInsensitive, files, context } = conflict;
+    const excluded = mode === "overwrite" ? directories : [...replaceable, ...directories];
+    const remaining = excludeTransferNames(files, excluded, caseInsensitive);
+    void runTransfer(direction, remaining, context, mode === "overwrite" ? replaceable : [], caseInsensitive, files.length - remaining.length);
   };
 
   // The collision prompt. Three outcomes rather than the usual two, so this
@@ -340,90 +209,27 @@ export function TransferModal({ active, locale, initialLeft, initialTop, onClose
   const activeTransfers = Object.entries(transfers).filter(([, transfer]) => transfer.sessionId === activeSessionId);
 
   return (
-    <FloatingCard center={initialLeft == null || initialTop == null} initialLeft={initialLeft} initialTop={initialTop} width={Math.min(860, typeof window !== "undefined" ? window.innerWidth - 32 : 860)} onClose={onClose}>
+    <FloatingCard locale={lang} center={initialLeft == null || initialTop == null} initialLeft={initialLeft} initialTop={initialTop} width={860} onClose={onClose}>
       <div className="transfer-modal-header">
         <span className="text-sm font-semibold">{t(lang, "transferTitle")}</span>
       </div>
 
-      <div className="transfer-modal-body">
-        <div className="transfer-panel">
-          <div className="transfer-panel-header">
-            <span className="text-xs font-semibold" style={{ color: "var(--accent)" }}>{t(lang, "local")}</span>
-            <div className="transfer-path-row">
-              <input
-                className="transfer-input"
-                value={localPath}
-                onChange={(e) => setLocalPath(e.target.value)}
-                onKeyDown={(e) => {
-                  // Enter commits an IME candidate while composing, so a Chinese
-                  // directory name would be navigated to half-typed.
-                  if (isImeComposing(e)) return;
-                  if (e.key === "Enter") loadLocalDir(localPath);
-                }}
-              />
-              <button className="transfer-icon-btn" onClick={() => loadLocalDir(localPath)}><RefreshCw size={12} /></button>
-            </div>
-          </div>
-          <div className="transfer-file-list">
-            {localBusy && <div className="transfer-loading">{t(lang, "loading")}</div>}
-            {!localBusy && localFiles.map((file, idx) => (
-              <div
-                key={file.path}
-                className={clsx("transfer-file-item", selectedLocal.has(file.path) && "transfer-file-item-selected")}
-                onClick={(e) => onLocalClick(idx, e)}
-                onDoubleClick={() => file.isDir ? loadLocalDir(file.path) : undefined}
-              >
-                {file.isDir ? <Folder size={14} className="text-accent shrink-0" /> : <File size={14} className="text-muted shrink-0" />}
-                <span className="min-w-0 flex-1 truncate text-xs">{file.name}</span>
-                <span className="text-[10px] text-muted shrink-0">{file.isDir ? "" : formatFileSize(file.size)}</span>
-              </div>
-            ))}
-          </div>
+      <div className="sftp-dual sftp-dual-standalone transfer-modal-body">
+        <div className="sftp-dual-panel" onKeyDown={handleFilePaneKey}>
+          <DirectoryList side="local" pane={local} lang={lang} standalone setMenu={setMenu} />
         </div>
-
-        <div className="transfer-actions-col">
-          <button className="transfer-action-btn" onClick={() => startTransfer("upload")} disabled={selectedLocal.size === 0} title={t(lang, "upload")}>
-            <ArrowUp size={16} />
-          </button>
-          <button className="transfer-action-btn" onClick={() => startTransfer("download")} disabled={selectedRemote.size === 0} title={t(lang, "download")}>
-            <ArrowDown size={16} />
-          </button>
+        <div className="sftp-dual-actions">
+          <button className="sftp-dual-transfer-btn" onClick={() => startTransfer("upload")} disabled={!ready || !localFiles.length}
+            title={t(lang, "upload")} aria-label={t(lang, "upload")}><ArrowRight size={16} /></button>
+          <button className="sftp-dual-transfer-btn" onClick={() => startTransfer("download")} disabled={!ready || !remoteFiles.length}
+            title={t(lang, "download")} aria-label={t(lang, "download")}><ArrowLeft size={16} /></button>
         </div>
-
-        <div className="transfer-panel">
-          <div className="transfer-panel-header">
-            <span className="text-xs font-semibold" style={{ color: "var(--accent)" }}>{t(lang, "remote")}</span>
-            <div className="transfer-path-row">
-              <input
-                className="transfer-input"
-                value={remotePath}
-                onChange={(e) => setRemoteView((current) => ({ ...current, sessionId: activeSessionId, path: e.target.value }))}
-                onKeyDown={(e) => {
-                  // See the local path field.
-                  if (isImeComposing(e)) return;
-                  if (e.key === "Enter") loadRemoteDir(remotePath);
-                }}
-              />
-              <button className="transfer-icon-btn" onClick={() => loadRemoteDir(remotePath)}><RefreshCw size={12} /></button>
-            </div>
-          </div>
-          <div className="transfer-file-list">
-            {remoteBusy && <div className="transfer-loading">{t(lang, "loading")}</div>}
-            {!remoteBusy && remoteFiles.map((file, idx) => (
-              <div
-                key={file.path}
-                className={clsx("transfer-file-item", selectedRemote.has(file.path) && "transfer-file-item-selected")}
-                onClick={(e) => onRemoteClick(idx, e)}
-                onDoubleClick={() => file.isDir ? loadRemoteDir(file.path) : undefined}
-              >
-                {file.isDir ? <Folder size={14} className="text-accent shrink-0" /> : <File size={14} className="text-muted shrink-0" />}
-                <span className="min-w-0 flex-1 truncate text-xs">{file.name}</span>
-                <span className="text-[10px] text-muted shrink-0">{file.isDir ? "" : formatFileSize(file.size)}</span>
-              </div>
-            ))}
-          </div>
+        <div className="sftp-dual-panel" onKeyDown={handleFilePaneKey}>
+          <DirectoryList side="remote" pane={{ ...remote, refresh: refreshRemote }} lang={lang} standalone
+            sessionId={activeSessionId} setMenu={setMenu} onOpenDocument={onOpenDocument} />
         </div>
       </div>
+      <ToastStack toasts={toasts} onDismiss={dismissToast} onPauseChange={setToastsPaused} locale={lang} />
 
       {activeTransfers.length > 0 && (
         <div className="transfer-progress-section">

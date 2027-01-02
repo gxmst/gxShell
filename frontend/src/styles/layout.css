@@ -15,6 +15,7 @@
      and reflows document text on each frame; the panel fades in separately. */
 }
 
+.app-shell[data-document-drawer] .workspace,
 .app-shell[data-collapsed="true"] .workspace {
   /* Collapsing folds the panel away and leaves the activity rail: the rail is
      what carries the toggle back, so hiding it too would make the collapse a
@@ -42,6 +43,14 @@
   position: relative;
   overflow: clip;
   min-width: 0;
+}
+
+/* At high display scaling, open the document list over the page. Keeping the
+   grid unchanged preserves the reading anchor as the drawer opens and closes. */
+.app-shell[data-document-drawer][data-collapsed="false"] .left-rail {
+  width: var(--sidebar-width);
+  z-index: 30;
+  box-shadow: var(--shadow-md);
 }
 
 /* The resize grip. It sits on top of the rail's own border-right rather than

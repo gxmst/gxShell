@@ -2,7 +2,13 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { types } from "../../../wailsjs/go/models";
 import type { Tab } from "../../types";
-import { SftpDualPanel } from "./SftpDualPanel";
+import { SftpDualPanel as DualPane } from "./SftpDualPanel";
+import { useRemoteDirectory } from "./useDirectoryPane";
+
+function SftpDualPanel(props: Omit<React.ComponentProps<typeof DualPane>, "remote">) {
+  const remote = useRemoteDirectory(props.active?.id || "", props.onNotify);
+  return <DualPane {...props} remote={remote} />;
+}
 
 const mocks = vi.hoisted(() => ({
   localHomeDir: vi.fn(() => Promise.resolve("/home/alice")),
@@ -63,6 +69,37 @@ describe("SftpDualPanel full-featured dual-pane operations", () => {
     fireEvent.change(screen.getByLabelText("Local Filter files…"), { target: { value: "file-9998" } });
     expect(within(list).getByRole("option", { selected: true })).toHaveTextContent("file-9998");
     expect(screen.getByText("1 selected")).toBeVisible();
+  });
+
+  it("keeps the current view and surviving selections during a refresh, then resets on navigation", async () => {
+    const files = Array.from({ length: 1000 }, (_, index) => new types.RemoteFile({
+      name: "log-" + index, path: "/log-" + index, size: index, isDir: false,
+    }));
+    mocks.listRemoteDir.mockResolvedValueOnce(files);
+    render(<SftpDualPanel active={activeTab} locale="en" standalone onNotify={vi.fn()} />);
+    const list = screen.getByRole("listbox", { name: "Remote" });
+    await within(list).findByText("log-0");
+    fireEvent.keyDown(list, { key: "End" });
+    fireEvent.keyDown(list, { key: "ArrowUp", shiftKey: true });
+    const top = list.scrollTop;
+    expect(top).toBeGreaterThan(0);
+    let finish!: (files: types.RemoteFile[]) => void;
+    mocks.listRemoteDir.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+    fireEvent.click(screen.getByRole("button", { name: "Remote Refresh" }));
+    expect(list).toHaveAttribute("aria-busy", "true");
+    expect(within(list).getByText("log-998")).toBeVisible();
+    fireEvent.click(within(list).getByText("log-997"));
+    await act(async () => finish(files.slice(1, -1)));
+    expect(list.scrollTop).toBe(top);
+    const selected = within(list).getByRole("option", { selected: true });
+    expect(selected).toHaveAccessibleName("log-998");
+    expect(list).toHaveAttribute("aria-activedescendant", selected.id);
+    const path = screen.getByDisplayValue("/");
+    fireEvent.change(path, { target: { value: "/next" } });
+    fireEvent.keyDown(path, { key: "Enter" });
+    await within(list).findByText("app.conf");
+    expect(list.scrollTop).toBe(0);
+    expect(within(list).queryByRole("option", { selected: true })).toBeNull();
   });
 
   it("requires explicit confirmation before replacing a remote archive", async () => {
@@ -323,6 +360,23 @@ describe("SftpDualPanel full-featured dual-pane operations", () => {
     fireEvent.change(filter, { target: { value: "" } });
     expect(remove).toBeDisabled();
     expect(screen.getByRole("button", { name: "Download" })).toBeDisabled();
+  });
+
+  it("distinguishes an unavailable initial folder from an empty listing and retries the affected side", async () => {
+    mocks.localHomeDir.mockRejectedValueOnce(new Error("Cannot find home"));
+    mocks.listRemoteDir.mockRejectedValueOnce(new Error("Host unavailable"));
+    const notify = vi.fn();
+    render(<SftpDualPanel active={activeTab} locale="en" standalone onNotify={notify} />);
+    const remoteError = await screen.findByText("Error: Host unavailable");
+    const localError = await screen.findByText("Error: Cannot find home");
+    expect(screen.queryByText("Directory is empty")).toBeNull();
+    expect(notify).not.toHaveBeenCalled();
+    fireEvent.click(within(remoteError.closest<HTMLElement>('[role="alert"]')!).getByRole("button", { name: "Retry" }));
+    expect(await screen.findByText("app.conf")).toBeVisible();
+    expect(localError).toBeVisible();
+    fireEvent.click(within(localError.closest<HTMLElement>('[role="alert"]')!).getByRole("button", { name: "Retry" }));
+    expect(await screen.findByText("alpha.txt")).toBeVisible();
+    expect(screen.queryByRole("alert")).toBeNull();
   });
 
   it("keeps both listings on the last successful path and blocks actions on draft paths", async () => {

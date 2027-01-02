@@ -9,6 +9,8 @@
 
 .sftp-dual {
   display: flex;
+  overflow-y: auto;
+  overscroll-behavior: contain;
   flex-direction: column;
   gap: 5px;
   min-width: 0;
@@ -66,7 +68,9 @@
   flex: 1;
   display: flex;
   flex-direction: column;
-  min-height: 60px;
+  min-width: 0;
+  min-height: 168px;
+  container-type: inline-size;
   border-radius: var(--radius-sm);
   border: 1px solid var(--border);
   overflow: hidden;
@@ -80,7 +84,8 @@
 }
 
 .sftp-dual-header {
-  padding: 5px 8px;
+  flex: none;
+  padding: 5px 7px;
   border-bottom: 1px solid var(--border);
   display: flex;
   flex-direction: column;
@@ -101,7 +106,7 @@
   border: 1px solid var(--border);
   background: var(--panel);
   padding: 3px 7px;
-  font-size: var(--text-xs);
+  font-size: var(--text-sm);
   color: var(--text);
   font-family: var(--font-mono);
   transition: border-color var(--dur-fast) var(--ease), box-shadow var(--dur-fast) var(--ease);
@@ -137,9 +142,15 @@
   min-height: 0;
   overflow-y: auto;
   overflow-anchor: none;
-  padding: 0 3px;
+  padding: 0;
   scrollbar-gutter: stable;
+  scrollbar-width: thin;
+  outline-offset: -1px;
 }
+
+.sftp-dual-list > div { transition: opacity var(--dur-fast) var(--ease); }
+.sftp-dual-list[aria-busy="true"] { cursor: progress; }
+.sftp-dual-list[aria-busy="true"] > div:not(.sftp-dual-loading) { opacity: 0.56; pointer-events: none; }
 
 .sftp-dual-list:focus-visible .sftp-dual-cursor {
   outline: 1px solid var(--accent);
@@ -154,31 +165,29 @@
 }
 
 .sftp-dual-item {
-  box-sizing: border-box;
-  font-variant-numeric: tabular-nums;
   display: flex;
   align-items: center;
-  gap: 5px;
-  padding: 3px 7px;
-  border-radius: var(--radius-xs);
-  cursor: pointer;
-  border: 1px solid transparent;
-  transition:
-    background var(--dur-fast) var(--ease),
-    border-color var(--dur-fast) var(--ease);
+  gap: 7px;
+  padding: 0 9px;
+  cursor: default;
+  transition: background-color var(--dur-fast) var(--ease);
 }
-
-.sftp-dual-item:hover {
-  background: color-mix(in srgb, var(--panel-raised) 64%, transparent);
+.sftp-dual-item:hover { background-color: var(--bg-hover); }
+.sftp-dual-item.sftp-dual-item-selected {
+  opacity: 1;
+  background: color-mix(in srgb, var(--accent) 13%, var(--panel-raised));
+  box-shadow: inset 2px 0 var(--accent);
 }
-
-.sftp-dual-item-selected {
-  background: color-mix(in srgb, var(--accent) 14%, transparent);
-  border-color: color-mix(in srgb, var(--accent) 28%, transparent);
+.sftp-dual-size {
+  flex: none;
+  color: var(--muted);
+  font-size: var(--text-sm);
+  font-variant-numeric: tabular-nums;
 }
 
 .sftp-dual-actions {
   display: flex;
+  flex: none;
   flex-direction: row;
   align-items: center;
   justify-content: center;
@@ -218,70 +227,38 @@
   pointer-events: none;
 }
 
-/* ── Standalone Dual-Pane SFTP Window ─────────────────── */
 .sftp-dual.sftp-dual-standalone {
-  padding: 10px 12px 12px;
-  gap: 10px;
+  padding: 7px 9px;
+  gap: 6px;
   background: var(--bg);
 }
-
 .sftp-dual.sftp-dual-standalone .sftp-dual-panel {
-  border-radius: var(--radius-md);
+  border-radius: var(--radius-sm);
   background: var(--panel-raised);
   box-shadow: var(--shadow-sm);
 }
-
-.sftp-dual.sftp-dual-standalone .sftp-dual-header {
-  padding: 8px 10px;
-  gap: 6px;
-  background: var(--panel);
-}
-
-.sftp-dual.sftp-dual-standalone .sftp-dual-input {
-  padding: 5px 8px;
-  font-size: var(--text-sm);
-  background: var(--input-bg);
-}
-
-.sftp-dual.sftp-dual-standalone .sftp-dual-icon-btn {
-  width: 26px;
+.sftp-dual-standalone .sftp-dual-header { background: var(--panel); gap: 4px; }
+.sftp-dual-standalone .sftp-dual-input,
+.sftp-dual-standalone .sftp-dual-filter-wrap {
+  background: var(--panel-raised);
   height: 26px;
 }
+.sftp-dual-standalone .sftp-dual-icon-btn { width: 24px; height: 24px; }
+.sftp-dual-standalone .sftp-dual-icon-btn svg { width: 13px; height: 13px; }
+.sftp-dual-head-top strong { font-size: 12px; font-weight: 650; }
 
-.sftp-dual.sftp-dual-standalone .sftp-dual-list {
-  padding: 0 6px;
+/* Upload points from the local pane to the remote pane in either layout. */
+.sftp-dual-actions :is(.lucide-arrow-right, .lucide-arrow-left) { rotate: 90deg; }
+@media (min-width: 620px) {
+  .sftp-dual.sftp-dual-standalone { flex-direction: row; align-items: stretch; }
+  .sftp-dual-standalone .sftp-dual-actions { flex-direction: column; padding: 0 2px; gap: 8px; }
+  .sftp-dual-standalone .sftp-dual-transfer-btn { width: 31px; height: 31px; }
+  .sftp-dual-standalone .sftp-dual-actions :is(.lucide-arrow-right, .lucide-arrow-left) { rotate: 0deg; }
 }
-
-.sftp-dual.sftp-dual-standalone .sftp-dual-item {
-  gap: 8px;
-  padding: 6px 9px;
-}
-
-.sftp-dual.sftp-dual-standalone .sftp-dual-item span {
-  font-size: var(--text-sm);
-}
-
-@media (min-width: 640px) {
-  .sftp-dual.sftp-dual-standalone {
-    flex-direction: row;
-    align-items: stretch;
-  }
-
-  .sftp-dual.sftp-dual-standalone .sftp-dual-panel {
-    min-width: 0;
-  }
-
-  .sftp-dual.sftp-dual-standalone .sftp-dual-actions {
-    flex-direction: column;
-    justify-content: center;
-    padding: 0 2px;
-    gap: 8px;
-  }
-
-  .sftp-dual.sftp-dual-standalone .sftp-dual-transfer-btn {
-    width: 32px;
-    height: 32px;
-  }
+@container (max-width: 360px) {
+  .sftp-dual-head-top { flex-wrap: wrap; }
+  .sftp-dual-head-actions { flex-wrap: wrap; justify-content: flex-end; margin-left: auto; }
+  .sftp-dual-item .file-entry-name { font-size: 12px; }
 }
 
 .sftp-dual-head-top {
@@ -293,6 +270,9 @@
 
 .sftp-dual-head-actions {
   display: flex;
+  min-width: 0;
+  flex-wrap: wrap;
+  justify-content: flex-end;
   align-items: center;
   gap: 3px;
 }
@@ -340,18 +320,19 @@
   outline: none;
   background: transparent;
   color: var(--text);
-  font-size: 10.5px;
+  font-size: var(--text-sm);
 }
 
 .sftp-dual-sort-btn {
   display: inline-flex;
+  flex: none;
   align-items: center;
   height: 22px;
   padding: 0 6px;
   border-radius: var(--radius-xs);
   border: 1px solid transparent;
   color: var(--muted);
-  font-size: 10px;
+  font-size: 11px;
   font-weight: 560;
   white-space: nowrap;
   transition: background var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease);

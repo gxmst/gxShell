@@ -1,13 +1,17 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import clsx from "clsx";
-import { AlertTriangle, Copy, MoreHorizontal, PlugZap, Plus, Save, Server, Trash2, X } from "lucide-react";
+import { AlertTriangle, Copy, PlugZap, Plus, Save, Server, Trash2, X } from "lucide-react";
 import { types } from "../../../wailsjs/go/models";
 import { t } from "../../i18n";
+import { handleTabKeyDown } from "../../utils/tabNavigation";
+import { ConnectionFields, ConnectionInput } from "./ConnectionFields";
+import { useConnectionDraft } from "./useConnectionDraft";
 import { ConfirmDialog } from "./ConfirmDialog";
 import { ModalShell, Label, ModalDismissButton } from "./ModalShell";
 import { TerminalPreferencesFields } from "../SettingsPanel/TerminalPreferencesFields";
 import { SessionLogFields } from "../SettingsPanel/SessionLogFields";
 import { defaultSessionLog } from "../../utils/terminalSettings";
+import { cliTrustDeadline, isCliTrustActive } from "../../utils/cliTrust";
 
 // The post-connect textareas hold one entry per line, but the profile stores an
 // array. Blank lines are dropped on the way into the array so a trailing newline
@@ -20,23 +24,20 @@ const connectionFields: (keyof types.Profile)[] = [
   "host", "port", "username", "authType", "password", "privateKeyPath", "privateKeyPassphrase", "proxyJumpId", "forwardAgent",
 ];
 
-function endpointError(profile: types.Profile, lang: string) {
-  if (!profile.host.trim()) return t(lang, "hostRequired");
-  if (!profile.username.trim()) return t(lang, "usernameRequired");
-  if (!Number.isInteger(profile.port) || profile.port < 1 || profile.port > 65535) return t(lang, "portRange");
-  return "";
-}
+const sections = ["profileSectionBasic", "profileSectionOptions", "profileSectionTerminal", "profileSectionTunnels", "profileSectionLogin"] as const;
 
-function trustDuration(value: string): Partial<types.Profile> {
+function trustDuration(value: string, now: number): Partial<types.Profile> {
   if (value === "off") return { cliTrustUntil: undefined, cliTrustMode: undefined };
+  if (value === "full-session") return { cliTrustUntil: undefined, cliTrustMode: value };
   const full = value === "full-1";
   const hours = full ? 1 : Number(value);
   if (!Number.isFinite(hours) || hours <= 0) return {};
-  return { cliTrustUntil: new Date(Date.now() + hours * 60 * 60 * 1000).toISOString(), cliTrustMode: full ? "full" : undefined };
+  return { cliTrustUntil: new Date(now + hours * 60 * 60 * 1000).toISOString(), cliTrustMode: full ? "full" : undefined };
 }
 
 type ProfileModalProps = {
   standalone?: boolean;
+  notice?: React.ReactNode;
   profile: types.Profile;
   profiles: types.Profile[];
   language: string;
@@ -53,10 +54,12 @@ type ProfileModalProps = {
 
 export function ProfileModal(props: ProfileModalProps) {
   const lang = props.language;
-  const [draft, setDraft] = useState(new types.Profile(props.profile));
+  const [section, setSection] = useState<typeof sections[number]>("profileSectionBasic");
+  const id = useId();
   const [error, setError] = useState("");
-  const [busy, setBusy] = useState(false);
-  const savingRef = useRef(false);
+  const [pending, setPending] = useState<"save" | "duplicate" | null>(null);
+  const busy = pending !== null;
+  const mutatingRef = useRef(false);
   const testController = useRef<AbortController | null>(null);
   const [testState, setTestState] = useState<"idle" | "testing" | "success" | "failure">("idle");
   const [testError, setTestError] = useState("");
@@ -75,13 +78,12 @@ export function ProfileModal(props: ProfileModalProps) {
   const [envText, setEnvText] = useState((props.profile.environment || []).join("\n"));
   const [loginText, setLoginText] = useState((props.profile.loginCommands || []).join("\n"));
   const [confirmDiscard, setConfirmDiscard] = useState(false);
-  const confirmDiscardRef = useRef(confirmDiscard);
-  confirmDiscardRef.current = confirmDiscard;
-  const update = (patch: Partial<types.Profile>) => {
+  const form = useConnectionDraft(props.profile, lang, patch => {
     if (connectionFields.some(field => field in patch)) resetTest();
     setError("");
-    setDraft(current => new types.Profile({ ...current, ...patch }));
-  };
+  });
+  const { draft, update } = form;
+  const groups = useMemo(() => Array.from(new Set(props.profiles.map(p => p.group).filter(Boolean))), [props.profiles]);
   // The modal closes on Esc and on a backdrop click as well as the X, so the
   // guard lives in one handler that all three routes call.
   const dirty = useMemo(
@@ -96,21 +98,20 @@ export function ProfileModal(props: ProfileModalProps) {
   useEffect(() => () => onDirtyChangeRef.current?.(false), []);
   const { onClose } = props;
   const requestClose = useCallback(() => {
-    if (savingRef.current) return;
+    if (mutatingRef.current) return;
     if (dirty) {
-      confirmDiscardRef.current = true;
       setConfirmDiscard(true);
       return;
     }
     onClose();
   }, [dirty, onClose]);
-  const trustDeadline = Date.parse(String(draft.cliTrustUntil || ""));
-  const trustActive = Boolean(draft.cliEnabled && Number.isFinite(trustDeadline) && trustDeadline > now);
+  const sessionTrust = draft.cliTrustMode === "full-session";
+  const timedTrust = !sessionTrust && isCliTrustActive(draft, now);
   useEffect(() => {
-    if (!trustActive) return;
+    if (!timedTrust) return;
     const timer = window.setInterval(() => setNow(Date.now()), 1000);
     return () => window.clearInterval(timer);
-  }, [trustActive]);
+  }, [timedTrust]);
   const usedAsJumpHost = (props.profiles || []).some((profile) => profile.id !== draft.id && profile.proxyJumpId === draft.id);
 
   const addTunnel = () => {
@@ -137,11 +138,12 @@ export function ProfileModal(props: ProfileModalProps) {
   };
 
   const testConnection = async () => {
-    if (!props.onTestConnection || testController.current || savingRef.current) return;
-    const invalid = endpointError(draft, lang) || (draft.authType === "privateKey" && !draft.privateKeyPath?.trim() ? t(lang, "privateKeyRequired") : "");
+    if (!props.onTestConnection || testController.current || mutatingRef.current) return;
+    setError("");
+    const { invalid, profile } = form.validate("test");
     if (invalid) {
-      setTestState("failure");
-      setTestError(invalid);
+      setSection("profileSectionBasic");
+      resetTest();
       return;
     }
     const controller = new AbortController();
@@ -149,7 +151,7 @@ export function ProfileModal(props: ProfileModalProps) {
     setTestState("testing");
     setTestError("");
     try {
-      await props.onTestConnection(draft, controller.signal);
+      await props.onTestConnection(profile, controller.signal);
       if (!controller.signal.aborted) setTestState("success");
     } catch (err) {
       if (!controller.signal.aborted) {
@@ -161,243 +163,264 @@ export function ProfileModal(props: ProfileModalProps) {
     }
   };
 
-  const handleSave = async () => {
-    if (savingRef.current || testController.current) return;
-    const invalid = endpointError(draft, lang);
-    if (invalid) { setError(invalid); return; }
-    if (draft.cliEnabled && !(draft.cliAlias || "").trim()) { setError(t(lang, "cliAliasRequired")); return; }
-    if (draft.cliEnabled) {
-      const alias = (draft.cliAlias || "").trim().toLowerCase();
-      const duplicate = (props.profiles || []).some((p) => p.id !== draft.id && p.cliEnabled && (p.cliAlias || "").trim().toLowerCase() === alias);
-      if (duplicate) { setError(t(lang, "cliAliasDuplicate")); return; }
-    }
-    savingRef.current = true;
-    setBusy(true);
+  const runMutation = async (kind: "save" | "duplicate", run: () => void | Promise<void>) => {
+    if (mutatingRef.current || testController.current) return;
+    mutatingRef.current = true;
+    setPending(kind);
     setError("");
     try {
-      await props.onSave(new types.Profile({ ...draft, host: draft.host.trim(), username: draft.username.trim() }));
+      await run();
     } catch (err) {
       setError(String(err));
     } finally {
-      savingRef.current = false;
-      setBusy(false);
+      mutatingRef.current = false;
+      setPending(null);
     }
   };
 
-  // Ctrl+S saves, matching the document editor and the preferences panel.
-  // Capture phase so it wins over anything listening on the window. The handler
-  // is read through a ref so the listener is bound once for the modal's life
-  // rather than being torn down and re-added on every keystroke.
-  const saveRef = useRef(handleSave);
-  saveRef.current = handleSave;
-  useEffect(() => {
-    const onKey = (event: KeyboardEvent) => {
-      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "s") {
-        event.preventDefault();
-        event.stopPropagation();
-        // The nested discard dialog is the active modal. Do not let the
-        // obscured profile form handle its shortcut underneath it.
-        if (!confirmDiscardRef.current) saveRef.current();
-      }
-    };
-    window.addEventListener("keydown", onKey, true);
-    return () => window.removeEventListener("keydown", onKey, true);
-  }, []);
+  const handleSave = () => {
+    if (mutatingRef.current || testController.current) return;
+    setError("");
+    if (testState === "failure") resetTest();
+    const { invalid, profile } = form.validate("save", props.profiles);
+    if (invalid) {
+      setSection(invalid === "cliAlias" ? "profileSectionOptions" : "profileSectionBasic");
+      return;
+    }
+    void runMutation("save", () => props.onSave(new types.Profile({
+      ...profile,
+      host: profile.host.trim(),
+      username: profile.username.trim(),
+      password: profile.authType === "password" ? profile.password : "",
+      privateKeyPassphrase: profile.authType === "privateKey" ? profile.privateKeyPassphrase : "",
+    })));
+  };
+
+  const { body } = form;
+  const title = t(lang, draft.id ? "editServer" : "newServer");
+  const keepSecret = Boolean(props.profile.rememberPassword && draft.rememberPassword && props.profile.authType === draft.authType);
+  const connectionName = draft.host.trim() && draft.username.trim() ? draft.username.trim() + "@" + draft.host.trim() : "user@host";
+  const testing = testState === "testing";
   return (
-    <ModalShell standalone={props.standalone} onClose={requestClose} animateClose={!dirty && !busy} ariaLabel={draft.id ? t(lang, "editServer") : t(lang, "newServer")}>
+    <ModalShell className="server-form profile-form" standalone={props.standalone} onClose={requestClose} onSaveShortcut={handleSave} animateClose={!dirty && !busy} ariaLabel={title}>
       <div className="profile-modal-header">
-        <div className="profile-modal-heading"><span className="dialog-header-icon"><Server size={16} /></span><span><h2 className="profile-modal-title">{draft.id ? t(lang, "editServer") : t(lang, "newServer")}</h2><small>{dirty ? t(lang, "unsavedChangesHint") : t(lang, "profileModalSubtitle")}</small></span></div>
+        <div className="profile-modal-heading">
+          <span className="dialog-header-icon"><Server size={16} /></span>
+          <h2 className="profile-modal-title">{title}</h2>
+          {dirty && <small>{t(lang, "unsavedChangesHint")}</small>}
+        </div>
+        <span className="connection-required">{t(lang, "profileRequired")}</span>
         {!props.standalone && <ModalDismissButton className="icon-btn compact-icon" disabled={busy} aria-label={t(lang, "close")}><X size={14} /></ModalDismissButton>}
       </div>
-      <div className="profile-modal-grid">
-        <div className="profile-section-label">{t(lang, "profileSectionBasic")}</div>
-        <Label text={t(lang, "name")}><input className="input compact-input" value={draft.name} onChange={(e) => update({ name: e.target.value })} /></Label>
-        <Label text={t(lang, "group")}><input className="input compact-input" value={draft.group} onChange={(e) => update({ group: e.target.value })} /></Label>
-        <Label text={t(lang, "host")}><input className="input compact-input" value={draft.host} onChange={(e) => update({ host: e.target.value })} placeholder="e.g. 192.168.1.1" /></Label>
-        <Label text={t(lang, "port")}><input className="input compact-input" type="number" value={draft.port} onChange={(e) => { const v = Number(e.target.value); update({ port: Number.isNaN(v) ? 22 : v }); }} /></Label>
-        <Label text={t(lang, "profileEnvColor")} className="col-span-2">
-          <div className="env-color-picker" role="radiogroup" aria-label={t(lang, "profileEnvColor")}>
-            {([
-              ["", "envColorNone"],
-              ["red", "envColorRed"],
-              ["amber", "envColorAmber"],
-              ["blue", "envColorBlue"],
-              ["green", "envColorGreen"],
-              ["purple", "envColorPurple"],
-            ] as const).map(([value, labelKey]) => {
-              const selected = (draft.color || "") === value;
-              return (
-                <button
-                  key={value || "none"}
-                  type="button"
-                  role="radio"
-                  aria-checked={selected}
-                  className={clsx("env-color-swatch", value ? `env-swatch-${value}` : "env-swatch-none", selected && "env-color-swatch-active")}
-                  title={t(lang, labelKey)}
-                  aria-label={t(lang, labelKey)}
-                  onClick={() => update({ color: value })}
-                />
-              );
-            })}
-          </div>
-        </Label>
-        <div className="profile-section-label">{t(lang, "profileSectionAuth")}</div>
-        <Label text={t(lang, "username")}><input className="input compact-input" value={draft.username} onChange={(e) => update({ username: e.target.value })} /></Label>
-        <Label text={t(lang, "auth")}><select className="input compact-input" value={draft.authType} onChange={(e) => update({ authType: e.target.value })}><option value="password">{t(lang, "password")}</option><option value="privateKey">{t(lang, "privateKey")}</option><option value="agent">{t(lang, "authAgent")}</option></select></Label>
-        {draft.authType === "password" && <Label text={t(lang, "password")} className="col-span-2"><input className="input compact-input" type="password" value={draft.password || ""} onChange={(e) => update({ password: e.target.value })} /></Label>}
-        {draft.authType === "privateKey" && <>
-          <Label text={t(lang, "privateKey")}><div className="flex gap-1"><input className="input compact-input" value={draft.privateKeyPath || ""} onChange={(e) => update({ privateKeyPath: e.target.value })} /><button className="icon-btn compact-icon" onClick={async () => { const path = await props.onPickKey(); if (path) update({ privateKeyPath: path }); }}><MoreHorizontal size={13} /></button></div></Label>
-          <Label text={t(lang, "passphrase")}><input className="input compact-input" type="password" value={draft.privateKeyPassphrase || ""} onChange={(e) => update({ privateKeyPassphrase: e.target.value })} /></Label>
-        </>}
-        {draft.authType === "agent" && <div className="col-span-2 text-[10.5px] text-muted leading-snug">{t(lang, "authAgentHint")}</div>}
-        <label className="col-span-2 profile-checkbox-row">
-          <input type="checkbox" checked={Boolean(draft.forwardAgent)} onChange={(e) => update({ forwardAgent: e.target.checked })} />
-          <span>{t(lang, "profileForwardAgent")}</span>
-          <small>{t(lang, "profileForwardAgentHint")}</small>
-        </label>
-        <Label text={t(lang, "proxyJump")}><select
-          className="input compact-input"
-          value={draft.proxyJumpId || ""}
-          disabled={usedAsJumpHost && !draft.proxyJumpId}
-          title={usedAsJumpHost ? t(lang, "proxyJumpOneHopHint") : undefined}
-          onChange={(e) => update({ proxyJumpId: e.target.value })}
-        ><option value="">— {t(lang, "none")} —</option>{(!usedAsJumpHost ? (props.profiles || []) : []).filter((p) => p.id !== draft.id && !p.proxyJumpId).map((p) => <option key={p.id} value={p.id}>{p.name} ({p.host})</option>)}</select></Label>
-        <Label text={t(lang, "serverOs")}>
-          <select
-            className="input compact-input"
-            value={(draft.tags || []).find((t) => t.toLowerCase().startsWith("os:"))?.slice(3)?.toLowerCase() || ""}
-            onChange={(e) => {
-              const val = e.target.value;
-              const otherTags = (draft.tags || []).filter((t) => !t.toLowerCase().startsWith("os:"));
-              update({ tags: val ? [...otherTags, `os:${val}`] : otherTags });
-            }}
-          >
-            <option value="">{t(lang, "osAuto")}</option>
-            <option value="ubuntu">Ubuntu</option>
-            <option value="debian">Debian</option>
-            <option value="centos">CentOS</option>
-            <option value="redhat">Red Hat / Fedora</option>
-            <option value="rocky">Rocky / AlmaLinux</option>
-            <option value="alpine">Alpine Linux</option>
-            <option value="arch">Arch Linux</option>
-            <option value="windows">Windows Server</option>
-            <option value="macos">macOS</option>
-            <option value="docker">Docker</option>
-            <option value="freebsd">FreeBSD</option>
-            <option value="linux">Generic Linux</option>
-          </select>
-        </Label>
-        {props.onTestConnection && <div className="profile-connection-test col-span-2">
-          <button type="button" className="btn-secondary" disabled={busy || testState === "testing"} onClick={testConnection}>
-            <PlugZap size={14} /> {t(lang, "profileTestConnection")}
-          </button>
-          <span role="status" data-state={testState}>{testState === "testing" ? t(lang, "profileTestPending")
-            : testState === "success" ? t(lang, "profileTestSuccess") : testState === "failure" ? testError : ""}</span>
-          {testState === "testing" && <button type="button" className="btn-secondary" onClick={resetTest}>{t(lang, "cancel")}</button>}
-        </div>}
-        <div className="profile-section-label">{t(lang, "profileSectionOptions")}</div>
-        <div className="profile-modal-checks col-span-2">
-          <label className="check"><input type="checkbox" checked={draft.favorite} onChange={(e) => update({ favorite: e.target.checked })} /> {t(lang, "favorite")}</label>
-          <label className="check"><input type="checkbox" checked={draft.cliEnabled || false} onChange={(e) => update({ cliEnabled: e.target.checked, ...(!e.target.checked ? { cliTrustUntil: undefined, cliTrustMode: undefined } : {}) })} /> {t(lang, "cliServerAccess")}</label>
-          <label className="check"><input type="checkbox" checked={draft.rememberPassword || false} onChange={(e) => update({ rememberPassword: e.target.checked })} /> {t(lang, "savePassword")}</label>
-          <label className="check"><input type="checkbox" checked={draft.autoReconnect || false} onChange={(e) => update({ autoReconnect: e.target.checked })} /> {t(lang, "autoReconnect")}</label>
-        </div>
-        {draft.cliEnabled && <Label text={t(lang, "cliServerAlias")} className="col-span-2"><input className="input compact-input" value={draft.cliAlias || ""} onChange={(e) => update({ cliAlias: e.target.value })} placeholder={draft.name || "prod-web"} /></Label>}
-        {draft.cliEnabled && (
-          <div className="profile-cli-trust col-span-2">
-            <div className="profile-cli-trust-heading"><AlertTriangle size={13} /> {t(lang, "cliTrustTitle")}</div>
-            <select className="input compact-input" aria-label={t(lang, "cliTrustTitle")} value={trustActive ? "active" : "off"} onChange={(event) => update(trustDuration(event.target.value))}>
-              {trustActive && <option value="active" disabled>{t(lang, draft.cliTrustMode === "full" ? "cliFullTrustActiveUntil" : "cliTrustActiveUntil", { time: new Date(trustDeadline).toLocaleString() })}</option>}
-              <option value="off">{t(lang, "cliTrustOff")}</option>
-              <option value="1">{t(lang, "cliTrustOneHour")}</option>
-              <option value="4">{t(lang, "cliTrustFourHours")}</option>
-              <option value="8">{t(lang, "cliTrustEightHours")}</option>
-              <option value="24">{t(lang, "cliTrustDay")}</option>
-              <option value="full-1">{t(lang, "cliFullTrustOneHour")}</option>
-            </select>
-            <div className="profile-cli-trust-hint">{t(lang, draft.cliTrustMode === "full" ? "cliFullTrustHint" : "cliTrustHint")}</div>
-          </div>
-        )}
-        <Label text={t(lang, "cliModeLabel")}>
-          <select
-            className="input compact-input"
-            aria-label={t(lang, "cliModeLabel")}
-            value={draft.cliMode || "posix"}
-            onChange={(e) => update({ cliMode: e.target.value === "raw-cli" ? "raw-cli" : "" })}
-          >
-            <option value="posix">{t(lang, "cliModePosix")}</option>
-            <option value="raw-cli">{t(lang, "cliModeRawCli")}</option>
-          </select>
-        </Label>
-        <Label text={t(lang, "description")} className="col-span-2"><textarea className="input compact-input min-h-[56px]" value={draft.description} onChange={(e) => update({ description: e.target.value })} placeholder={t(lang, "optionalNotes")} /></Label>
+      <div className="connection-tabs" role="tablist" aria-label={title} onKeyDown={handleTabKeyDown}>
+        {sections.map(key => <button type="button" key={key} role="tab" aria-selected={section === key}
+          tabIndex={section === key ? 0 : -1} id={id + key} aria-controls={id + "panel"}
+          onClick={() => setSection(key)}>{t(lang, key)}</button>)}
       </div>
-
-      {props.terminalDefaults && <div className="workbench-fields">
-        <label className="check"><input type="checkbox" checked={!!draft.terminal} onChange={(e) => update({ terminal: e.target.checked ? new types.TerminalSettings(props.terminalDefaults) : undefined })} />{t(lang, "useProfileTerminal")}</label>
-        {draft.terminal && <TerminalPreferencesFields value={draft.terminal} onChange={(terminal) => update({ terminal })} language={lang} />}
-      </div>}
-      <div className="workbench-fields">
-        <label className="check"><input type="checkbox" checked={!!draft.sessionLog} onChange={(e) => update({ sessionLog: e.target.checked ? { ...(props.sessionLogDefaults || defaultSessionLog) } : undefined })} />{t(lang, "useProfileLogging")}</label>
-        {draft.sessionLog && <SessionLogFields value={draft.sessionLog} onChange={(sessionLog) => update({ sessionLog })} locale={lang} />}
+      <div className="connection-scroll" ref={body} key={section} role="tabpanel" id={id + "panel"} aria-labelledby={id + section}>
+        <fieldset className="connection-content" disabled={busy}>
+          {section === "profileSectionBasic" && <>
+            <ConnectionFields form={form} language={lang} keepSecret={keepSecret} onPickKey={props.onPickKey} onError={setError} />
+            {draft.authType !== "agent" && <label className="check">
+              <input type="checkbox" checked={!!draft.rememberPassword} onChange={e => update({ rememberPassword: e.target.checked })} />
+              {t(lang, draft.authType === "password" ? "savePassword" : "profileSavePassphrase")}
+            </label>}
+            <div className="connection-pair connection-section">
+              <Label text={t(lang, "name")}><input className="input compact-input" value={draft.name} onChange={e => update({ name: e.target.value })}
+                placeholder={t(lang, "profileNameHint", { name: connectionName })} /></Label>
+              <Label text={t(lang, "group")}><input className="input compact-input" value={draft.group} list={id + "groups"} onChange={e => update({ group: e.target.value })} /></Label>
+              <datalist id={id + "groups"}>{groups.map(group => <option key={group} value={group} />)}</datalist>
+              <Label text={t(lang, "proxyJump")}><select
+                className="input compact-input"
+                value={draft.proxyJumpId || ""}
+                disabled={usedAsJumpHost && !draft.proxyJumpId}
+                title={usedAsJumpHost ? t(lang, "proxyJumpOneHopHint") : undefined}
+                onChange={(e) => update({ proxyJumpId: e.target.value })}
+              ><option value="">— {t(lang, "none")} —</option>{(!usedAsJumpHost ? (props.profiles || []) : []).filter((p) => p.id !== draft.id && !p.proxyJumpId).map((p) => <option key={p.id} value={p.id}>{p.name} ({p.host})</option>)}</select></Label>
+              <Label text={t(lang, "serverOs")}>
+                <select
+                  className="input compact-input"
+                  value={(draft.tags || []).find((t) => t.toLowerCase().startsWith("os:"))?.slice(3)?.toLowerCase() || ""}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    const otherTags = (draft.tags || []).filter((t) => !t.toLowerCase().startsWith("os:"));
+                    update({ tags: val ? [...otherTags, `os:${val}`] : otherTags });
+                  }}
+                >
+                  <option value="">{t(lang, "osAuto")}</option>
+                  <option value="ubuntu">Ubuntu</option>
+                  <option value="debian">Debian</option>
+                  <option value="centos">CentOS</option>
+                  <option value="redhat">Red Hat / Fedora</option>
+                  <option value="rocky">Rocky / AlmaLinux</option>
+                  <option value="alpine">Alpine Linux</option>
+                  <option value="arch">Arch Linux</option>
+                  <option value="windows">Windows Server</option>
+                  <option value="macos">macOS</option>
+                  <option value="docker">Docker</option>
+                  <option value="freebsd">FreeBSD</option>
+                  <option value="linux">Generic Linux</option>
+                </select>
+              </Label>
+            </div>
+            <div className="connection-checks">
+              <label className="check"><input type="checkbox" checked={!!draft.favorite} onChange={e => update({ favorite: e.target.checked })} />{t(lang, "favorite")}</label>
+              <label className="check"><input type="checkbox" checked={!!draft.autoReconnect} onChange={e => update({ autoReconnect: e.target.checked })} />{t(lang, "autoReconnect")}</label>
+            </div>
+            <div className="connection-colors"><span>{t(lang, "profileEnvColor")}</span>
+              <div className="env-color-picker" role="radiogroup" aria-label={t(lang, "profileEnvColor")}>
+                {([
+                  ["", "envColorNone"],
+                  ["red", "envColorRed"],
+                  ["amber", "envColorAmber"],
+                  ["blue", "envColorBlue"],
+                  ["green", "envColorGreen"],
+                  ["purple", "envColorPurple"],
+                ] as const).map(([value, labelKey]) => {
+                  const selected = (draft.color || "") === value;
+                  return (
+                    <button
+                      key={value || "none"}
+                      type="button"
+                      role="radio"
+                      aria-checked={selected}
+                      className={clsx("env-color-swatch", value ? `env-swatch-${value}` : "env-swatch-none", selected && "env-color-swatch-active")}
+                      title={t(lang, labelKey)}
+                      aria-label={t(lang, labelKey)}
+                      onClick={() => update({ color: value })}
+                    />
+                  );
+                })}
+              </div>
+            </div>
+          </>}
+          {section === "profileSectionOptions" && <>
+            <Label text={t(lang, "description")}><textarea className="input compact-input min-h-[56px]" value={draft.description} onChange={(e) => update({ description: e.target.value })} placeholder={t(lang, "optionalNotes")} /></Label>
+            <label className="profile-checkbox-row">
+              <input type="checkbox" checked={Boolean(draft.forwardAgent)} onChange={(e) => update({ forwardAgent: e.target.checked })} />
+              <span>{t(lang, "profileForwardAgent")}</span>
+              <small>{t(lang, "profileForwardAgentHint")}</small>
+            </label>
+            <label className="check connection-section"><input type="checkbox" checked={!!draft.cliEnabled}
+              onChange={e => update({ cliEnabled: e.target.checked, ...(!e.target.checked ? { cliTrustUntil: undefined, cliTrustMode: undefined } : {}) })} />
+              {t(lang, "cliServerAccess")}
+            </label>
+            {draft.cliEnabled && <ConnectionInput label={t(lang, "cliServerAlias")} required value={draft.cliAlias || ""}
+              onChange={e => update({ cliAlias: e.target.value })} placeholder={draft.name || "prod-web"} error={form.errors.cliAlias} />}
+            {draft.cliEnabled && (
+              <div className="profile-cli-trust">
+                <div className="profile-cli-trust-heading"><AlertTriangle size={13} /> {t(lang, "cliTrustTitle")}</div>
+                <select className="input compact-input" aria-label={t(lang, "cliTrustTitle")} value={sessionTrust ? "full-session" : timedTrust ? "active" : "off"}
+                  onChange={(event) => {
+                    const selectedAt = Date.now();
+                    setNow(selectedAt);
+                    update(trustDuration(event.target.value, selectedAt));
+                  }}>
+                  {timedTrust && <option value="active" hidden disabled>{t(lang, draft.cliTrustMode === "full" ? "cliFullTrustActiveUntil" : "cliTrustActiveUntil", { time: new Date(cliTrustDeadline(draft)).toLocaleString() })}</option>}
+                  <option value="off">{t(lang, "cliTrustOff")}</option>
+                  <option value="1">{t(lang, "cliTrustOneHour")}</option>
+                  <option value="12">{t(lang, "cliTrustTwelveHours")}</option>
+                  <option value="full-1">{t(lang, "cliFullTrustOneHour")}</option>
+                  <option value="full-session">{t(lang, "cliFullTrustSession")}</option>
+                </select>
+                <div className="profile-cli-trust-hint">{t(lang, sessionTrust || draft.cliTrustMode === "full" ? "cliFullTrustHint" : "cliTrustHint")}</div>
+              </div>
+            )}
+            <Label text={t(lang, "cliModeLabel")}>
+              <select
+                className="input compact-input"
+                aria-label={t(lang, "cliModeLabel")}
+                value={draft.cliMode || "posix"}
+                onChange={(e) => update({ cliMode: e.target.value === "raw-cli" ? "raw-cli" : "" })}
+              >
+                <option value="posix">{t(lang, "cliModePosix")}</option>
+                <option value="raw-cli">{t(lang, "cliModeRawCli")}</option>
+              </select>
+            </Label>
+          </>}
+          {section === "profileSectionTerminal" && <>
+            {props.terminalDefaults && <div className="workbench-fields">
+              <label className="check"><input type="checkbox" checked={!!draft.terminal} onChange={(e) => update({ terminal: e.target.checked ? new types.TerminalSettings(props.terminalDefaults) : undefined })} />{t(lang, "useProfileTerminal")}</label>
+              {draft.terminal && <TerminalPreferencesFields value={draft.terminal} onChange={(terminal) => update({ terminal })} language={lang} />}
+            </div>}
+            <div className="workbench-fields">
+              <label className="check"><input type="checkbox" checked={!!draft.sessionLog} onChange={(e) => update({ sessionLog: e.target.checked ? { ...(props.sessionLogDefaults || defaultSessionLog) } : undefined })} />{t(lang, "useProfileLogging")}</label>
+              {draft.sessionLog && <SessionLogFields value={draft.sessionLog} onChange={(sessionLog) => update({ sessionLog })} locale={lang} />}
+            </div>
+          </>}
+          {section === "profileSectionTunnels" && <>
+            <div className="profile-modal-tunnel-header">
+              <h3>{t(lang, "tunnelRules")}</h3>
+              <button type="button" className="btn-secondary" onClick={addTunnel}><Plus size={14} />{t(lang, "addTunnel")}</button>
+            </div>
+            {!draft.tunnels?.length && <p className="connection-hint">{t(lang, "noTunnels")}</p>}
+            {(draft.tunnels || []).map((rule, idx) => (
+              <div key={rule.id || idx} className="profile-modal-tunnel-row">
+                <Label text={t(lang, "tunnelType")}>
+                  <select className="input compact-input" value={rule.type} onChange={e => updateTunnel(idx, { type: e.target.value })}>
+                    <option value="local">{t(lang, "tunnelLocal")}</option>
+                    <option value="remote">{t(lang, "tunnelRemote")}</option>
+                    <option value="dynamic">{t(lang, "tunnelDynamic")}</option>
+                  </select>
+                </Label>
+                <Label text={t(lang, "tunnelBindHost")}><input className="input compact-input font-mono" value={rule.bindHost || ""} placeholder="0.0.0.0" onChange={e => updateTunnel(idx, { bindHost: e.target.value })} /></Label>
+                <button type="button" className="icon-btn" onClick={() => removeTunnel(idx)} title={t(lang, "removeTunnel")} aria-label={t(lang, "removeTunnel")}><Trash2 size={14} /></button>
+                <Label text={t(lang, "profileLocalAddress")}><input className="input compact-input font-mono" value={rule.local} placeholder="127.0.0.1:8080" onChange={e => updateTunnel(idx, { local: e.target.value })} /></Label>
+                <Label text={t(lang, "profileRemoteAddress")}><input className="input compact-input font-mono" value={rule.remote} placeholder="127.0.0.1:80" onChange={e => updateTunnel(idx, { remote: e.target.value })} /></Label>
+              </div>
+            ))}
+          </>}
+          {section === "profileSectionLogin" && <>
+            <Label text={t(lang, "startDirectory")}>
+              <input className="input compact-input font-mono" value={draft.startDirectory || ""} placeholder="/srv/app" onChange={(e) => update({ startDirectory: e.target.value })} />
+            </Label>
+            <div className="connection-hint">{t(lang, "postConnectHint")}</div>
+            <Label text={t(lang, "envVars")}>
+              {/* One KEY=VALUE per line. A textarea rather than a row editor because
+                  these are usually pasted in from an existing shell profile. */}
+              <textarea
+                className="input compact-input min-h-[56px] font-mono"
+                value={envText}
+                placeholder="NODE_ENV=production"
+                onChange={(e) => { setEnvText(e.target.value); update({ environment: splitLines(e.target.value) }); }}
+              />
+            </Label>
+            <div className="connection-hint">{t(lang, "envVarsHint")}</div>
+            <Label text={t(lang, "loginCommands")}>
+              <textarea
+                className="input compact-input min-h-[56px] font-mono"
+                value={loginText}
+                placeholder="tmux attach || tmux new"
+                onChange={(e) => { setLoginText(e.target.value); update({ loginCommands: splitLines(e.target.value) }); }}
+              />
+            </Label>
+            <div className="connection-hint">{t(lang, "loginCommandsHint")}</div>
+          </>}
+        </fieldset>
       </div>
-      <div className="profile-modal-tunnel-header">
-        <span className="profile-modal-tunnel-title">{t(lang, "tunnelRules")}</span>
-        <button className="icon-btn compact-icon" onClick={addTunnel} title={t(lang, "addTunnel")}><Plus size={12} /></button>
-      </div>
-      {(!draft.tunnels || draft.tunnels.length === 0) && (
-        <div className="profile-modal-tunnel-empty">{t(lang, "noTunnels")}</div>
-      )}
-      {(draft.tunnels || []).map((rule, idx) => (
-        <div key={rule.id || idx} className="profile-modal-tunnel-row">
-          <select className="input compact-input col-span-3 text-[10px]" value={rule.type} onChange={(e) => updateTunnel(idx, { type: e.target.value })}>
-            <option value="local">{t(lang, "tunnelLocal")}</option>
-            <option value="remote">{t(lang, "tunnelRemote")}</option>
-            <option value="dynamic">{t(lang, "tunnelDynamic")}</option>
-          </select>
-          <input className="input compact-input col-span-3 text-[10px] font-mono" value={rule.local} placeholder="127.0.0.1:8080" onChange={(e) => updateTunnel(idx, { local: e.target.value })} />
-          <span className="text-[9px] text-center" style={{ color: "var(--muted)" }}>→</span>
-          <input className="input compact-input col-span-3 text-[10px] font-mono" value={rule.remote} placeholder="127.0.0.1:80" onChange={(e) => updateTunnel(idx, { remote: e.target.value })} />
-          <input className="input compact-input col-span-1 text-[10px] font-mono" value={rule.bindHost || ""} placeholder="0.0.0.0" onChange={(e) => updateTunnel(idx, { bindHost: e.target.value })} title={t(lang, "tunnelBindHost")} />
-          <button className="icon-btn compact-icon col-span-1" onClick={() => removeTunnel(idx)} title={t(lang, "removeTunnel")}><Trash2 size={11} /></button>
-        </div>
-      ))}
-
-      <div className="profile-modal-tunnel-header">
-        <span className="profile-modal-tunnel-title">{t(lang, "postConnect")}</span>
-      </div>
-      <div className="profile-modal-grid">
-        <Label text={t(lang, "startDirectory")} className="col-span-2">
-          <input className="input compact-input font-mono" value={draft.startDirectory || ""} placeholder="/srv/app" onChange={(e) => update({ startDirectory: e.target.value })} />
-        </Label>
-        <div className="col-span-2 text-[10.5px] text-muted leading-snug">{t(lang, "postConnectHint")}</div>
-        <Label text={t(lang, "envVars")} className="col-span-2">
-          {/* One KEY=VALUE per line. A textarea rather than a row editor because
-              these are usually pasted in from an existing shell profile. */}
-          <textarea
-            className="input compact-input min-h-[56px] font-mono text-[11px]"
-            value={envText}
-            placeholder="NODE_ENV=production"
-            onChange={(e) => { setEnvText(e.target.value); update({ environment: splitLines(e.target.value) }); }}
-          />
-        </Label>
-        <div className="col-span-2 text-[10.5px] text-muted leading-snug">{t(lang, "envVarsHint")}</div>
-        <Label text={t(lang, "loginCommands")} className="col-span-2">
-          <textarea
-            className="input compact-input min-h-[56px] font-mono text-[11px]"
-            value={loginText}
-            placeholder="tmux attach || tmux new"
-            onChange={(e) => { setLoginText(e.target.value); update({ loginCommands: splitLines(e.target.value) }); }}
-          />
-        </Label>
-        <div className="col-span-2 text-[10.5px] text-muted leading-snug">{t(lang, "loginCommandsHint")}</div>
-      </div>
-
+      {props.notice}
       {error && <div className="profile-modal-error" role="alert">{error}</div>}
+      {props.onTestConnection && <div className="profile-connection-test" role="status" data-state={testState}>
+        {testing ? t(lang, "profileTestPending") : testState === "success" ? t(lang, "profileTestSuccess") : testState === "failure" ? testError : ""}
+      </div>}
       <div className="profile-modal-footer">
-        <div>{draft.id && <><button className="btn-danger" disabled={busy} onClick={() => props.onDelete(draft.id)}><Trash2 size={13} /> {t(lang, "delete")}</button><button className="btn-secondary ml-2" disabled={busy} onClick={async () => {
-          try { await props.onDuplicate(draft.id); } catch (err) { setError(String(err)); }
-        }}><Copy size={13} /> {t(lang, "duplicate")}</button></>}</div>
-        <button className="btn-primary" disabled={busy || testState === "testing"} onClick={handleSave} title="Ctrl+S"><Save size={13} /> {busy ? t(lang, "loading") : (dirty ? t(lang, "saveChanges") : t(lang, "save"))}</button>
+        <div className="connection-actions">
+          {props.onTestConnection && <>
+            <button type="button" className="btn-secondary" disabled={busy || testing} onClick={testConnection}>
+              <PlugZap size={14} /> {t(lang, "profileTestConnection")}
+            </button>
+            {testing && <button type="button" className="btn-secondary" onClick={resetTest}>{t(lang, "cancel")}</button>}
+          </>}
+          {draft.id && <>
+            <button className="btn-danger" disabled={busy} onClick={() => props.onDelete(draft.id)}><Trash2 size={13} /> {t(lang, "delete")}</button>
+            <button className="btn-secondary" disabled={busy} onClick={() => void runMutation("duplicate", () => props.onDuplicate(draft.id))}>
+              <Copy size={13} /> {t(lang, pending === "duplicate" ? "loading" : "duplicate")}
+            </button>
+          </>}
+        </div>
+        <button className="btn-primary" disabled={busy || testing} onClick={handleSave} title="Ctrl+S">
+          <Save size={13} /> {t(lang, pending === "save" ? "saving" : draft.id && dirty ? "saveChanges" : "save")}
+        </button>
       </div>
       {confirmDiscard && (
         <ConfirmDialog
@@ -405,8 +428,8 @@ export function ProfileModal(props: ProfileModalProps) {
           title={t(lang, "discardEdits")}
           body={t(lang, "unsavedChangesHint")}
           confirmText={t(lang, "discardNoSave")}
-          onClose={() => { confirmDiscardRef.current = false; setConfirmDiscard(false); }}
-          onConfirm={() => { confirmDiscardRef.current = false; setConfirmDiscard(false); props.onClose(); }}
+          onClose={() => setConfirmDiscard(false)}
+          onConfirm={() => { setConfirmDiscard(false); props.onClose(); }}
         />
       )}
     </ModalShell>
